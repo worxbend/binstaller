@@ -2,8 +2,6 @@ package binstaller.core
 
 import binstaller.config.Sha256Digest
 
-import scala.annotation.tailrec
-
 private[core] object Sha256SumChecksumFile:
 
   /** Outcome of looking up a filename in a sha256sum-style checksum file. */
@@ -28,9 +26,9 @@ private[core] object Sha256SumChecksumFile:
         // Duplicate exact lines carrying the same digest are harmless; conflicting digests for the
         // same requested path must never be silently disambiguated. Digests are normalized at
         // construction, so `distinct` no longer depends on the file's letter case.
-        val hashes = many.map((hash, _) => hash).distinct
-        if hashes.sizeIs == 1 then Lookup.Found(hashes.head)
-        else Lookup.Ambiguous(many.map((_, candidate) => candidate))
+        many.map((hash, _) => hash).distinct match
+          case Vector(hash) => Lookup.Found(hash)
+          case _            => Lookup.Ambiguous(many.map((_, candidate) => candidate))
 
   private def parseLine(line: String): Option[(Sha256Digest, String)] =
     // Never trim the line: the filename is part of it and may legitimately end with spaces.
@@ -49,17 +47,27 @@ private[core] object Sha256SumChecksumFile:
         case _ => None
 
   private def unescape(value: String): String =
-    @tailrec
-    def loop(index: Int, acc: List[Char]): String =
-      if index >= value.length then acc.reverse.mkString
-      else if value.charAt(index) == '\\' && index + 1 < value.length then
+    val builder = new java.lang.StringBuilder(value.length)
+    var index   = 0
+    while index < value.length do
+      if value.charAt(index) == '\\' && index + 1 < value.length then
         value.charAt(index + 1) match
-          case '\\' => loop(index + 2, '\\' :: acc)
-          case 'n'  => loop(index + 2, '\n' :: acc)
-          case 'r'  => loop(index + 2, '\r' :: acc)
-          case _    => loop(index + 1, '\\' :: acc)
-      else loop(index + 1, value.charAt(index) :: acc)
-    loop(0, Nil)
+          case '\\' =>
+            val _ = builder.append('\\')
+            index += 2
+          case 'n' =>
+            val _ = builder.append('\n')
+            index += 2
+          case 'r' =>
+            val _ = builder.append('\r')
+            index += 2
+          case _ =>
+            val _ = builder.append('\\')
+            index += 1
+      else
+        val _ = builder.append(value.charAt(index))
+        index += 1
+    builder.toString
 
   private def fileName(path: String): String =
     path.split('/').toVector.filter(_.nonEmpty).lastOption.getOrElse(path)

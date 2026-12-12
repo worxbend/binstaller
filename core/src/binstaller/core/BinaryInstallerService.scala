@@ -19,10 +19,12 @@ package binstaller.core
  * install logic. [[applyWithProgress]] is a narrower convenience for callers that only care about
  * download progress.
  *
- * Build the production implementation with `BinaryInstallerService.resolving(httpTextClient)`. The
- * other `resolving` overloads exist to substitute one boundary at a time — the installer, the state
- * store, the metadata client, the lock-file store, the host platform — and default to the
- * production wiring for everything a caller does not override.
+ * For production embedded use, start with [[BinaryInstaller.useDefault]], which shares one JDK HTTP
+ * client across resolution, download, and lock inspection and closes it deterministically when the
+ * callback finishes. Use `BinaryInstallerService.resolving(...)` when you need to substitute one
+ * boundary at a time — the HTTP text client, the installer, the state store, the metadata client,
+ * the lock-file store, the host platform, or the manifest source — defaulting to the production
+ * wiring for everything you do not override.
  */
 trait BinaryInstallerService:
 

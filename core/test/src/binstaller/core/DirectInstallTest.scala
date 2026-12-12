@@ -919,6 +919,86 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(caught)
       assert(!hasStagedInstall(tempRoot, "alpha"))
 
+    test("SymlinkInstaller routes non-sudo symlinks through InstallFileSystem.createLocalSymlink"):
+      val tempRoot                             = tempDirectory("core-symlink-port")
+      val installDir                           = tempRoot.resolve("apps/alpha")
+      var recorded: Option[(Path, Path, Path)] = None
+      val stubFs                               = new InstallFileSystem:
+        def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          Left(InstallFileSystemError.StagingFailed("unused"))
+        def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          Left(InstallFileSystemError.StagingFailed("unused"))
+        def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] = Right(())
+        def replaceInstall(
+            stagedInstall: StagedInstall
+        ): Either[InstallFileSystemError.ReplacementFailed, Unit] = Right(())
+        def discardStaged(stagedInstall: StagedInstall): Unit     = ()
+        override def createLocalSymlink(
+            installRoot: Path,
+            path: Path,
+            target: Path
+        ): Either[String, Unit] =
+          recorded = Some((installRoot, path, target))
+          Right(())
+
+      val tool = directTool(installDir).copy(
+        symlinks = Vector(ResolvedSymlink(
+          "current/alpha",
+          "bin/alpha",
+          binstaller.config.SymlinkPrivilege.User
+        ))
+      )
+      val result = SymlinkInstaller.create(
+        ResolvedPolicy.restricted(installDir.toString),
+        tool,
+        CommandExecutor.process,
+        SudoCredentialProvider.unavailable,
+        stubFs
+      )
+      assert(result.isRight)
+      assert(recorded == Some((
+        installDir.toAbsolutePath.normalize(),
+        installDir.resolve("current/alpha").toAbsolutePath.normalize(),
+        installDir.resolve("bin/alpha").toAbsolutePath.normalize()
+      )))
+      assert(!Files.exists(installDir))
+
+    test("NioInstallFileSystemImpl emits scrubbed warnings to its injectable warning sink"):
+      val tempRoot   = tempDirectory("core-residue-warning")
+      val installDir = tempRoot.resolve("apps/alpha\u001b[31m")
+      val oldLocked  = Files.createDirectories(installDir.resolve("locked"))
+      val _          = Files.writeString(oldLocked.resolve("keep"), "data")
+      val warnings   = scala.collection.mutable.ArrayBuffer.empty[String]
+      val fs         = NioInstallFileSystemImpl: msg =>
+        val _ = warnings += msg
+      val stage = Files.createDirectories(tempRoot.resolve("apps/.stage"))
+      val _     = Files.writeString(stage.resolve("newfile"), "ok")
+      val _     = oldLocked.toFile.setWritable(false)
+      try
+        val replaced = fs.replaceInstall(StagedInstall(stage, installDir))
+        assert(replaced.isRight)
+        if warnings.nonEmpty then
+          assert(warnings.forall(msg => !msg.contains('\u001b')))
+          assert(warnings.exists(_.contains("warning: could not fully remove backup directory")))
+      finally
+        val _ = oldLocked.toFile.setWritable(true)
+        backupsOf(installDir).foreach: dir =>
+          val _ = dir.resolve("locked").toFile.setWritable(true)
+          val _ = SafePaths.deleteRecursively(dir)
+
   // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
   // there. Printing that keeps a green run from claiming a check it did not make.
   private def notVerified(test: String, reason: String): Unit =

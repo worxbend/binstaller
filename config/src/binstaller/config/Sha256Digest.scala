@@ -23,9 +23,23 @@ object Sha256Digest:
 
   /** Parse 64 hexadecimal characters, in either case, into a lowercase digest. */
   def fromString(value: String): Either[String, Sha256Digest] =
-    val normalized = value.toLowerCase(java.util.Locale.ROOT)
-    if normalized.matches("^[0-9a-f]{64}$") then Right(Sha256Digest(normalized))
-    else Left("sha256 digest must be 64 hexadecimal characters")
+    if value.length != 64 then Left(invalidMessage)
+    else
+      var index        = 0
+      var hasUppercase = false
+      var valid        = true
+      while index < 64 && valid do
+        val ch = value.charAt(index)
+        if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') then ()
+        else if ch >= 'A' && ch <= 'F' then hasUppercase = true
+        else valid = false
+        index += 1
+      if !valid then Left(invalidMessage)
+      else
+        val normalized = if hasUppercase then value.toLowerCase(java.util.Locale.ROOT) else value
+        Right(Sha256Digest(normalized))
+
+  private val invalidMessage: String = "sha256 digest must be 64 hexadecimal characters"
 
   /** Wrap a digest this program just computed itself. */
   private[binstaller] def trusted(value: String): Sha256Digest =

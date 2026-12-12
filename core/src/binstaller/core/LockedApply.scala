@@ -1,5 +1,6 @@
 package binstaller.core
 
+import binstaller.config.ChecksumAlgorithm
 import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
 
@@ -15,7 +16,30 @@ object LockedApplyMode:
   def fromFlag(value: Boolean): LockedApplyMode = if value then Enabled else Disabled
 
 /** Validated lock metadata visible to plan renderers. */
-final case class LockedApplyProvenance(path: Path, tools: Map[ToolName, LockFileTool])
+final case class LockedApplyProvenance(path: Path, tools: Map[ToolName, LockFileTool]):
+
+  /**
+   * Pin each tool that the manifest leaves without a checksum to its locked digest.
+   *
+   * A tool with its own checksum keeps it. Lock validation already proved the locked digest equal,
+   * and the tool's own source says where the value came from.
+   */
+  private[core] def applyTo(prepared: PreparedPlan): PreparedPlan =
+    prepared.copy(plan = prepared.plan.copy(tools = prepared.plan.tools.map: tool =>
+      lockedChecksum(tool).fold(tool): checksum =>
+        tool.copy(download = tool.download.copy(checksum = Some(checksum)))))
+
+  private def lockedChecksum(tool: ResolvedTool): Option[ResolvedChecksum] =
+    if tool.download.checksum.nonEmpty then None
+    else
+      tools.get(tool.name).flatMap(_.checksum).map: checksum =>
+        ResolvedChecksum(
+          ChecksumAlgorithm.Sha256,
+          // Lock validation already rejected a malformed locked digest, so no parse is repeated
+          // here. A value that still got through matches no artifact, and apply refuses the tool.
+          Sha256Digest.trusted(checksum.value),
+          ResolvedChecksumSource.Locked(path)
+        )
 
 /** Expected locked-apply gate failure. */
 enum LockedApplyError:
@@ -53,6 +77,8 @@ private[core] object LockedApplyValidator:
           case Some(value) => Right(LockedVersion.Concrete(value, tool.versionProvenance))
           case None        => Left(s"tool '$toolName' concrete lock has no resolved version")
 
+  private final case class ValidatedLockedEntry(tool: LockFileTool, version: LockedVersion)
+
   def validate(
       prepared: PreparedPlan,
       lockPath: Path,
@@ -70,32 +96,27 @@ private[core] object LockedApplyValidator:
       lockFile: LockFile,
       metadataClient: BinaryMetadataClient
   ): Either[LockedApplyError, LockedApplyProvenance] =
-    firstProblem(prepared, lockFile, metadataClient) match
-      case Some(message) => Left(LockedApplyError.Incompatible(path, message))
-      case None          => Right(LockedApplyProvenance(
-          path,
-          lockFile.tools.map(tool =>
-            tool.name -> tool
-          ).toMap
-        ))
+    validateLockEntries(prepared, lockFile, metadataClient)
+      .left.map(LockedApplyError.Incompatible(path, _))
+      .map(entries => LockedApplyProvenance(path, entries.view.mapValues(_.tool).toMap))
 
-  private def firstProblem(
+  private def validateLockEntries(
       prepared: PreparedPlan,
       lockFile: LockFile,
       metadataClient: BinaryMetadataClient
-  ): Option[String] =
-    val parsedVersions = parseLockedVersions(lockFile)
+  ): Either[String, Map[ToolName, ValidatedLockedEntry]] =
+    for
+      _       <- checkHeader(prepared, lockFile)
+      _       <- checkDuplicateTools(lockFile)
+      entries <- parseLockedEntries(lockFile)
+      _       <- validateSelectedTools(prepared.plan.tools, entries, metadataClient)
+    yield entries
+
+  private def checkHeader(prepared: PreparedPlan, lockFile: LockFile): Either[String, Unit] =
     schemaProblem(lockFile)
       .orElse(profileProblem(prepared, lockFile))
       .orElse(fingerprintProblem(prepared, lockFile))
-      .orElse(duplicateToolProblem(lockFile))
-      .orElse(lockedVersionTupleProblem(lockFile, parsedVersions))
-      .orElse(toolProblem(prepared.plan.tools, lockFile, parsedVersions, metadataClient))
-
-  private def parseLockedVersions(
-      lockFile: LockFile
-  ): Map[ToolName, Either[String, LockedVersion]] =
-    lockFile.tools.map(tool => tool.name -> LockedVersion.parse(tool.name, tool)).toMap
+      .toLeft(())
 
   private def schemaProblem(lockFile: LockFile): Option[String] =
     Option.when(lockFile.schemaVersion != LockFile.schemaVersion)(
@@ -113,57 +134,62 @@ private[core] object LockedApplyValidator:
         s"found ${lockFile.manifestFingerprint}; rerun `binstaller lock --config <file>`"
     )
 
-  private def duplicateToolProblem(lockFile: LockFile): Option[String] =
+  private def checkDuplicateTools(lockFile: LockFile): Either[String, Unit] =
     val duplicates = lockFile.tools.groupBy(_.name).collect:
       case (name, values) if values.size > 1 => name
     duplicates.toVector.map(_.value).sorted.headOption
       .map(name => s"duplicate lock entry for tool '$name'")
+      .toLeft(())
 
-  private def lockedVersionTupleProblem(
-      lockFile: LockFile,
-      parsedVersions: Map[ToolName, Either[String, LockedVersion]]
-  ): Option[String] = lockFile.tools.view
-    .flatMap(tool => parsedVersions(tool.name).left.toOption)
-    .headOption
+  private def parseLockedEntries(
+      lockFile: LockFile
+  ): Either[String, Map[ToolName, ValidatedLockedEntry]] =
+    val builder = Map.newBuilder[ToolName, ValidatedLockedEntry]
+    var failure = Option.empty[String]
+    val iter    = lockFile.tools.iterator
+    while iter.hasNext && failure.isEmpty do
+      val tool = iter.next()
+      LockedVersion.parse(tool.name, tool) match
+        case Right(version) => val _ = builder += (tool.name -> ValidatedLockedEntry(tool, version))
+        case Left(message)  => failure = Some(message)
+    failure.toLeft(builder.result())
 
-  private def toolProblem(
+  private def validateSelectedTools(
       tools: Vector[ResolvedTool],
-      lockFile: LockFile,
-      parsedVersions: Map[ToolName, Either[String, LockedVersion]],
+      entries: Map[ToolName, ValidatedLockedEntry],
       metadataClient: BinaryMetadataClient
-  ): Option[String] =
-    val lockedTools = lockFile.tools.map(tool => tool.name -> tool).toMap
-    tools.view.flatMap(tool =>
-      lockedTools.get(tool.name) match
-        case None             => Some(s"missing lock entry for tool '${tool.name}'")
-        case Some(lockedTool) =>
-          validateTool(tool, lockedTool, parsedVersions(tool.name), metadataClient)
-    ).headOption
+  ): Either[String, Unit] = tools.iterator
+    .map: tool =>
+      entries.get(tool.name) match
+        case None        => Left(s"missing lock entry for tool '${tool.name}'")
+        case Some(entry) => validateTool(tool, entry, metadataClient)
+    .collectFirst:
+      case Left(message) => message
+    .toLeft(())
 
   private def validateTool(
       tool: ResolvedTool,
-      lockedTool: LockFileTool,
-      parsedVersion: Either[String, LockedVersion],
+      entry: ValidatedLockedEntry,
       metadataClient: BinaryMetadataClient
-  ): Option[String] = parsedVersion match
-    case Left(message)        => Some(message)
-    case Right(lockedVersion) => incompleteProvenance(tool, lockedTool)
-        .orElse(versionProblem(tool, lockedVersion))
-        .orElse(checksumProblem(tool, lockedTool))
-        .orElse(downloadUrlProblem(tool, lockedTool))
-        .orElse(downloadMetadataProblem(tool, lockedTool, metadataClient))
+  ): Either[String, Unit] =
+    for
+      lockedChecksum <- requireCompleteProvenance(tool, entry.tool)
+      _              <- versionProblem(tool, entry.version).toLeft(())
+      lockedDigest   <- parseLockedChecksum(tool, lockedChecksum)
+      _              <- checksumMatchProblem(tool, lockedChecksum, lockedDigest).toLeft(())
+      _              <- downloadUrlProblem(tool, entry.tool).toLeft(())
+      _              <- downloadMetadataProblem(tool, entry.tool, lockedDigest, metadataClient)
+    yield ()
 
-  private def incompleteProvenance(
+  private def requireCompleteProvenance(
       tool: ResolvedTool,
       lockedTool: LockFileTool
-  ): Option[String] = Option.when(
-    lockedTool.downloadProvenance.initialUrl.trim.isEmpty ||
+  ): Either[String, LockFileChecksum] =
+    if lockedTool.downloadProvenance.initialUrl.trim.isEmpty ||
       lockedTool.downloadProvenance.finalUrl.trim.isEmpty
-  )(s"tool '${tool.name}' has incomplete download provenance")
-    .orElse:
-      Option.when(
-        lockedTool.checksum.isEmpty
-      )(
+    then Left(s"tool '${tool.name}' has incomplete download provenance")
+    else
+      lockedTool.checksum.toRight(
         s"tool '${tool.name}' has no locked sha256 digest; regenerate the lock file"
       )
 
@@ -198,27 +224,29 @@ private[core] object LockedApplyValidator:
     case _               => None
 
   // Checked for every tool, not only for tools without a manifest checksum as it once was: a
-  // malformed locked digest is a corrupt lock file whichever way the manifest is written, and this
-  // is what lets every later comparison work on parsed digests instead of raw strings.
-  private def lockedChecksumFormatProblem(
+  // malformed locked digest is a corrupt lock file whichever way the manifest is written, and
+  // parsing it once here lets every later comparison work on the typed Sha256Digest directly.
+  private def parseLockedChecksum(
       tool: ResolvedTool,
-      lockedTool: LockFileTool
-  ): Option[String] = lockedTool.checksum.filter: actual =>
-    actual.algorithm != "sha256" || Sha256Digest.fromString(actual.value).isLeft
-  .map(actual => s"tool '${tool.name}' has invalid locked checksum ${render(actual)}")
+      actual: LockFileChecksum
+  ): Either[String, Sha256Digest] =
+    if actual.algorithm != ChecksumAlgorithm.Sha256.value then
+      Left(s"tool '${tool.name}' has invalid locked checksum ${render(actual)}")
+    else
+      Sha256Digest.fromString(actual.value).left.map(_ =>
+        s"tool '${tool.name}' has invalid locked checksum ${render(actual)}"
+      )
 
-  private def checksumProblem(tool: ResolvedTool, lockedTool: LockFileTool): Option[String] =
-    val current = tool.download.checksum.map(lockChecksum)
-    lockedChecksumFormatProblem(tool, lockedTool).orElse:
-      (current, lockedTool.checksum) match
-        case (Some(expected), Some(actual))
-            if expected.algorithm != actual.algorithm ||
-              Sha256Digest.fromString(expected.value) != Sha256Digest.fromString(actual.value) =>
-          Some(
-            s"tool '${tool.name}' checksum changed: lock has ${render(actual)}, " +
-              s"manifest has ${render(expected)}"
-          )
-        case _ => None
+  private def checksumMatchProblem(
+      tool: ResolvedTool,
+      actual: LockFileChecksum,
+      lockedDigest: Sha256Digest
+  ): Option[String] = tool.download.checksum.flatMap: expected =>
+    val expectedChecksum = LockFileChecksum.fromResolved(expected)
+    Option.when(expected.algorithm.value != actual.algorithm || expected.value != lockedDigest)(
+      s"tool '${tool.name}' checksum changed: lock has ${render(actual)}, " +
+        s"manifest has ${render(expectedChecksum)}"
+    )
 
   private def downloadUrlProblem(tool: ResolvedTool, lockedTool: LockFileTool): Option[String] =
     Option.when(lockedTool.downloadProvenance.initialUrl != tool.download.url)(
@@ -229,15 +257,17 @@ private[core] object LockedApplyValidator:
   private def downloadMetadataProblem(
       tool: ResolvedTool,
       lockedTool: LockFileTool,
+      lockedDigest: Sha256Digest,
       metadataClient: BinaryMetadataClient
-  ): Option[String] = metadataClient.metadata(tool.download.url) match
-    case Left(error) => Some(
+  ): Either[String, Unit] = metadataClient.metadata(tool.download.url) match
+    case Left(error) => Left(
         s"tool '${tool.name}' download metadata could not be verified for " +
           s"${tool.download.url}: ${error.message}"
       )
     case Right(metadata) => provenanceDriftProblem(tool, lockedTool, metadata)
         .orElse(sizeDriftProblem(tool, lockedTool, metadata))
-        .orElse(digestDriftProblem(tool, lockedTool, metadata))
+        .orElse(digestDriftProblem(tool, lockedTool, lockedDigest, metadata))
+        .toLeft(())
 
   private def provenanceDriftProblem(
       tool: ResolvedTool,
@@ -263,19 +293,17 @@ private[core] object LockedApplyValidator:
   private def digestDriftProblem(
       tool: ResolvedTool,
       lockedTool: LockFileTool,
+      lockedDigest: Sha256Digest,
       metadata: BinaryMetadata
-  ): Option[String] = (lockedTool.checksum, metadata.sha256) match
-    case (Some(expected), Some(actual))
-        if Sha256Digest.fromString(expected.value) != Right(actual) =>
+  ): Option[String] = metadata.sha256 match
+    case Some(actual) if lockedDigest != actual =>
+      val renderedExpected = lockedTool.checksum.map(_.value).getOrElse(lockedDigest.value)
       Some(
-        s"tool '${tool.name}' sha256 changed: lock has ${expected.value}, " +
+        s"tool '${tool.name}' sha256 changed: lock has $renderedExpected, " +
           s"current GET has ${actual.value}"
       )
-    case (Some(_), None) => Some(s"tool '${tool.name}' metadata verification returned no sha256")
-    case _               => None
-
-  private def lockChecksum(checksum: ResolvedChecksum): LockFileChecksum =
-    LockFileChecksum.fromResolved(checksum)
+    case None => Some(s"tool '${tool.name}' metadata verification returned no sha256")
+    case _    => None
 
   private def render(checksum: LockFileChecksum): String =
     s"${checksum.algorithm} ${checksum.value}"

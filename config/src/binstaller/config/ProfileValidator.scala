@@ -36,7 +36,9 @@ private[config] object ProfileValidator:
         entry.name -> index
     .groupBy((name, _) => name)
     .toVector
-    .sortBy((_, entries) => entries.map((_, index) => index).min)
+    .sortBy((_, entries) =>
+      entries.iterator.map((_, index) => index).minOption.getOrElse(Int.MaxValue)
+    )
     .collect:
       case (name, entries) if entries.size > 1 =>
         ValidationError("spec.plan", s"duplicate tool name '$name'")

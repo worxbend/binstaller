@@ -7,6 +7,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import scala.collection.mutable
 import scala.util.Try
 
 /** Audited filesystem primitives shared by every staging, archive, and symlink boundary. */
@@ -41,6 +42,34 @@ private[core] object SafePaths:
           current = current.resolve(segment)
           if Files.isSymbolicLink(current) then found = true
       found
+
+  /**
+   * Like [[hasSymlinkSegment(root, resolved)]], memoizing verified non-symlink parent directories
+   * across a batch of paths under the same already-normalized `normalizedRoot`.
+   */
+  def hasSymlinkSegment(
+      normalizedRoot: Path,
+      resolved: Path,
+      verifiedNonSymlinkDirs: mutable.HashSet[Path]
+  ): Boolean =
+    val normalizedResolved = resolved.toAbsolutePath.normalize()
+    if !normalizedResolved.startsWith(normalizedRoot) then true
+    else if Files.isSymbolicLink(normalizedResolved) then true
+    else
+      var parent  = normalizedResolved.getParent
+      val pending = Vector.newBuilder[Path]
+      var found   = false
+      while parent != null && parent != normalizedRoot &&
+        !verifiedNonSymlinkDirs.contains(parent) && !found
+      do
+        if Files.isSymbolicLink(parent) then found = true
+        else
+          val _ = pending += parent
+          parent = parent.getParent
+      if found then true
+      else
+        verifiedNonSymlinkDirs ++= pending.result()
+        false
 
   /**
    * Best-effort recursive delete without following symlinks; returns paths that could not be

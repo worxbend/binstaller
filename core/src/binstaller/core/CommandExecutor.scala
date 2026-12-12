@@ -21,7 +21,8 @@ import scala.util.Using
 /** Secret command input that can be written to stdin but never rendered directly. */
 final class SecretText private (private val value: Array[Char]):
 
-  private[core] def writeLineTo(output: OutputStream): Unit =
+  /** Write the secret as a single UTF-8 line to `output`, zeroing temporary byte buffers. */
+  def writeLineTo(output: OutputStream): Unit =
     val encoded = StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(value))
     val bytes   = Array.ofDim[Byte](encoded.remaining() + 1)
     encoded.get(bytes, 0, bytes.length - 1)
@@ -32,7 +33,8 @@ final class SecretText private (private val value: Array[Char]):
       // The encoder's backing array holds a copy of the secret bytes; clear it too.
       if encoded.hasArray then java.util.Arrays.fill(encoded.array(), 0.toByte)
 
-  private[core] def redact(text: String): String =
+  /** Replace every occurrence of this secret in `text` with `<redacted>`. */
+  def redact(text: String): String =
     if value.isEmpty then text
     else
       val result = StringBuilder()
@@ -67,15 +69,18 @@ enum CommandInput:
   case Empty
   case SecretLine(secret: SecretText)
 
-  private[core] def writeTo(output: OutputStream): Unit = this match
+  /** Write this input to a child process stdin stream. */
+  def writeTo(output: OutputStream): Unit = this match
     case CommandInput.Empty              => ()
     case CommandInput.SecretLine(secret) => secret.writeLineTo(output)
 
-  private[core] def redact(text: String): String = this match
+  /** Redact any secret carried by this input from `text`. */
+  def redact(text: String): String = this match
     case CommandInput.Empty              => text
     case CommandInput.SecretLine(secret) => secret.redact(text)
 
-  private[core] def redact(output: CommandOutput): CommandOutput = CommandOutput(
+  /** Redact any secret carried by this input from captured stdout and stderr. */
+  def redact(output: CommandOutput): CommandOutput = CommandOutput(
     redact(output.stdout),
     redact(output.stderr)
   )

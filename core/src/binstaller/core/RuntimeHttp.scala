@@ -10,6 +10,7 @@ import java.io.InputStream
 import scala.annotation.tailrec
 import scala.concurrent.duration.DurationLong
 import java.time.Duration
+import scala.jdk.OptionConverters.*
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -108,14 +109,13 @@ private[core] object RuntimeHttpClient:
   private def redirectTarget(
       current: URI,
       response: HttpResponse[InputStream]
-  ): Either[String, URI] =
-    val location = response.headers().firstValue("Location")
-    if location.isEmpty || location.get().trim.isEmpty then
-      Left(s"HTTP ${response.statusCode()} redirect is missing Location")
-    else
+  ): Either[String, URI] = response.headers().firstValue("Location").toScala
+    .filter(_.trim.nonEmpty) match
+    case None           => Left(s"HTTP ${response.statusCode()} redirect is missing Location")
+    case Some(location) =>
       // A malformed Location makes URI.resolve throw IllegalArgumentException; treat it as a
       // failed redirect rather than letting it escape the download boundary uncaught.
-      Try(current.resolve(location.get()).toString).toEither
+      Try(current.resolve(location).toString).toEither
         .left.map(error => s"invalid redirect Location: ${Diagnostics.describe(error)}")
         .flatMap(RuntimeUrl.httpsUri(_).left.map(message => s"unsafe redirect target: $message"))
 
@@ -125,6 +125,13 @@ private[core] final case class RuntimeHttpResponse(
 )
 
 private[core] object RuntimeHttpBody:
+
+  def contentLength(response: HttpResponse[?]): Option[Long] = response
+    .headers()
+    .firstValue("Content-Length")
+    .toScala
+    .flatMap(_.trim.toLongOption)
+    .filter(_ >= 0L)
 
   def closeAfterFailure(body: InputStream): Unit =
     val _ = Try(body.close())

@@ -2,6 +2,7 @@ package binstaller.core
 
 import binstaller.config.BinaryDistributionProfile
 import binstaller.config.BinaryToolSpec
+import binstaller.config.ChecksumSource
 import binstaller.config.DownloadSpec
 import binstaller.config.ExtractMapping
 import binstaller.config.PlanEntry
@@ -123,11 +124,12 @@ private[core] object ManifestFingerprint:
     append(builder, s"$base.filename", download.filename)
     download.checksum.foreach: checksum =>
       append(builder, s"$base.checksum.algorithm", checksum.algorithm.value)
-      checksum.value.foreach(value => append(builder, s"$base.checksum.value", value.value))
-      checksum.discover.foreach: discovery =>
-        append(builder, s"$base.checksum.discover.type", discovery.kind.value)
-        append(builder, s"$base.checksum.discover.url", discovery.url)
-        append(builder, s"$base.checksum.discover.file", discovery.file.getOrElse(""))
+      checksum.source match
+        case ChecksumSource.Literal(value) => append(builder, s"$base.checksum.value", value.value)
+        case ChecksumSource.Discovery(discovery) =>
+          append(builder, s"$base.checksum.discover.type", discovery.kind.value)
+          append(builder, s"$base.checksum.discover.url", discovery.url)
+          append(builder, s"$base.checksum.discover.file", discovery.file.getOrElse(""))
     download.archive.foreach: archive =>
       append(builder, s"$base.archive.type", archive.archiveType.value)
       appendMappings(builder, s"$base.archive.extract.files", archive.extract.files)

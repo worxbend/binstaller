@@ -765,3 +765,104 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       )
       assert(result.status == InstallerRunStatus.Succeeded)
       assert(!observer.events.map(_.toString).mkString("\n").contains(secret))
+
+    test("locked apply rejects invalid state path before lock validation or metadata downloads"):
+      val tempRoot      = tempDirectory("core-locked-bad-state")
+      val config        = writeConfig(tempRoot, twoToolYaml(tempRoot, "unused.state.json"))
+      var lockLoads     = 0
+      var metadataCalls = 0
+      val lockStore     = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] =
+          lockLoads += 1
+          Left(LockFileError.Missing(path))
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] = Right(())
+      val metadataClient = new BinaryMetadataClient:
+        def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
+          metadataCalls += 1
+          Left(BinaryMetadataError(url, "should not be called"))
+      val service = BinaryInstallerService.resolving(
+        FakeHttpTextClient(""),
+        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        ApplyStateStore.nio(tempRoot),
+        metadataClient,
+        lockStore
+      )
+      val observer = RecordingInstallerEventObserver()
+      val result   = service.applyWithEvents(
+        applyOptions(config).copy(
+          statePath = Some("../escape.state.json"),
+          lockedApply = LockedApplyMode.Enabled
+        ),
+        observer
+      )
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(lockLoads == 0)
+      assert(metadataCalls == 0)
+      assert(!observer.events.exists(_.isInstanceOf[InstallerEvent.PlanReady]))
+      assert(!observer.events.exists(_.isInstanceOf[InstallerEvent.StateLoading]))
+
+    test("stateful apply fails preflight atomically without emitting ToolSkipped events"):
+      val tempRoot  = tempDirectory("core-stateful-preflight")
+      val stateFile = "preflight.state.json"
+      val alphaDir  = tempRoot.resolve("apps/alpha")
+      val betaDir   = tempRoot.resolve("apps/beta")
+      val alphaBin  = alphaDir.resolve("bin/alpha")
+      Files.createDirectories(alphaBin.getParent)
+      Files.writeString(alphaBin, "alpha")
+      val alphaTool = directTool(alphaDir)
+      val betaTool  = directTool(betaDir).copy(
+        name = binstaller.config.ToolName.trusted("beta"),
+        symlinks = Vector(ResolvedSymlink(
+          tempRoot.resolve("sudo-link/beta").toString,
+          "bin/alpha",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      val plan = ResolvedPlan(
+        policy = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+          .copy(stateFile = Some(stateFile)),
+        tools = Vector(alphaTool, betaTool)
+      )
+      val loadedProfile =
+        binstaller.config.ConfigModule.loadString(twoToolYaml(tempRoot, stateFile)) match
+          case Right(value) => value
+          case Left(error)  => abort(s"unexpected config load error: $error")
+      val prepared = PreparedPlan(
+        profile = loadedProfile,
+        profileName = "resume-profile",
+        manifestFingerprint = "fp-preflight",
+        plan = plan
+      )
+      val store = ApplyStateStore.nio(tempRoot)
+      assert(store.save(
+        tempRoot.resolve(stateFile),
+        ApplyState(
+          ApplyState.schemaVersion,
+          "resume-profile",
+          "fp-preflight",
+          Vector(ApplyStateTool(
+            alphaTool.name,
+            ApplyStateToolStatus.Completed,
+            Some(alphaDir.toString),
+            None,
+            Some(UrlProvenance.direct(alphaTool.download.url))
+          ))
+        )
+      ).isRight)
+      val observer = RecordingInstallerEventObserver()
+      val result   = StatefulApplyRunner.run(
+        InstallerOptions(
+          configPath = "unused.yaml",
+          statePath = Some(stateFile),
+          resetState = ResetState.Disabled,
+          verboseOutput = VerboseOutput.Disabled
+        ),
+        prepared,
+        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        store,
+        InstallerEventContext.start(observer)
+      )
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(result.skippedTools == 0)
+      assert(result.lines.exists(_.contains("sudo symlink")))
+      assert(!observer.events.exists(_.isInstanceOf[InstallerEvent.ToolSkipped]))

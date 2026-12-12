@@ -63,12 +63,12 @@ private[core] object ArchiveExtractor:
   /** Buffered read size for underlying archive files and gzip decompression streams. */
   private val decompressionBufferBytes: Int = 64 * 1024
 
-  /** Shared copy/skip/drain buffer size. */
-  private val copyBufferBytes: Int = 8192
+  /** Shared copy/skip/drain buffer size owned once per extraction run. */
+  private[core] val copyBufferBytes: Int = 64 * 1024
 
   // The time budget is sampled inside the streaming loops too, so one pathological member cannot
-  // blow the budget between entry boundaries. 1024 chunks of copyBufferBytes is 8 MiB.
-  private val deadlineCheckIntervalChunks: Int = 1024
+  // blow the budget between entry boundaries. 128 chunks of 64 KiB copyBufferBytes is 8 MiB.
+  private val deadlineCheckIntervalChunks: Int = 128
 
   /**
    * Extract the manifest's selected members from an archive file into a staging directory.
@@ -119,12 +119,12 @@ private[core] object ArchiveExtractor:
       // charge the budget per chunk rather than trusting the declared size.
       if entry.isDirectory then streamToEof(zip, sink = None, run)
       else
-        val targets = run.targetsFor(name)
-        if targets.isEmpty then streamToEof(zip, sink = None, run)
-        else
-          writingTo(targets.head): output =>
-            streamToEof(zip, sink = Some(output), run)
-          duplicateTo(targets.head, targets.tail, run.budget)
+        run.targetsFor(name) match
+          case primary +: extras =>
+            writingTo(primary): output =>
+              streamToEof(zip, sink = Some(output), run)
+            duplicateTo(primary, extras, run.budget)
+          case _ => streamToEof(zip, sink = None, run)
       zip.closeEntry()
       entry = zip.getNextEntry
 
@@ -136,16 +136,15 @@ private[core] object ArchiveExtractor:
           // Directory members carry no payload, but skip through the budget defensively so a
           // bogus size cannot inflate unbounded.
           streamBounded(content, sink = None, entry.size, run)
-        case ArchiveEntryKind.File =>
-          val targets = run.targetsFor(entry.name)
-          if targets.isEmpty then streamBounded(content, sink = None, entry.size, run)
-          else
-            // Charged before a single byte is written, so an oversized member is rejected rather
-            // than partially extracted.
-            run.budget.extract(entry.size)
-            writingTo(targets.head): output =>
-              streamBounded(content, sink = Some(output), entry.size, run, preCharged = true)
-            duplicateTo(targets.head, targets.tail, run.budget)
+        case ArchiveEntryKind.File => run.targetsFor(entry.name) match
+            case primary +: extras =>
+              // Charged before a single byte is written, so an oversized member is rejected rather
+              // than partially extracted.
+              run.budget.extract(entry.size)
+              writingTo(primary): output =>
+                streamBounded(content, sink = Some(output), entry.size, run, preCharged = true)
+              duplicateTo(primary, extras, run.budget)
+            case _ => streamBounded(content, sink = None, entry.size, run)
 
   private def ensureParent(target: Path): Unit =
     Option(target.getParent).foreach(parent => Files.createDirectories(parent))
@@ -169,7 +168,7 @@ private[core] object ArchiveExtractor:
       sink: Option[OutputStream],
       run: ExtractionRun
   ): Unit =
-    val buffer = Array.ofDim[Byte](copyBufferBytes)
+    val buffer = run.copyBuffer
     var count  = input.read(buffer)
     var chunks = 0
     while count != -1 do
@@ -194,18 +193,20 @@ private[core] object ArchiveExtractor:
       preCharged: Boolean = false
   ): Unit =
     if !preCharged then run.budget.inflate(bytes)
-    val buffer    = Array.ofDim[Byte](copyBufferBytes)
-    var remaining = bytes
-    var chunks    = 0
-    while remaining > 0 do
-      val count = input.read(buffer, 0, math.min(buffer.length.toLong, remaining).toInt)
-      if count == -1 then throw IllegalArgumentException("unexpected end of tar entry")
-      sink.foreach(_.write(buffer, 0, count))
-      remaining -= count
-      chunks += 1
-      if chunks == deadlineCheckIntervalChunks then
-        run.checkDeadline()
-        chunks = 0
+    if bytes > 0L then
+      val buffer    = run.copyBuffer
+      var remaining = bytes
+      var chunks    = 0
+      while remaining > 0 do
+        val count = input.read(buffer, 0, math.min(buffer.length.toLong, remaining).toInt)
+        if count == -1 then
+          throw IllegalArgumentException(TarStreamReader.unexpectedEndOfTarEntry)
+        sink.foreach(_.write(buffer, 0, count))
+        remaining -= count
+        chunks += 1
+        if chunks == deadlineCheckIntervalChunks then
+          run.checkDeadline()
+          chunks = 0
 
   // A disk-to-disk duplicate does not inflate the archive again, but it is additional extracted
   // output and must consume the on-disk byte budget.
@@ -213,7 +214,7 @@ private[core] object ArchiveExtractor:
       source: Path,
       extras: Vector[Path],
       budget: ExtractedByteBudget
-  ): Unit =
+  ): Unit = if extras.nonEmpty then
     val bytes = Files.size(source)
     extras.foreach: target =>
       budget.writeCopy(bytes)
@@ -261,7 +262,11 @@ private[core] object ArchivePathSyntax:
       case PathSyntaxRules.Violation.TraversalSegments =>
         s"archive path escapes staging directory: $value"
 
-private[core] final case class ArchiveDirPrefix(source: String, toRoot: String, origin: String):
+private[core] final case class ArchiveDirPrefix(
+    source: String,
+    targetRoot: Path,
+    origin: String
+):
   // Member names are normalized without "." segments, so none starts with "./". The archive root
   // therefore covers every member through the empty prefix.
   val prefix: String = if source == "." then "" else s"$source/"
@@ -282,8 +287,10 @@ private[core] object ArchiveCopyPlan:
           target <- ArchivePathSyntax.resolveInside(stagingDir, mapping.to)
         yield (source, mapping.from, target))
       directories <- collectEither(archive.directories.map: mapping =>
-        ArchivePathSyntax.normalize(mapping.from).map: source =>
-          ArchiveDirPrefix(source, mapping.to, mapping.from))
+        for
+          source     <- ArchivePathSyntax.normalize(mapping.from)
+          targetRoot <- ArchivePathSyntax.resolveInside(stagingDir, mapping.to)
+        yield ArchiveDirPrefix(source, targetRoot, mapping.from))
       _ <- rejectDuplicateSources(files.map((source, _, _) => source) ++ directories.map(_.source))
     yield
       val fileTargets = files.map((source, _, target) => source -> target).toMap
@@ -312,6 +319,9 @@ private[core] final class ExtractionRun(
     limits: ArchiveExtractionLimits
 ):
   val budget: ExtractedByteBudget = ExtractedByteBudget(limits)
+  val copyBuffer: Array[Byte]     = Array.ofDim[Byte](ArchiveExtractor.copyBufferBytes)
+
+  private val normalizedStagingDir: Path = stagingDir.toAbsolutePath.normalize()
 
   private val deadlineNanos: Long = System.nanoTime() +
     TimeUnit.MILLISECONDS.toNanos(limits.timeBudgetMillis)
@@ -346,12 +356,17 @@ private[core] final class ExtractionRun(
       if name.startsWith(prefix.prefix) then
         val _        = matchedDirectories.add(prefix.prefix)
         val relative = name.stripPrefix(prefix.prefix)
-        ArchivePathSyntax.resolveInside(
-          stagingDir,
-          ArchivePathSyntax.join(prefix.toRoot, relative)
-        ) match
-          case Right(path)   => Vector(path)
-          case Left(message) => throw IllegalArgumentException(message)
+        // `name` has already passed ArchivePathSyntax.normalize (POSIX relative, no traversal or
+        // control chars) and `prefix.targetRoot` passed resolveInside(stagingDir, mapping.to).
+        val target =
+          if relative.isEmpty || relative == "." then prefix.targetRoot
+          else
+            val resolved = prefix.targetRoot.resolve(relative).normalize()
+            if resolved.startsWith(prefix.targetRoot) &&
+              resolved.startsWith(normalizedStagingDir)
+            then resolved
+            else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
+        Vector(target)
       else Vector.empty
     val targets = fileTarget ++ directoryTargets
     targets.foreach: target =>
@@ -413,6 +428,19 @@ private[core] final case class TarEntry(name: String, kind: ArchiveEntryKind, si
 
 private[core] object TarStreamReader:
 
+  private val blockSize: Int      = 512
+  private val nameOffset: Int     = 0
+  private val nameLength: Int     = 100
+  private val sizeOffset: Int     = 124
+  private val sizeLength: Int     = 12
+  private val typeFlagOffset: Int = 156
+  private val prefixOffset: Int   = 345
+  private val prefixLength: Int   = 155
+
+  private[core] val unexpectedEndOfTarEntry: String = "unexpected end of tar entry"
+  private val negativeSizeMessage: String           = "tar entry declares a negative size"
+  private val truncatedArchiveMessage: String       = "truncated tar archive"
+
   // A path too long for the 100-byte header field is stored in a GNU 'L'/'K' pseudo-entry or a
   // PAX 'x'/'g' extended header. Payloads are read whole into memory, so they are capped far above
   // PATH_MAX (4096) and also charged against the extraction inflated-byte budget.
@@ -423,16 +451,15 @@ private[core] object TarStreamReader:
       budget: ExtractedByteBudget,
       beginHeader: () => Unit
   )(handle: (TarEntry, InputStream) => Unit): Unit =
+    val headerBuffer                = Array.ofDim[Byte](blockSize)
     var pendingName: Option[String] = None
     var pendingSize: Option[Long]   = None
-    var header                      = readTarBlock(input)
-    while header.exists(!_.forall(_ == 0.toByte)) do
-      val current = header.get
+    while readTarBlock(input, headerBuffer) && !isZeroBlock(headerBuffer) do
       // Counted before the payload is touched, so a stream of nothing but metadata headers trips
       // the entry-count and time budgets instead of looping forever without reaching a member.
       beginHeader()
-      val entryType = current(156).toChar
-      val declared  = tarSize(current, 124, 12)
+      val entryType = headerBuffer(typeFlagOffset).toChar
+      val declared  = tarSize(headerBuffer, sizeOffset, sizeLength)
       entryType match
         case 'L' => pendingName = Some(gnuLongName(readMetadata(input, declared, budget)))
         case 'K' =>
@@ -447,12 +474,11 @@ private[core] object TarStreamReader:
         case _   =>
           val effectiveSize = pendingSize.getOrElse(declared)
           budget.checkDeclaredInflated(effectiveSize)
-          val entry = tarEntry(current, effectiveSize, pendingName)
+          val entry = tarEntry(headerBuffer, effectiveSize, pendingName)
           pendingName = None
           pendingSize = None
           handle(entry, input)
           skipPadding(input, tarPadding(entry.size))
-      header = readTarBlock(input)
 
   /** Read a metadata member whole, charging its payload to `budget` and validating padding EOF. */
   private def readMetadata(
@@ -467,32 +493,32 @@ private[core] object TarStreamReader:
     var offset = 0
     while offset < bytes.length do
       val count = input.read(bytes, offset, bytes.length - offset)
-      if count == -1 then throw IllegalArgumentException("unexpected end of tar entry")
+      if count == -1 then throw IllegalArgumentException(unexpectedEndOfTarEntry)
       offset = offset + count
     skipPadding(input, tarPadding(size))
     bytes
 
-  private def gnuLongName(payload: Array[Byte]): String =
-    new String(payload.takeWhile(_ != 0.toByte), StandardCharsets.UTF_8)
+  private def gnuLongName(payload: Array[Byte]): String = tarStringRaw(payload, 0, payload.length)
 
   private def paxRecords(payload: Array[Byte]): Map[String, String] =
     val records = mutable.Map.empty[String, String]
     var offset  = 0
     while offset < payload.length do
-      val space = indexOfByte(payload, ' '.toByte, offset)
+      val space = indexOfByte(payload, ' '.toByte, offset, payload.length)
       if space < 0 then throw malformedPaxRecord
       val length = paxRecordLength(payload, offset, space)
       if length > payload.length - offset then throw malformedPaxRecord
       val end = offset + length
       if payload(end - 1) != '\n'.toByte then throw malformedPaxRecord
-      val body   = payload.slice(space + 1, end - 1)
-      val equals = indexOfByte(body, '='.toByte, 0)
+      val bodyStart = space + 1
+      val bodyEnd   = end - 1
+      val equals    = indexOfByte(payload, '='.toByte, bodyStart, bodyEnd)
       if equals < 0 then throw malformedPaxRecord
-      val key   = new String(body, 0, equals, StandardCharsets.UTF_8)
+      val key   = new String(payload, bodyStart, equals - bodyStart, StandardCharsets.UTF_8)
       val value = new String(
-        body,
+        payload,
         equals + 1,
-        body.length - equals - 1,
+        bodyEnd - equals - 1,
         StandardCharsets.UTF_8
       )
       val _ = records.put(key, value)
@@ -516,17 +542,22 @@ private[core] object TarStreamReader:
     val size =
       try java.lang.Long.parseLong(value.trim)
       catch case _: NumberFormatException => throw malformedPaxRecord
-    if size < 0 then throw IllegalArgumentException("tar entry declares a negative size")
+    if size < 0 then throw IllegalArgumentException(negativeSizeMessage)
     budget.checkDeclaredInflated(size)
     size
 
   private def malformedPaxRecord: IllegalArgumentException =
     IllegalArgumentException("malformed tar extended header record")
 
-  private def indexOfByte(bytes: Array[Byte], value: Byte, from: Int): Int =
+  private def indexOfByte(bytes: Array[Byte], value: Byte, from: Int, until: Int): Int =
     var index = from
-    while index < bytes.length && bytes(index) != value do index += 1
-    if index == bytes.length then -1 else index
+    while index < until && bytes(index) != value do index += 1
+    if index == until then -1 else index
+
+  private def isZeroBlock(block: Array[Byte]): Boolean =
+    var index = 0
+    while index < block.length && block(index) == 0.toByte do index += 1
+    index == block.length
 
   private def tarEntry(header: Array[Byte], size: Long, longName: Option[String]): TarEntry =
     val fullName = longName match
@@ -535,46 +566,49 @@ private[core] object TarStreamReader:
         // Do not call `.trim` on tar filename/prefix fields: Java String.trim strips all bytes
         // <= 0x20 (including ESC, CR, LF, TAB), which would silently hide control characters from
         // PathSyntaxRules.validate instead of rejecting them.
-        val name   = tarStringRaw(header, 0, 100)
-        val prefix = tarStringRaw(header, 345, 155)
+        val name   = tarStringRaw(header, nameOffset, nameLength)
+        val prefix = tarStringRaw(header, prefixOffset, prefixLength)
         if prefix.isEmpty then name else s"$prefix/$name"
     val source = ArchivePathSyntax.normalize(fullName).fold(
       message => throw IllegalArgumentException(message),
       identity
     )
-    val kind = header(156).toChar match
+    val kind = header(typeFlagOffset).toChar match
       case 0 | '0'   => ArchiveEntryKind.File
       case '5'       => ArchiveEntryKind.Directory
       case '1' | '2' => throw IllegalArgumentException(s"unsafe archive link entry: $source")
       case other => throw IllegalArgumentException(s"unsupported tar entry type '$other': $source")
     TarEntry(source, kind, size)
 
-  private def readTarBlock(input: InputStream): Option[Array[Byte]] =
-    val buffer = Array.ofDim[Byte](512)
+  private def readTarBlock(input: InputStream, buffer: Array[Byte]): Boolean =
     var offset = 0
-    while offset < buffer.length do
+    var eof    = false
+    while offset < buffer.length && !eof do
       val count = input.read(buffer, offset, buffer.length - offset)
       if count == -1 then
-        if offset == 0 then return None
-        else throw IllegalArgumentException("truncated tar archive")
-      offset = offset + count
-    Some(buffer)
+        if offset == 0 then eof = true
+        else throw IllegalArgumentException(truncatedArchiveMessage)
+      else offset = offset + count
+    !eof
 
   private def tarStringRaw(header: Array[Byte], offset: Int, length: Int): String =
-    val bytes = header.slice(offset, offset + length).takeWhile(_ != 0.toByte)
-    new String(bytes, StandardCharsets.UTF_8)
+    val limit = offset + length
+    var end   = offset
+    while end < limit && header(end) != 0.toByte do end += 1
+    if end == offset then ""
+    else new String(header, offset, end - offset, StandardCharsets.UTF_8)
 
   private def tarSize(header: Array[Byte], offset: Int, length: Int): Long =
     val first = header(offset) & 0xff
     val size  =
       if (first & 0x80) != 0 then decodeBase256(header, offset, length)
       else tarOctal(header, offset, length)
-    if size < 0 then throw IllegalArgumentException("tar entry declares a negative size")
+    if size < 0 then throw IllegalArgumentException(negativeSizeMessage)
     size
 
   private def decodeBase256(header: Array[Byte], offset: Int, length: Int): Long =
     if (header(offset) & 0x40) != 0 then
-      throw IllegalArgumentException("tar entry declares a negative size")
+      throw IllegalArgumentException(negativeSizeMessage)
     var value = 0L
     var index = 0
     while index < length do
@@ -590,14 +624,14 @@ private[core] object TarStreamReader:
     if value.isEmpty then 0L else java.lang.Long.parseLong(value, 8)
 
   private def tarPadding(size: Long): Long =
-    val remainder = size % 512L
-    if remainder == 0L then 0L else 512L - remainder
+    val remainder = size % blockSize.toLong
+    if remainder == 0L then 0L else blockSize.toLong - remainder
 
   private def skipPadding(input: InputStream, bytes: Long): Unit =
     var remaining = bytes
     while remaining > 0 do
       val skipped = input.skip(remaining)
       if skipped <= 0 then
-        if input.read() == -1 then throw IllegalArgumentException("truncated tar archive")
+        if input.read() == -1 then throw IllegalArgumentException(truncatedArchiveMessage)
         else remaining -= 1
       else remaining -= skipped

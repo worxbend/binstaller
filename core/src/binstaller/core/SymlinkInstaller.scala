@@ -1,17 +1,11 @@
 package binstaller.core
 
-import binstaller.config.Diagnostics
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
-import java.util.UUID
-import scala.util.Failure
-import scala.util.Success
 import scala.util.Try
 
 private[core] object SymlinkInstaller:
@@ -20,7 +14,8 @@ private[core] object SymlinkInstaller:
       policy: ResolvedPolicy,
       tool: ResolvedTool,
       commandExecutor: CommandExecutor,
-      sudoCredentials: SudoCredentialProvider
+      sudoCredentials: SudoCredentialProvider,
+      fileSystem: InstallFileSystem = NioInstallFileSystem
   ): Either[ToolInstallError, Unit] =
     // `.iterator` is load-bearing, not a style choice: creating a symlink can prompt for a sudo
     // password and shell out to `sudo ln`. A strict `.map` runs every remaining entry after the
@@ -29,7 +24,7 @@ private[core] object SymlinkInstaller:
     tool.symlinks.iterator
       .map: symlink =>
         symlink.privilege match
-          case SymlinkPrivilege.User => createLocalSymlink(tool, symlink)
+          case SymlinkPrivilege.User => createLocalSymlink(tool, symlink, fileSystem)
           case SymlinkPrivilege.Sudo =>
             createSudoSymlink(policy, tool, symlink, commandExecutor, sudoCredentials)
       .collectFirst:
@@ -38,15 +33,17 @@ private[core] object SymlinkInstaller:
 
   private def createLocalSymlink(
       tool: ResolvedTool,
-      symlink: ResolvedSymlink
+      symlink: ResolvedSymlink,
+      fileSystem: InstallFileSystem
   ): Either[ToolInstallError, Unit] =
     val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
     for
       path   <- linkPath(tool, symlink).left.map(ToolInstallError.StagingFailed(tool.name, _))
       target <- resolveSymlinkTarget(tool, symlink)
       _      <- distinctEnds(tool, symlink, path, target)
-      _      <- rejectExistingDirectory(tool, path, target)
-      _      <- replaceLocalSymlinkAtomically(tool, installRoot, path, target)
+      _      <- fileSystem.createLocalSymlink(installRoot, path, target).left.map(message =>
+        ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, message)
+      )
     yield ()
 
   private def rejectExistingDirectory(
@@ -62,54 +59,6 @@ private[core] object SymlinkInstaller:
         "symlink path is an existing directory"
       ))
     else Right(())
-
-  private def replaceLocalSymlinkAtomically(
-      tool: ResolvedTool,
-      installRoot: Path,
-      path: Path,
-      target: Path
-  ): Either[ToolInstallError, Unit] =
-    val parent = Option(path.getParent).getOrElse(installRoot)
-    if SafePaths.hasSymlinkSegment(installRoot, parent) then
-      Left(ToolInstallError.SymlinkFailed(
-        tool.name,
-        path.toString,
-        target.toString,
-        "symlink parent traverses a symbolic link inside installDir"
-      ))
-    else
-      var tempLink = Option.empty[Path]
-      Try:
-        val _ = Files.createDirectories(parent)
-        if SafePaths.hasSymlinkSegment(installRoot, parent) then
-          throw IllegalStateException("symlink parent traverses a symbolic link inside installDir")
-        if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
-          throw IllegalStateException("symlink path is an existing directory")
-        val sibling = parent.resolve(s".${path.getFileName}.symlink-tmp-${UUID.randomUUID()}")
-        val _       = Files.createSymbolicLink(sibling, target)
-        tempLink = Some(sibling)
-        try
-          val _ = Files.move(
-            sibling,
-            path,
-            StandardCopyOption.ATOMIC_MOVE,
-            StandardCopyOption.REPLACE_EXISTING
-          )
-        catch
-          case _: AtomicMoveNotSupportedException =>
-            val _ = Files.move(sibling, path, StandardCopyOption.REPLACE_EXISTING)
-        tempLink = None
-      match
-        case Success(_)     => Right(())
-        case Failure(error) =>
-          tempLink.foreach: tmp =>
-            val _ = Try(Files.deleteIfExists(tmp))
-          Left(ToolInstallError.SymlinkFailed(
-            tool.name,
-            path.toString,
-            target.toString,
-            Diagnostics.describe(error)
-          ))
 
   private def createSudoSymlink(
       policy: ResolvedPolicy,

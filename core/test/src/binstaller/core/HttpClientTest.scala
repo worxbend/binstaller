@@ -699,6 +699,51 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
       assert(!Files.exists(realFile))
 
+    test("JDK metadata and text clients fast-reject oversized Content-Length without reading body"):
+      val readCalled = AtomicBoolean(false)
+      final class UnreadCloseTrackingStream extends InputStream:
+        private val closed       = AtomicBoolean(false)
+        def isClosed: Boolean    = closed.get()
+        override def read(): Int =
+          readCalled.set(true)
+          throw IllegalStateException("body should not be read when Content-Length exceeds cap")
+        override def read(b: Array[Byte], off: Int, len: Int): Int =
+          readCalled.set(true)
+          throw IllegalStateException("body should not be read when Content-Length exceeds cap")
+        override def close(): Unit = closed.set(true)
+
+      val metadataBody     = UnreadCloseTrackingStream()
+      val metadataResponse = FakeHttpResponse[InputStream](
+        responseUri = "https://example.invalid/huge.bin",
+        responseStatusCode = 200,
+        responseBody = metadataBody,
+        responseHeaders =
+          Map("Content-Length" -> Vector((BinaryDownloadLimits.default.maxBytes + 1L).toString))
+      )
+      val metadataClient =
+        JdkBinaryMetadataClient(StaticHttpClient(metadataResponse), _ => Right(()))
+      metadataClient.metadata("https://example.invalid/huge.bin") match
+        case Left(error) =>
+          assert(error.message.contains("exceeds max allowed"))
+          assert(!readCalled.get())
+          assert(metadataBody.isClosed)
+        case Right(value) => abort(s"expected metadata size rejection, got $value")
+
+      val textBody     = UnreadCloseTrackingStream()
+      val textResponse = FakeHttpResponse[InputStream](
+        responseUri = "https://example.invalid/huge.txt",
+        responseStatusCode = 200,
+        responseBody = textBody,
+        responseHeaders = Map("Content-Length" -> Vector((5L * 1024L * 1024L).toString))
+      )
+      val textClient = JdkHttpTextClient(StaticHttpClient(textResponse), _ => Right(()))
+      textClient.getTextWithProvenance("https://example.invalid/huge.txt") match
+        case Left(error) =>
+          assert(error.message.contains("exceeds max allowed"))
+          assert(!readCalled.get())
+          assert(textBody.isClosed)
+        case Right(value) => abort(s"expected text size rejection, got $value")
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()

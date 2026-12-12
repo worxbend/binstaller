@@ -15,7 +15,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
-import scala.annotation.tailrec
+import java.security.MessageDigest
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.Failure
@@ -154,12 +154,18 @@ object InstalledMetadata:
    */
   private[core] def verifyChecksums(installDir: Path, metadata: InstalledMetadata): Boolean =
     val normalizedRoot = installDir.toAbsolutePath.normalize()
-    Files.isDirectory(normalizedRoot, LinkOption.NOFOLLOW_LINKS) &&
-    metadata.fileChecksums.nonEmpty && metadata.fileChecksums.forall: entry =>
-      SafePaths.resolveInside(normalizedRoot, entry.relativePath).exists: resolved =>
-        !SafePaths.hasSymlinkSegment(normalizedRoot, resolved) &&
-          Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) &&
-          digestRegularFile(resolved).contains(entry.sha256)
+    if !Files.isDirectory(normalizedRoot, LinkOption.NOFOLLOW_LINKS) ||
+      metadata.fileChecksums.isEmpty
+    then false
+    else
+      val messageDigest = Sha256.newMessageDigest()
+      val buffer        = Sha256.newBuffer()
+      val verifiedDirs  = mutable.HashSet[Path](normalizedRoot)
+      metadata.fileChecksums.forall: entry =>
+        SafePaths.resolveInside(normalizedRoot, entry.relativePath).exists: resolved =>
+          !SafePaths.hasSymlinkSegment(normalizedRoot, resolved, verifiedDirs) &&
+            Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) &&
+            digestRegularFile(resolved, messageDigest, buffer).contains(entry.sha256)
 
   /** Whether either metadata filename exists (including as a symlink) in `installDir`. */
   private[core] def hasAnyMetadataFile(installDir: Path): Boolean = metadataFileNames.exists:
@@ -288,20 +294,29 @@ object InstalledMetadata:
     builder.toString
 
   private def unescapePath(value: String): Option[String] =
-    @tailrec
-    def loop(index: Int, acc: List[Char]): Option[String] =
-      if index >= value.length then Some(acc.reverse.mkString)
-      else if value.charAt(index) == '\\' then
-        if index + 1 >= value.length then None
+    val builder = new java.lang.StringBuilder(value.length)
+    var index   = 0
+    var valid   = true
+    while index < value.length && valid do
+      val ch = value.charAt(index)
+      if ch == '\\' then
+        if index + 1 >= value.length then valid = false
         else
           value.charAt(index + 1) match
-            case '\\' => loop(index + 2, '\\' :: acc)
-            case 'n'  => loop(index + 2, '\n' :: acc)
-            case 'r'  => loop(index + 2, '\r' :: acc)
-            case _    => None
-      else loop(index + 1, value.charAt(index) :: acc)
-
-    loop(0, Nil)
+            case '\\' =>
+              val _ = builder.append('\\')
+              index += 2
+            case 'n' =>
+              val _ = builder.append('\n')
+              index += 2
+            case 'r' =>
+              val _ = builder.append('\r')
+              index += 2
+            case _ => valid = false
+      else
+        val _ = builder.append(ch)
+        index += 1
+    if valid then Some(builder.toString) else None
 
   private def trimSpaces(value: String): String =
     var start = 0
@@ -316,22 +331,30 @@ object InstalledMetadata:
   private def digestAll(
       files: Vector[(String, Path)]
   ): Either[String, Vector[InstalledFileChecksum]] =
-    val builder = Vector.newBuilder[InstalledFileChecksum]
-    var error   = Option.empty[String]
-    val iter    = files.iterator
+    val messageDigest = Sha256.newMessageDigest()
+    val buffer        = Sha256.newBuffer()
+    val builder       = Vector.newBuilder[InstalledFileChecksum]
+    var error         = Option.empty[String]
+    val iter          = files.iterator
     while iter.hasNext && error.isEmpty do
       val (relative, path) = iter.next()
-      digestRegularFile(path) match
+      digestRegularFile(path, messageDigest, buffer) match
         case Right(digest) => val _ = builder += InstalledFileChecksum(relative, digest)
         case Left(message) => error = Some(s"$relative: $message")
     error.toLeft(builder.result())
 
-  private def digestRegularFile(path: Path): Either[String, Sha256Digest] = Try:
+  private def digestRegularFile(
+      path: Path,
+      messageDigest: MessageDigest,
+      buffer: Array[Byte]
+  ): Either[String, Sha256Digest] = Try:
     Using.resource(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)): input =>
       Sha256
         .digestStream(
           input,
           maxInstalledFileBytes,
+          messageDigest,
+          buffer,
           onLimitExceeded = (actual, limit) =>
             s"installed file size $actual exceeds max allowed $limit bytes"
         )

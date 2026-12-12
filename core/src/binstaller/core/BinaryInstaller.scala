@@ -22,11 +22,21 @@ object BinaryInstaller:
    * propagated unchanged.
    */
   def useDefault[A](use: BinaryInstaller => A): A =
+    useDefault(SudoCredentialProvider.unavailable)(use)
+
+  /**
+   * Use a production installer backed by one shared JDK HTTP client and an explicit sudo credential
+   * boundary.
+   *
+   * The shared HTTP client is closed deterministically after `use` returns or throws.
+   */
+  def useDefault[A](sudoCredentials: SudoCredentialProvider)(use: BinaryInstaller => A): A =
     Using.resource(RuntimeHttpClient.create()): httpClient =>
       val installer = DirectBinaryInstaller(
         JdkBinaryDownloadClient(httpClient),
         InstallFileSystem.nio,
-        CommandExecutor.process
+        CommandExecutor.process,
+        sudoCredentials
       )
       use(BinaryInstallerService.resolving(
         JdkHttpTextClient(httpClient),

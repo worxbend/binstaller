@@ -1,19 +1,18 @@
 package binstaller.core
 
-import binstaller.config.ChecksumAlgorithm
-import binstaller.config.Sha256Digest
-
 import java.nio.file.Path
 
 private[core] final case class InstallerRunStatistics(installed: Int, failed: Int, skipped: Int)
 
 private[core] object InstallerRunStatistics:
 
-  def fromResult(result: InstallerResult): InstallerRunStatistics = InstallerRunStatistics(
-    installed = result.terminalResults.count(_.isInstanceOf[TerminalToolResult.Completed]),
-    failed = result.terminalResults.count(_.isInstanceOf[TerminalToolResult.Failed]),
-    skipped = result.skippedTools
-  )
+  def fromResult(result: InstallerResult): InstallerRunStatistics =
+    var installed = 0
+    var failed    = 0
+    result.terminalResults.foreach:
+      case _: TerminalToolResult.Completed => installed += 1
+      case _: TerminalToolResult.Failed    => failed += 1
+    InstallerRunStatistics(installed = installed, failed = failed, skipped = result.skippedTools)
 
 private[core] enum LegacyLockValidationError:
   case InvalidPath(error: LockCommandError)
@@ -29,6 +28,13 @@ private[core] final class ResolvingBinaryInstallerService(
     profileSource: ProfileSource
 ) extends BinaryInstaller:
 
+  private final case class PreparedEventedRun(
+      prepared: PreparedPlan,
+      statePath: Option[String],
+      safeStatePath: Option[String],
+      lockedProvenance: Option[LockedApplyProvenance]
+  )
+
   def plan(request: PlanRequest): Either[ResolvePlanError, ResolvedPlan] =
     resolveSelectedPreparedPlan(request.profile, request.selection).map(_.plan)
 
@@ -41,50 +47,20 @@ private[core] final class ResolvingBinaryInstallerService(
   def planWithEvents(
       options: InstallerOptions,
       eventObserver: InstallerEventObserver
-  ): InstallerResult =
-    val eventContext = InstallerEventContext.start(eventObserver)
-    renderSelectedPlanWithEvents(options, eventContext)
+  ): InstallerResult = executeEventedRun(options, eventObserver): (run, _) =>
+    PlanRenderer.render(run.prepared.plan, run.statePath, run.lockedProvenance)
 
   def applyWithEvents(
       options: InstallerOptions,
       eventObserver: InstallerEventObserver
-  ): InstallerResult =
-    val eventContext = InstallerEventContext.start(eventObserver)
-    eventContext.emit(InstallerEvent.ResolvingStarted(
-      RenderSafety.display(options.configPath, resolutionOptions.redactions),
-      _
-    ))
-    // Both failure channels are already rendered InstallerResults, so the whole thing is one flat
-    // sequence and the happy path stays at the top indentation level rather than the bottom of a
-    // three-deep pyramid.
-    val outcome =
-      for
-        prepared <- resolveSelectedPreparedPlan(options)
-          .left.map(error => failed(renderError(error), eventContext))
-        lockedProvenance <- validateLockIfRequested(options, prepared)
-          .left.map(error => failed(renderLegacyLockValidationError(error), eventContext))
-      yield
-        val lockedPrepared = lockedProvenance.fold(prepared)(applyLockedChecksums(prepared, _))
-        val statePath      = StatePathResolver.selected(options, lockedPrepared.plan)
-        val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
-        eventContext.emit(InstallerEvent.PlanReady(
-          lockedPrepared.plan.tools.map(_.name),
-          safeStatePath,
-          _
-        ))
-        val result = StatefulApplyRunner.run(
-          options,
-          lockedPrepared,
-          installer,
-          stateStore,
-          eventContext
-        )
-        emitSummary(result, safeStatePath, eventContext)
-        result
-    outcome.merge
+  ): InstallerResult = executeEventedRun(options, eventObserver): (run, eventContext) =>
+    StatefulApplyRunner.run(options, run.prepared, installer, stateStore, eventContext)
 
   def versions(options: InstallerOptions): InstallerResult =
-    resolveSelectedPreparedPlan(options).fold(renderError, renderVersions)
+    resolveSelectedPreparedPlan(options).fold(
+      renderError,
+      VersionsReportRenderer.render(_, httpTextClient)
+    )
 
   def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
     val result = LegacyPathParser
@@ -96,37 +72,49 @@ private[core] final class ResolvingBinaryInstallerService(
           .left
           .map(LockCommandError.ResolutionFailed.apply)
           .flatMap(prepared => writeLock(prepared, outputPath))
-    result.fold(renderLockCommandError, renderLockReport)
+    result.fold(
+      renderLockCommandError,
+      LockReportRenderer.render(_, resolutionOptions.redactions)
+    )
 
-  private def renderSelectedPlanWithEvents(
+  private def executeEventedRun(
+      options: InstallerOptions,
+      eventObserver: InstallerEventObserver
+  )(execute: (PreparedEventedRun, InstallerEventContext) => InstallerResult): InstallerResult =
+    val eventContext = InstallerEventContext.start(eventObserver)
+    prepareEventedRun(options, eventContext) match
+      case Left(failure) => failure
+      case Right(run)    =>
+        val result = execute(run, eventContext)
+        emitSummary(result, run.safeStatePath, eventContext)
+        result
+
+  private def prepareEventedRun(
       options: InstallerOptions,
       eventContext: InstallerEventContext
-  ): InstallerResult =
+  ): Either[InstallerResult, PreparedEventedRun] =
     eventContext.emit(InstallerEvent.ResolvingStarted(
       RenderSafety.display(options.configPath, resolutionOptions.redactions),
       _
     ))
-    val outcome =
-      for
-        prepared <- resolveSelectedPreparedPlan(options)
-          .left.map(error => failed(renderError(error), eventContext))
-        statePath <- validatedStatePath(options, prepared.plan)
-          .left.map(error => failed(renderStateError(error), eventContext))
-        lockedProvenance <- validateLockIfRequested(options, prepared)
-          .left.map(error => failed(renderLegacyLockValidationError(error), eventContext))
-      yield
-        // The plan shows the checksums apply would verify, so it takes the same locked overlay.
-        val lockedPrepared = lockedProvenance.fold(prepared)(applyLockedChecksums(prepared, _))
-        val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
-        eventContext.emit(InstallerEvent.PlanReady(
-          lockedPrepared.plan.tools.map(_.name),
-          safeStatePath,
-          _
-        ))
-        val result = PlanRenderer.render(lockedPrepared.plan, statePath, lockedProvenance)
-        emitSummary(result, safeStatePath, eventContext)
-        result
-    outcome.merge
+    // Both plan and apply validate the state path before the lock gate, which downloads every
+    // selected artifact; sharing one pipeline keeps the two commands from drifting apart.
+    for
+      prepared <- resolveSelectedPreparedPlan(options)
+        .left.map(error => failed(renderError(error), eventContext))
+      statePath <- validatedStatePath(options, prepared.plan)
+        .left.map(error => failed(renderStateError(error), eventContext))
+      lockedProvenance <- validateLockIfRequested(options, prepared)
+        .left.map(error => failed(renderLegacyLockValidationError(error), eventContext))
+    yield
+      val lockedPrepared = lockedProvenance.fold(prepared)(_.applyTo(prepared))
+      val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
+      eventContext.emit(InstallerEvent.PlanReady(
+        lockedPrepared.plan.tools.map(_.name),
+        safeStatePath,
+        _
+      ))
+      PreparedEventedRun(lockedPrepared, statePath, safeStatePath, lockedProvenance)
 
   private def resolveSelectedPreparedPlan(
       options: InstallerOptions
@@ -179,8 +167,7 @@ private[core] final class ResolvingBinaryInstallerService(
     .map(LockCommandError.SaveFailed.apply)
     .map(_ => LockReport(normalizedPath, merged.lockFile, merged.keptEntries))
 
-  // Plan prints the state file apply would use, so it holds that name to apply's rule. Checked
-  // before the lock gate, which downloads every selected artifact.
+  // Checked before the lock gate, which downloads every selected artifact.
   private def validatedStatePath(
       options: InstallerOptions,
       plan: ResolvedPlan
@@ -219,48 +206,6 @@ private[core] final class ResolvingBinaryInstallerService(
       )
     )
 
-  private def renderVersions(prepared: PreparedPlan): InstallerResult =
-    val statuses = GitHubReleaseVersions.versionStatusByTool(prepared.plan, httpTextClient)
-    val rows     = prepared.plan.tools.map: tool =>
-      VersionSummaryRow(
-        packageName = tool.name.value,
-        version = ResolvedVersion.render(tool.version),
-        newer = statuses.get(tool.name) match
-          case Some(GitHubReleaseVersions.LatestReleaseStatus.Newer(tag)) =>
-            NewerVersionStatus.Available(tag)
-          case Some(GitHubReleaseVersions.LatestReleaseStatus.UpToDate) =>
-            NewerVersionStatus.UpToDate
-          case _ => NewerVersionStatus.Unknown
-      )
-    // Redact once here, before the rows leave core, so a renderer consuming `versionRows` gets the
-    // same protection as one reading `lines`.
-    val safeRows = rows.map: row =>
-      row.copy(
-        packageName = RenderSafety.display(row.packageName, prepared.plan.redactions),
-        version = RenderSafety.display(row.version, prepared.plan.redactions),
-        newer = row.newer match
-          case NewerVersionStatus.Available(tag) =>
-            NewerVersionStatus.Available(RenderSafety.display(tag, prepared.plan.redactions))
-          case other => other
-      )
-    // Compute table layout from the already-redacted and scrubbed `safeRows` so column widths
-    // stay aligned when redactions trigger and never leak original secret lengths via padding.
-    InstallerResult(
-      "binstaller versions" +: renderVersionSummaryTable(safeRows),
-      InstallerRunStatus.Succeeded,
-      versionRows = safeRows
-    )
-
-  private def renderVersionSummaryTable(rows: Vector[VersionSummaryRow]): Vector[String] =
-    val headers =
-      VersionSummaryRow("package", "version", NewerVersionStatus.Available("newer version"))
-    val displayRows = headers +: rows
-    val layout      = VersionSummaryRow.layoutFor(displayRows)
-    displayRows.map: row =>
-      s"${row.packageName.padTo(layout.packageWidth, ' ')}  " +
-        s"${row.version.padTo(layout.versionWidth, ' ')}  " +
-        NewerVersionStatus.render(row.newer)
-
   // The resolved plan's redactions are a copy of resolutionOptions.redactions, so the options
   // field redacts error surfaces even on paths where resolution failed and no plan exists.
   private def renderError(error: ResolvePlanError): InstallerResult = InstallerResult(
@@ -271,21 +216,6 @@ private[core] final class ResolvingBinaryInstallerService(
   private def renderLockCommandError(error: LockCommandError): InstallerResult = InstallerResult(
     LockCommandError.renderLines(error, resolutionOptions.redactions),
     InstallerRunStatus.Failed
-  )
-
-  private def renderLockReport(report: LockReport): InstallerResult = InstallerResult(
-    RenderSafety.displayLines(
-      Vector(
-        s"wrote lock file: ${report.path}",
-        s"profile: ${report.lockFile.profileName}",
-        s"manifest fingerprint: ${report.lockFile.manifestFingerprint}",
-        s"tools: ${report.lockFile.tools.size}",
-        s"kept from existing lock file: ${report.keptEntries}",
-        s"checksums: ${LockFileChecksum.summary(report.lockFile.tools)}"
-      ),
-      resolutionOptions.redactions
-    ),
-    InstallerRunStatus.Succeeded
   )
 
   private def validateLockIfRequested(
@@ -318,31 +248,3 @@ private[core] final class ResolvingBinaryInstallerService(
     LockedApplyError.renderLines(error, resolutionOptions.redactions),
     InstallerRunStatus.Failed
   )
-
-  /**
-   * Pin each tool that the manifest leaves without a checksum to its locked digest.
-   *
-   * A tool with its own checksum keeps it. Lock validation already proved the locked digest equal,
-   * and the tool's own source says where the value came from.
-   */
-  private def applyLockedChecksums(
-      prepared: PreparedPlan,
-      locked: LockedApplyProvenance
-  ): PreparedPlan = prepared.copy(plan = prepared.plan.copy(tools = prepared.plan.tools.map: tool =>
-    lockedChecksum(tool, locked).fold(tool): checksum =>
-      tool.copy(download = tool.download.copy(checksum = Some(checksum)))))
-
-  private def lockedChecksum(
-      tool: ResolvedTool,
-      locked: LockedApplyProvenance
-  ): Option[ResolvedChecksum] =
-    if tool.download.checksum.nonEmpty then None
-    else
-      locked.tools.get(tool.name).flatMap(_.checksum).map: checksum =>
-        ResolvedChecksum(
-          ChecksumAlgorithm.Sha256,
-          // Lock validation already rejected a malformed locked digest, so no parse is repeated
-          // here. A value that still got through matches no artifact, and apply refuses the tool.
-          Sha256Digest.trusted(checksum.value),
-          ResolvedChecksumSource.Locked(locked.path)
-        )

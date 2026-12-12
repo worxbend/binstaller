@@ -32,8 +32,7 @@ private[cli] object CliVersionsOutput:
       rows: Vector[VersionSummaryRow],
       outputStyle: CliOutputStyle
   ): Vector[String] =
-    val header =
-      VersionSummaryRow("package", "version", NewerVersionStatus.Available("newer version"))
+    val header = VersionSummaryRow.header
     // The header participates in the width computation exactly as it does in core, so the two
     // tables line up column for column.
     val layout = VersionSummaryRow.layoutFor(header +: rows)

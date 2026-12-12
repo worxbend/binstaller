@@ -10,6 +10,7 @@ import java.time.Duration
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
+import scala.util.Using
 
 /** Expected failure from a text version resolver. */
 final case class HttpTextError(
@@ -34,8 +35,16 @@ object HttpTextClient:
   /**
    * JDK HTTP implementation with HTTPS and a timeout. The JDK client never follows a redirect on
    * its own: every hop goes through the guarded loop in `RuntimeHttpClient`.
+   *
+   * Prefer [[useJdk]] or [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup
+   * matters.
    */
   def jdk: HttpTextClient = JdkHttpTextClient(RuntimeHttpClient.create())
+
+  /** Use a JDK text client backed by an owned `HttpClient` closed after `use`. */
+  def useJdk[A](use: HttpTextClient => A): A = Using.resource(RuntimeHttpClient.create()):
+    httpClient =>
+      use(JdkHttpTextClient(httpClient))
 
 private[core] final class JdkHttpTextClient(
     client: HttpClient,
@@ -43,7 +52,9 @@ private[core] final class JdkHttpTextClient(
     bodyTimeout: Duration = RuntimeHttpClient.requestTimeout
 ) extends HttpTextClient:
 
-  private val maxResponseBytes = 4L * 1024L * 1024L
+  private val maxResponseBytes       = 4L * 1024L * 1024L
+  private val maxInitialBufferBytes  = 64 * 1024
+  private val defaultInitialBufBytes = 4 * 1024
 
   def getTextWithProvenance(
       url: String
@@ -53,16 +64,34 @@ private[core] final class JdkHttpTextClient(
     hostGuard,
     (message, provenance) => HttpTextError(url, message, provenance)
   ): result =>
-    Try(RuntimeHttpBody.readWithDeadline(
-      result.response.body(),
-      bodyTimeout,
-      s"text response body timed out after ${bodyTimeout.toSeconds}s"
-    )(readBounded(_, maxResponseBytes))).toEither.left.map(Diagnostics.describe).flatten
-      .map(text => HttpTextResponse(text, result.provenance))
-      .left.map(message => HttpTextError(url, message, Some(result.provenance)))
+    val declaredLength = RuntimeHttpBody.contentLength(result.response)
+    declaredLength match
+      case Some(length) if length > maxResponseBytes =>
+        RuntimeHttpBody.closeAfterFailure(result.response.body())
+        Left(HttpTextError(
+          url,
+          s"text response exceeds max allowed $maxResponseBytes bytes",
+          Some(result.provenance)
+        ))
+      case _ =>
+        val initialCapacity = declaredLength
+          .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
+          .getOrElse(defaultInitialBufBytes)
+        Try(RuntimeHttpBody.readWithDeadline(
+          result.response.body(),
+          bodyTimeout,
+          s"text response body timed out after ${bodyTimeout.toSeconds}s"
+        )(readBounded(_, maxResponseBytes, initialCapacity))).toEither
+          .left.map(Diagnostics.describe).flatten
+          .map(text => HttpTextResponse(text, result.provenance))
+          .left.map(message => HttpTextError(url, message, Some(result.provenance)))
 
-  private def readBounded(input: InputStream, maxBytes: Long): Either[String, String] = Try:
-    val output = ByteArrayOutputStream()
+  private def readBounded(
+      input: InputStream,
+      maxBytes: Long,
+      initialCapacity: Int
+  ): Either[String, String] = Try:
+    val output = ByteArrayOutputStream(initialCapacity)
     val buffer = Array.ofDim[Byte](8192)
     var total  = 0L
     var count  = input.read(buffer)

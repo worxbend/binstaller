@@ -7,7 +7,7 @@ import upickle.default.*
 
 import binstaller.core.ToolNameCodec.given
 
-/** Expected lock-file write failure. */
+/** Expected failure while loading, decoding, or writing a lock file. */
 enum LockFileError:
   case Missing(path: Path)
   case ReadFailed(path: Path, message: String)
@@ -99,16 +99,20 @@ object LockFileChecksum:
 
   /** Summarize checksum states across lock-file tools. */
   def summary(tools: Vector[LockFileTool]): String =
-    val sources    = tools.flatMap(_.checksum).map(_.source)
-    val configured = sources.count(_ == LockedChecksumSource.Configured)
-    val discovered = sources.count:
-      case _: LockedChecksumSource.Discovered => true
-      case _                                  => false
-    val inspected = sources.count(_ == LockedChecksumSource.Inspected)
-    // Always 0 for a lock `binstaller lock` wrote, which records an inspected digest when the
-    // manifest pins none. Still counted because the persisted field is optional, so a lock file
-    // that was edited by hand can lack it.
-    val missing = tools.count(_.checksum.isEmpty)
+    var configured = 0
+    var discovered = 0
+    var inspected  = 0
+    var missing    = 0
+    tools.foreach: tool =>
+      tool.checksum match
+        case None           => missing += 1
+        case Some(checksum) => checksum.source match
+            case LockedChecksumSource.Configured    => configured += 1
+            case _: LockedChecksumSource.Discovered => discovered += 1
+            case LockedChecksumSource.Inspected     => inspected += 1
+    // `missing` is always 0 for a lock `binstaller lock` wrote, which records an inspected digest
+    // when the manifest pins none. Still counted because the persisted field is optional, so a
+    // lock file edited by hand can lack it.
     s"configured $configured, discovered $discovered, inspected $inspected, missing $missing"
 
 /** Lock-file JSON codecs and constructors. */
@@ -125,7 +129,7 @@ object LockFile:
   /** JSON codec for complete lock files. */
   given ReadWriter[LockFile] = macroRW
 
-/** Boundary for atomically saving lock files. */
+/** Boundary for loading and atomically saving lock files. */
 trait LockFileStore:
   /** Load a lock file. */
   def load(path: Path): Either[LockFileError, LockFile]

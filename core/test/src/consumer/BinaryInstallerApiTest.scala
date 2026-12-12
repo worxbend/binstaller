@@ -210,6 +210,72 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(InstalledMetadata.metadataFileNames ==
         Set(".binstaller-version", ".binstaller-checksum"))
 
+    test("external CommandExecutor can write and redact CommandInput.SecretLine"):
+      val secretValue = "sudo-secret-pass-42"
+      val secret      = SecretText.fromString(secretValue)
+      val input       = CommandInput.SecretLine(secret)
+      var captured    = ""
+      val executor    = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          val buffer = java.io.ByteArrayOutputStream()
+          spec.input.writeTo(buffer)
+          captured = buffer.toString(java.nio.charset.StandardCharsets.UTF_8)
+          val redacted = spec.input.redact(CommandOutput(
+            stdout = s"echo $secretValue ok",
+            stderr = s"err $secretValue"
+          ))
+          Left(CommandExecutionError(
+            spec,
+            spec.input.redact(s"bad $secretValue"),
+            Some(1),
+            redacted
+          ))
+
+      val spec = CommandSpec(Vector("sudo", "-S", "true"), Path.of("."), Map.empty, input)
+      executor.run(spec) match
+        case Left(error) =>
+          assert(captured == s"$secretValue\n")
+          assert(error.message == "bad <redacted>")
+          assert(error.output.stdout == "echo <redacted> ok")
+          assert(error.output.stderr == "err <redacted>")
+          assert(secret.toString == "<redacted>")
+        case Right(()) => throw new java.lang.AssertionError("expected CommandExecutionError")
+
+    test("PlanResolver.resolve accepts ToolSelection directly on a BinaryDistributionProfile"):
+      val profile = ConfigModule.loadString(profileYaml) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected load error: $error")
+      val options = ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64"))
+      val result  = PlanResolver.resolve(
+        profile,
+        options,
+        ThrowingHttpTextClient(),
+        ToolSelection(Vector("alpha"), Vector.empty)
+      )
+      result match
+        case Right(plan) => assert(plan.tools.map(_.name.value) == Vector("alpha"))
+        case Left(error) =>
+          throw new java.lang.AssertionError(s"expected resolved plan, got $error")
+
+    test(
+      "SudoPassword hides secret fields, ExecutableInstallMode validates octal, and resource scopes work"
+    ):
+      val password = SudoPassword.fromString("top-secret")
+      assert(password.toString == "<redacted>")
+      assert(!password.isInstanceOf[java.io.Serializable])
+      assert(!password.isInstanceOf[Product])
+
+      assert(ExecutableInstallMode.fromString("0755") == Right(ExecutableInstallMode.default))
+      assert(ExecutableInstallMode.fromString("not-octal").isLeft)
+      assert(VersionSummaryRow.header.packageName == "package")
+
+      assert(BinaryInstaller.useDefault(SudoCredentialProvider.unavailable)(_ => "ok") == "ok")
+      assert(DirectBinaryInstaller.useDefault(_ => "ok") == "ok")
+      assert(BinaryDownloadClient.useJdk(_ => "ok") == "ok")
+      assert(BinaryDownloadClient.useJdk(BinaryDownloadLimits.default)(_ => "ok") == "ok")
+      assert(HttpTextClient.useJdk(_ => "ok") == "ok")
+      assert(BinaryMetadataClient.useJdk(_ => "ok") == "ok")
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),

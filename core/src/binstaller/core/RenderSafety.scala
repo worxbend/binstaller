@@ -27,11 +27,12 @@ object SensitiveValueRedactions:
   /**
    * Derive sensitive values from environment-like variables by inspecting variable names.
    *
-   * Note: in production this is always empty, because [[RuntimeTemplateEnvironment.allowed]] admits
+   * Note: in production this is always empty, because `RuntimeTemplateEnvironment.allowed` admits
    * only non-secret names (HOME/USER/XDG_*), none of which are sensitive-named. It is real
    * defense-in-depth only for callers that inject their own runtime variables (and if the allowlist
-   * ever grows to include a secret-named var). Control-character scrubbing in [[display]] is
-   * unconditional and independent of this list — that is the always-on protection.
+   * ever grows to include a secret-named var). Control-character scrubbing in
+   * [[RenderSafety.display]] is unconditional and independent of this list — that is the always-on
+   * protection.
    */
   def fromRuntimeVariables(values: Map[String, String]): SensitiveValueRedactions =
     val redactedValues = values.toVector.collect:

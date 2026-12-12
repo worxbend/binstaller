@@ -1,10 +1,10 @@
 package binstaller.cli
 
+import binstaller.core.BinaryInstaller
 import binstaller.core.BinaryInstallerService
 import binstaller.core.ApplyParallelism
 import binstaller.core.ApplyParallelismError
 import binstaller.core.ForceInstalled
-import binstaller.core.HttpTextClient
 import binstaller.core.InstallerOptions
 import binstaller.core.InstallerResult
 import binstaller.core.InstallerRunStatus
@@ -44,7 +44,8 @@ object CliModule:
       out: PrintWriter,
       err: PrintWriter,
       outputStyle: CliOutputStyle
-  ): Int = commandLine(productionService(err), out, err, outputStyle).execute(args*)
+  ): Int = BinaryInstaller.useDefault(TerminalSudoCredentialProvider(err)): service =>
+    commandLine(service, out, err, outputStyle).execute(args*)
 
   /** Build the root command with an injectable core service. */
   def commandLine(
@@ -87,9 +88,6 @@ object CliModule:
   private def helpAnsi(outputStyle: CliOutputStyle): CommandLine.Help.Ansi = outputStyle match
     case CliOutputStyle.Ansi  => CommandLine.Help.Ansi.ON
     case CliOutputStyle.Plain => CommandLine.Help.Ansi.OFF
-
-  private def productionService(err: PrintWriter): BinaryInstallerService =
-    BinaryInstallerService.resolving(HttpTextClient.jdk, TerminalSudoCredentialProvider(err))
 
   private def newCommandLine(
       command: Callable[Integer],

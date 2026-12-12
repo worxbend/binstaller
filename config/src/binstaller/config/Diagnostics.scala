@@ -19,7 +19,7 @@ import java.nio.file.NoSuchFileException
  * This lives in `config`, the lowest module, so `core` and `cli` can both use it without adding an
  * edge to the module graph.
  */
-object Diagnostics:
+private[binstaller] object Diagnostics:
 
   /**
    * Message text for `error`, falling back to the deepest cause's message and finally to its class

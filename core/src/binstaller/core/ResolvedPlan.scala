@@ -105,7 +105,7 @@ final case class ResolvedPlan(
  * Resolved profile-wide policy used by apply execution.
  *
  * No field has a default. The allowances are *derived* from `mode` plus the manifest's explicit
- * overrides by [[ManifestPolicy.allowance]], so a default would let a caller assemble a fully
+ * overrides by `ManifestPolicy.allowance`, so a default would let a caller assemble a fully
  * permissive policy without `mode` ever being consulted — an object in a state the derivation
  * cannot produce. Build one with [[ResolvedPolicy.fromManifest]] or [[ResolvedPolicy.restricted]].
  */
@@ -178,6 +178,11 @@ final case class ResolvedTool(
 enum ResolvedVersion:
   case Concrete(value: String, provenance: Option[UrlProvenance] = None)
   case DynamicLatestUrl(note: Option[String])
+
+  /** Whether this version comes from a dynamic latest-URL source. */
+  def isDynamicLatestUrl: Boolean = this match
+    case ResolvedVersion.DynamicLatestUrl(_) => true
+    case ResolvedVersion.Concrete(_, _)      => false
 
 /** Rendering helpers for resolved versions. */
 object ResolvedVersion:

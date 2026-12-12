@@ -12,10 +12,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
-import scala.jdk.OptionConverters.*
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
+import scala.util.Using
 
 /** Expected failure from a binary download. */
 final case class BinaryDownloadError(
@@ -24,8 +24,8 @@ final case class BinaryDownloadError(
     provenance: Option[UrlProvenance] = None
 )
 
-/** Downloaded artifact bytes paired with effective URL metadata. */
-final case class BinaryDownloadResult(bytes: Array[Byte], provenance: UrlProvenance)
+/** Downloaded artifact bytes paired with effective URL metadata. Test-facing helper. */
+private[core] final case class BinaryDownloadResult(bytes: Array[Byte], provenance: UrlProvenance)
 
 /** File-backed downloaded artifact used by the installation pipeline. */
 final case class BinaryDownloadArtifact(
@@ -77,8 +77,26 @@ trait BinaryDownloadClient:
 
 /** Binary download client constructors. */
 object BinaryDownloadClient:
-  /** JDK HTTP implementation with HTTPS, redirects, timeout, size, and body-time limits. */
-  def jdk: BinaryDownloadClient = JdkBinaryDownloadClient(RuntimeHttpClient.create())
+
+  /**
+   * JDK HTTP implementation with HTTPS, redirects, timeout, size, and body-time limits.
+   *
+   * Prefer [[useJdk]] or [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup
+   * matters.
+   */
+  def jdk: BinaryDownloadClient = jdk(BinaryDownloadLimits.default)
+
+  /** JDK HTTP implementation configured with explicit body size and timeout limits. */
+  def jdk(limits: BinaryDownloadLimits): BinaryDownloadClient =
+    JdkBinaryDownloadClient(RuntimeHttpClient.create(), limits)
+
+  /** Use a JDK binary download client backed by an owned `HttpClient` closed after `use`. */
+  def useJdk[A](use: BinaryDownloadClient => A): A = useJdk(BinaryDownloadLimits.default)(use)
+
+  /** Use a JDK binary download client with explicit limits and deterministic `HttpClient` close. */
+  def useJdk[A](limits: BinaryDownloadLimits)(use: BinaryDownloadClient => A): A =
+    Using.resource(RuntimeHttpClient.create()): httpClient =>
+      use(JdkBinaryDownloadClient(httpClient, limits))
 
 /** Runtime limits applied while reading downloaded artifact bodies. */
 final case class BinaryDownloadLimits(maxBytes: Long, bodyTimeout: Duration)
@@ -132,9 +150,7 @@ private[core] final class JdkBinaryDownloadClient(
       response: HttpResponse[InputStream],
       progressObserver: BinaryDownloadProgressObserver
   ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
-    val totalBytes = response.headers().firstValue("Content-Length").toScala
-      .flatMap(_.trim.toLongOption)
-      .filter(_ >= 0L)
+    val totalBytes = RuntimeHttpBody.contentLength(response)
 
     totalBytes match
       case Some(length) if length > limits.maxBytes =>
@@ -226,11 +242,13 @@ private[core] object BoundedBinaryBodyReader:
     case Some(length) if length > limits.maxBytes =>
       Left(BinaryDownloadError(url, BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes)))
     case _ => (Try:
-        val deadline = nowNanos() + limits.bodyTimeout.toNanos
-        val digest   = MessageDigest.getInstance("SHA-256")
-        val buffer   = Array.ofDim[Byte](64 * 1024)
-        var total    = 0L
-        progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
+        val deadline       = nowNanos() + limits.bodyTimeout.toNanos
+        val digest         = MessageDigest.getInstance("SHA-256")
+        val buffer         = Array.ofDim[Byte](64 * 1024)
+        val reportProgress = progressObserver ne BinaryDownloadProgressObserver.none
+        var total          = 0L
+        if reportProgress then
+          progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
         var count = input.read(buffer)
         while count != -1 do
           rejectAfterDeadline(nowNanos(), deadline, limits.bodyTimeout)
@@ -241,10 +259,12 @@ private[core] object BoundedBinaryBodyReader:
             )
           output.write(buffer, 0, count)
           digest.update(buffer, 0, count)
-          progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, total, totalBytes))
+          if reportProgress then
+            progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, total, totalBytes))
           count = input.read(buffer)
         rejectAfterDeadline(nowNanos(), deadline, limits.bodyTimeout)
-        progressObserver.onProgress(BinaryDownloadProgress.Finished(url, total, totalBytes))
+        if reportProgress then
+          progressObserver.onProgress(BinaryDownloadProgress.Finished(url, total, totalBytes))
         Sha256Digest.trusted(Sha256.hex(digest.digest())) -> total
       ) match
         case Success(result) => Right(result)

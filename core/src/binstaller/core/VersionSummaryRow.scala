@@ -19,6 +19,10 @@ final case class VersionSummaryRow(
 /** Rendering helpers for the versions table. */
 object VersionSummaryRow:
 
+  /** Shared header row for both core's plain table and the CLI's styled versions table. */
+  val header: VersionSummaryRow =
+    VersionSummaryRow("package", "version", NewerVersionStatus.Available("newer version"))
+
   /** Column widths of the versions table, computed over every rendered row, header included. */
   final case class Layout(packageWidth: Int, versionWidth: Int)
 

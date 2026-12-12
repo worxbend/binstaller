@@ -22,7 +22,7 @@ import scala.util.Using
 import scala.util.control.NonFatal
 
 /** YAML loader used by [[ConfigModule]] and tests. */
-object ConfigLoader:
+private[config] object ConfigLoader:
 
   /** Read, parse, and validate a YAML profile from disk. */
   def load(path: Path): Either[ConfigLoadError, BinaryDistributionProfile] =

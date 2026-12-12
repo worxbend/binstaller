@@ -10,14 +10,14 @@ import scala.jdk.CollectionConverters.*
 /**
  * JVM-wide DNS guard. Every name resolution performed by the process — including the one the HTTP
  * client makes on its own connect path — is filtered so a hostname can only resolve to public
- * addresses. This is what actually closes the DNS-rebinding window: [[NetworkTargetGuard.validate]]
+ * addresses. This is what actually closes the DNS-rebinding window: `NetworkTargetGuard.validate`
  * and `validateResolved` are pre-checks the client re-resolves past, but the client cannot connect
  * to any address this resolver refuses to return.
  *
  * Registered via `META-INF/services/java.net.spi.InetAddressResolverProvider` in the app module so
  * it is active only in the shipped binary, never during library tests (a process-global DNS filter
  * would break any test that resolves a loopback address). The filtering logic is unit-tested
- * directly through [[GuardedInetAddressResolverProvider.guard]].
+ * directly through `GuardedInetAddressResolverProvider.guard`.
  */
 final class GuardedInetAddressResolverProvider extends InetAddressResolverProvider:
 

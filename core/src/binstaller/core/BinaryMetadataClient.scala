@@ -9,6 +9,7 @@ import java.time.Duration
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
+import scala.util.Using
 
 /** Expected failure from a binary metadata lookup. */
 final case class BinaryMetadataError(
@@ -41,8 +42,16 @@ object BinaryMetadataClient:
    * streamed GET (hashing in a single pass), not a HEAD. Under `--locked` the artifact is fetched
    * here for lock validation and again by the installer; this keeps lock validation all-or-nothing
    * (every tool verified before any install) without holding every artifact on disk at once.
+   *
+   * Prefer [[useJdk]] or [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup
+   * matters.
    */
   def jdk: BinaryMetadataClient = JdkBinaryMetadataClient(RuntimeHttpClient.create())
+
+  /** Use a JDK metadata client backed by an owned `HttpClient` closed after `use`. */
+  def useJdk[A](use: BinaryMetadataClient => A): A = Using.resource(RuntimeHttpClient.create()):
+    httpClient =>
+      use(JdkBinaryMetadataClient(httpClient))
 
 private[core] final class JdkBinaryMetadataClient(
     client: HttpClient,
@@ -59,17 +68,25 @@ private[core] final class JdkBinaryMetadataClient(
       hostGuard,
       (message, provenance) => BinaryMetadataError(url, message, provenance)
     ): result =>
-      Try(RuntimeHttpBody.readWithDeadline(
-        result.response.body(),
-        bodyTimeout,
-        BinaryMetadataError(
-          url,
-          s"metadata response body timed out after ${bodyTimeout.toSeconds}s",
-          Some(result.provenance)
-        )
-      )(inspectBody(url, _, result.provenance))).toEither.left.map(error =>
-        BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
-      ).flatten
+      RuntimeHttpBody.contentLength(result.response) match
+        case Some(length) if length > maxBytes =>
+          RuntimeHttpBody.closeAfterFailure(result.response.body())
+          Left(BinaryMetadataError(
+            url,
+            BinaryDownloadLimits.maxSizeMessage(length, maxBytes),
+            Some(result.provenance)
+          ))
+        case _ => Try(RuntimeHttpBody.readWithDeadline(
+            result.response.body(),
+            bodyTimeout,
+            BinaryMetadataError(
+              url,
+              s"metadata response body timed out after ${bodyTimeout.toSeconds}s",
+              Some(result.provenance)
+            )
+          )(inspectBody(url, _, result.provenance))).toEither.left.map(error =>
+            BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
+          ).flatten
 
   private def inspectBody(
       url: String,

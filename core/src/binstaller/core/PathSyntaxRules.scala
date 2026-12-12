@@ -24,9 +24,15 @@ private[core] object PathSyntaxRules:
     if value.trim.isEmpty then Left(Violation.Empty)
     else if value.exists(Character.isISOControl) then Left(Violation.ControlCharacters)
     else if value.contains('\\') then Left(Violation.Backslashes)
-    else if value.matches("^[A-Za-z]:.*") then Left(Violation.DrivePrefixed)
+    else if isDrivePrefixed(value) then Left(Violation.DrivePrefixed)
     else if hasTraversalSegment(value) then Left(Violation.TraversalSegments)
     else Right(())
+
+  private def isDrivePrefixed(value: String): Boolean = value.length >= 2 &&
+    value.charAt(1) == ':' && {
+      val first = value.charAt(0)
+      (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+    }
 
   // Fail closed: a value the platform path parser cannot read is treated as traversal rather
   // than waved through.

@@ -612,3 +612,92 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
       assert(applyLines == Vector(
         "locked apply refused by /locks/<redacted>.lock.json: mismatch"
       ))
+
+    test("shared checksum discovery URL is fetched once per plan resolution"):
+      val hashA = "a" * 64
+      val hashB = "b" * 64
+      val sums  = s"$hashA  alpha-1.0.0.tar.gz\n$hashB  beta-1.0.0.tar.gz\n"
+      var calls = 0
+      val http  = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          calls += 1
+          Right(HttpTextResponse(sums, UrlProvenance.direct(url)))
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: shared-sums
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |  vars: {}
+                   |  versions:
+                   |    v: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: v
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/alpha-${version}.tar.gz
+                   |          filename: alpha-${version}.tar.gz
+                   |          checksum:
+                   |            algorithm: sha256
+                   |            discover:
+                   |              type: sha256sum
+                   |              url: https://example.invalid/SHA256SUMS
+                   |        executables:
+                   |          - path: bin/alpha
+                   |    - name: beta
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: v
+                   |        installDir: /home/test/.apps/beta
+                   |        download:
+                   |          url: https://example.invalid/beta-${version}.tar.gz
+                   |          filename: beta-${version}.tar.gz
+                   |          checksum:
+                   |            algorithm: sha256
+                   |            discover:
+                   |              type: sha256sum
+                   |              url: https://example.invalid/SHA256SUMS
+                   |        executables:
+                   |          - path: bin/beta
+                   |""".stripMargin
+      val plan = resolve(yaml, http)
+      assert(calls == 1)
+      assert(plan.tools.flatMap(_.download.checksum.map(_.value.value)) == Vector(hashA, hashB))
+
+    test(
+      "repeated ${version} references on dynamic source emit one error without spurious URL error"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: dup-version-var
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowDynamicLatestUrls: true
+                   |    allowMissingChecksums: true
+                   |  vars: {}
+                   |  versions:
+                   |    dyn:
+                   |      dynamic:
+                   |        type: latest-url
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: dyn
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/${version}/alpha-${version}
+                   |          filename: alpha
+                   |        executables:
+                   |          - path: bin/alpha
+                   |""".stripMargin
+      val errors    = resolveErrors(yaml)
+      val urlErrors = errors.filter(_.path == "spec.plan[0].spec.download.url")
+      assert(urlErrors.count(_.message.contains("no concrete version is available")) == 1)
+      assert(!urlErrors.exists(_.message.toLowerCase(java.util.Locale.ROOT).contains("url")))

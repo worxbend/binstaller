@@ -179,6 +179,14 @@ enum TerminalToolResult:
   case Completed(toolName: ToolName, installDir: String, download: Option[UrlProvenance] = None)
   case Failed(toolName: ToolName, message: String)
 
+  /** Tool this terminal outcome belongs to. */
+  def toolName: ToolName
+
+  /** Whether this tool failed to install. */
+  def isFailed: Boolean = this match
+    case _: TerminalToolResult.Failed    => true
+    case _: TerminalToolResult.Completed => false
+
 /**
  * A rendered apply line paired with what it reports, so a renderer never has to read the text.
  *
