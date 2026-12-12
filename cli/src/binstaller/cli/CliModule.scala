@@ -3,6 +3,7 @@ package binstaller.cli
 import binstaller.core.BinaryInstallerService
 import binstaller.core.ApplyParallelism
 import binstaller.core.ApplyParallelismError
+import binstaller.core.ForceInstalled
 import binstaller.core.HttpTextClient
 import binstaller.core.InstallerOptions
 import binstaller.core.InstallerResult
@@ -330,7 +331,8 @@ private[cli] final class ApplyCommand(
   // code. Throwing from the setter needs a picocli ParameterException; a plain exception there
   // surfaces as a raw stack trace. An @Spec *field* would also NPE in the shipped binary, because
   // the native-image reflect config registers methods only.
-  private var parallelismValue: Int = ApplyParallelism.default.value
+  private var parallelismValue: Int          = ApplyParallelism.default.value
+  private var forceInstalled: ForceInstalled = ForceInstalled.Disabled
 
   @CliOption(
     names = Array("--parallelism"),
@@ -338,6 +340,14 @@ private[cli] final class ApplyCommand(
     description = Array("Number of tools to download and stage concurrently. Default: 4.")
   )
   def setParallelism(value: Int): Unit = parallelismValue = value
+
+  @CliOption(
+    names = Array("--force-installed"),
+    description = Array(
+      "Reinstall tools even when the installed version and checksum already match."
+    )
+  )
+  def setForceInstalled(value: Boolean): Unit = forceInstalled = ForceInstalled.fromFlag(value)
 
   override def call(): Integer = ApplyParallelism.fromInt(parallelismValue) match
     case Left(error) =>
@@ -347,7 +357,10 @@ private[cli] final class ApplyCommand(
       err.println(s"--parallelism ${ApplyParallelismError.render(error)}")
       Integer.valueOf(CommandLine.ExitCode.USAGE)
     case Right(parallelism) =>
-      val options = installerOptions.copy(applyParallelism = parallelism)
+      val options = installerOptions.copy(
+        applyParallelism = parallelism,
+        forceInstalled = forceInstalled
+      )
       render(runApply(options))
 
   private def runApply(options: InstallerOptions): InstallerResult =

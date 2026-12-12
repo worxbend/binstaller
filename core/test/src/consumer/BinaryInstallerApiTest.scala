@@ -2,10 +2,12 @@ package consumer
 
 import binstaller.config.ConfigModule
 import binstaller.config.Sha256Digest
+import binstaller.config.ToolName
 import binstaller.core.*
 import utest.*
 
 import java.nio.file.Path
+import java.time.Duration
 
 /** Consumer-level coverage for the public embedded API, from outside `binstaller.core`. */
 object BinaryInstallerApiTest extends TestSuite:
@@ -123,6 +125,58 @@ object BinaryInstallerApiTest extends TestSuite:
           None
         catch case error: IllegalStateException => Some(error)
       assert(failure.exists(_.getMessage == "callback failed"))
+
+    test(
+      "additive ForceInstalled, VersionTransition, and InstalledMetadata APIs are accessible to consumers"
+    ):
+      assert(ForceInstalled.fromFlag(false) == ForceInstalled.Disabled)
+      assert(ForceInstalled.fromFlag(true) == ForceInstalled.Enabled)
+      val options = legacyOptions().copy(forceInstalled = ForceInstalled.Enabled)
+      assert(options.forceInstalled == ForceInstalled.Enabled)
+
+      val alpha = ToolName.fromString("alpha") match
+        case Right(value) => value
+        case Left(error)  =>
+          throw new java.lang.AssertionError(s"unexpected tool name error: $error")
+      val installed = VersionTransition.forCompleted(alpha, None, "1.0.0")
+      val updated   = VersionTransition.forCompleted(alpha, Some("1.0.0"), "2.0.0")
+      val reinstall = VersionTransition.forCompleted(alpha, Some("2.0.0"), "2.0.0")
+      assert(installed.outcome == VersionTransitionOutcome.Installed)
+      assert(updated.outcome == VersionTransitionOutcome.Updated)
+      assert(reinstall.outcome == VersionTransitionOutcome.Reinstalled)
+      assert(VersionTransition.render(installed) == "alpha: none -> 1.0.0 (installed)")
+      assert(VersionTransition.render(updated) == "alpha: 1.0.0 -> 2.0.0 (updated)")
+      assert(VersionTransition.outcomeLabel(VersionTransitionOutcome.Skipped) == "skipped")
+
+      val summary = new InstallerEvent.Summary(
+        status = InstallerRunStatus.Succeeded,
+        installed = 1,
+        failed = 0,
+        skipped = 0,
+        stateFilePath = None,
+        elapsedTime = Duration.ZERO,
+        versionTransitions = Vector(installed)
+      )
+      assert(summary.versionTransitions == Vector(installed))
+      val result = InstallerResult(
+        lines = Vector.empty,
+        status = InstallerRunStatus.Succeeded,
+        versionTransitions = Vector(installed)
+      )
+      assert(result.versionTransitions == Vector(installed))
+
+      val digest = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val fileEntry       = InstalledFileChecksum("bin/alpha", digest)
+      val metadata        = InstalledMetadata("1.0.0", digest, Vector(fileEntry))
+      val renderedVersion = InstalledMetadata.renderVersionFile(metadata.version)
+      val renderedSums    =
+        InstalledMetadata.renderChecksumFile(metadata.artifactSha256, metadata.fileChecksums)
+      assert(InstalledMetadata.parseVersionFile(renderedVersion) == Some("1.0.0"))
+      assert(InstalledMetadata.parseChecksumFile(renderedSums) == Some(digest -> Vector(fileEntry)))
+      assert(InstalledMetadata.metadataFileNames ==
+        Set(".binstaller-version", ".binstaller-checksum"))
 
   private def installer(
       httpTextClient: HttpTextClient,

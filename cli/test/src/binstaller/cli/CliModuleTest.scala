@@ -11,6 +11,7 @@ import binstaller.core.BinaryDownloadProgress
 import binstaller.core.BinaryDownloadProgressObserver
 import binstaller.core.DirectBinaryInstaller
 import binstaller.core.DownloadProgressStatus
+import binstaller.core.ForceInstalled
 import binstaller.core.HttpTextClient
 import binstaller.core.HttpTextError
 import binstaller.core.HttpTextResponse
@@ -23,6 +24,8 @@ import binstaller.core.InstallerResult
 import binstaller.core.NewerVersionStatus
 import binstaller.core.InstallerRunStatus
 import binstaller.core.VersionSummaryRow
+import binstaller.core.VersionTransition
+import binstaller.core.VersionTransitionOutcome
 import binstaller.core.LockedApplyMode
 import binstaller.core.LockOptions
 import binstaller.core.ResetState
@@ -141,11 +144,18 @@ object CliModuleTest extends TestSuite:
       assert(result.out.contains("Render the binary installer plan without changing files."))
       assert(result.out.contains("Default: cwd config.yaml."))
 
-    test("apply help describes apply output"):
-      val result = runCli(Vector("apply", "--help"))
+    test("apply help describes apply output and --force-installed"):
+      val result     = runCli(Vector("apply", "--help"))
+      val normalized = stripAnsi(result.out).replaceAll("\\s+", " ")
 
       assert(result.exitCode == 0)
-      assert(result.out.contains("Apply the binary installer plan."))
+      assert(normalized.contains("Apply the binary installer plan."))
+      assert(normalized.contains("--force-installed"))
+      assert(
+        normalized.contains(
+          "Reinstall tools even when the installed version and checksum already match."
+        )
+      )
 
     test("help follows the CLI output style"):
       val styled    = runCli(Vector("plan", "--help"), outputStyle = CliOutputStyle.Ansi)
@@ -227,10 +237,14 @@ object CliModuleTest extends TestSuite:
             "--lock-file",
             "custom.lock.json",
             "--parallelism",
-            "8"
+            "8",
+            "--force-installed"
           ),
           _.applyOptions,
-          lockedOptions.copy(applyParallelism = positiveParallelism(8))
+          lockedOptions.copy(
+            applyParallelism = positiveParallelism(8),
+            forceInstalled = ForceInstalled.Enabled
+          )
         ),
         CommandOptionsCase(Vector("versions") ++ commonArgs, _.versionsOptions, selectedOptions),
         CommandOptionsCase(Vector("lock") ++ commonArgs, _.lockInstallerOptions, selectedOptions)
@@ -562,7 +576,22 @@ object CliModuleTest extends TestSuite:
       assert(!Files.exists(stateFile))
       assert(!Files.exists(appsDir.resolve("alpha")))
 
-    test("apply renders download progress bar in place"):
+    test("apply forwards --force-installed and defaults it to disabled"):
+      val defaultService = RecordingInstallerService()
+      val forcedService  = RecordingInstallerService()
+
+      val defaultResult = runCli(Vector("apply", "--config", "profile.yaml"), defaultService)
+      val forcedResult  = runCli(
+        Vector("apply", "--config", "profile.yaml", "--force-installed"),
+        forcedService
+      )
+
+      assert(defaultResult.exitCode == 0)
+      assert(defaultService.applyOptions.exists(_.forceInstalled == ForceInstalled.Disabled))
+      assert(forcedResult.exitCode == 0)
+      assert(forcedService.applyOptions.exists(_.forceInstalled == ForceInstalled.Enabled))
+
+    test("apply renders download progress bar in place with version and summary transition"):
       val tempRoot = tempDirectory("cli-progress")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
@@ -581,18 +610,59 @@ object CliModuleTest extends TestSuite:
 
       assert(result.exitCode == 0)
       val plainOutput = stripAnsi(result.out)
-      assert(plainOutput.contains("\r⬇ downloading alpha"))
+      assert(plainOutput.contains("\r⬇ downloading alpha (1.0.0)"))
       assert(plainOutput.contains("[███████████████░░░░░░░░░░░░░░░] 50%"))
-      assert(plainOutput.contains("\r✅ completed alpha [██████████████████████████████] 100%"))
+      assert(
+        plainOutput.contains("\r✅ completed alpha (1.0.0) [██████████████████████████████] 100%")
+      )
       assert(!plainOutput.contains("\n⬇ downloading alpha"))
+      assert(result.out.contains(fansi.Color.Yellow("alpha").toString))
+      assert(result.out.contains(fansi.Color.Magenta("(1.0.0)").toString))
       assert(plainOutput.contains("installed alpha"))
       assert(plainOutput.contains("✨ Summary"))
       assert(plainOutput.contains("✅ installed: 1"))
+      assert(plainOutput.contains("🔄 versions:"))
+      assert(plainOutput.contains("• alpha: none -> 1.0.0 (installed)"))
       assert(plainOutput.contains("🎉 apply completed successfully"))
       assert(result.out.contains("\u001b["))
       assert(Files.readString(appsDir.resolve("alpha/bin/alpha")) == "alpha-binary")
 
-    test("apply plain output omits ANSI and cursor controls"):
+    test("apply progress row includes distinct filename after version"):
+      val tempRoot = tempDirectory("cli-progress-distinct-file")
+      val appsDir  = tempRoot.resolve("apps")
+      val config   = writeConfig(
+        tempRoot,
+        progressYaml(
+          appsDir,
+          version = "v26.5.6",
+          toolName = "yazi",
+          downloadUrl = "https://example.invalid/yazi.zip"
+        )
+      )
+      val service = BinaryInstallerService.resolving(
+        FakeHttpTextClient("v1.34.0"),
+        DirectBinaryInstaller(
+          ProgressBinaryDownloadClient("yazi-binary!".getBytes),
+          InstallFileSystem.nio
+        )
+      )
+
+      val result = runCli(Vector("apply", "--config", config.toString), service)
+
+      assert(result.exitCode == 0)
+      val plainOutput = stripAnsi(result.out)
+      assert(
+        plainOutput.contains(
+          "\r⬇ downloading yazi (v26.5.6) yazi.zip [███████████████░░░░░░░░░░░░░░░] 50%"
+        )
+      )
+      assert(
+        plainOutput.contains(
+          "\r✅ completed yazi (v26.5.6) yazi.zip [██████████████████████████████] 100%"
+        )
+      )
+
+    test("apply plain output omits ANSI and cursor controls while showing version and transitions"):
       val tempRoot = tempDirectory("cli-progress-plain")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
@@ -613,9 +683,179 @@ object CliModuleTest extends TestSuite:
       assert(result.exitCode == 0)
       assert(!result.out.contains("\u001b["))
       assert(!result.out.contains("\r"))
-      assert(result.out.contains("✅ completed alpha [██████████████████████████████] 100%"))
+      assert(
+        result.out.contains("✅ completed alpha (1.0.0) [██████████████████████████████] 100%")
+      )
       assert(result.out.contains("installed alpha"))
       assert(result.out.contains("✨ Summary"))
+      assert(result.out.contains("🔄 versions:"))
+      assert(result.out.contains("• alpha: none -> 1.0.0 (installed)"))
+
+    test("apply animates indeterminate progress bars and completes with a full green bar"):
+      val tempRoot = tempDirectory("cli-indeterminate-progress")
+      val appsDir  = tempRoot.resolve("apps")
+      val config   = writeConfig(tempRoot, progressYaml(appsDir))
+      val service  = BinaryInstallerService.resolving(
+        FakeHttpTextClient("v1.34.0"),
+        DirectBinaryInstaller(
+          IndeterminateProgressBinaryDownloadClient("alpha-binary".getBytes),
+          InstallFileSystem.nio
+        )
+      )
+
+      val result = runCli(Vector("apply", "--config", config.toString), service)
+
+      assert(result.exitCode == 0)
+      val plainOutput = stripAnsi(result.out)
+      val frame0      = "[██████░░░░░░░░░░░░░░░░░░░░░░░░]"
+      val frame1      = "[░██████░░░░░░░░░░░░░░░░░░░░░░░]"
+      val frame2      = "[░░██████░░░░░░░░░░░░░░░░░░░░░░]"
+      val fullBar     = "[██████████████████████████████]"
+      assert(plainOutput.contains(s"\r⬇ downloading alpha (1.0.0) $frame0 0 B"))
+      assert(plainOutput.contains(s"\r⬇ downloading alpha (1.0.0) $frame1 4 B"))
+      assert(plainOutput.contains(s"\r⬇ downloading alpha (1.0.0) $frame2 8 B"))
+      assert(plainOutput.contains(s"\r✅ completed alpha (1.0.0) $fullBar 12 B"))
+      val greenFull = s"[${fansi.Color.Green("█" * 30)}]"
+      assert(result.out.contains(greenFull))
+
+    test("apply summary reports fresh install, idempotent skip, upgrade, and forced reinstall"):
+      val tempRoot  = tempDirectory("cli-version-transitions")
+      val appsDir   = tempRoot.resolve("apps")
+      val downloads = CountingProgressBinaryDownloadClient(Map(
+        "https://example.invalid/alpha-1.0.0" -> "alpha-v1-bin".getBytes,
+        "https://example.invalid/alpha-2.0.0" -> "alpha-v2-bin".getBytes
+      ))
+      val service = BinaryInstallerService.resolving(
+        FakeHttpTextClient("v1.34.0"),
+        DirectBinaryInstaller(downloads, InstallFileSystem.nio)
+      )
+
+      val configV1 = writeConfig(
+        tempRoot,
+        progressYaml(
+          appsDir,
+          version = "1.0.0",
+          downloadUrl = "https://example.invalid/alpha-1.0.0"
+        )
+      )
+
+      val fresh = runCli(Vector("apply", "--config", configV1.toString), service)
+      assert(fresh.exitCode == 0)
+      val freshPlain = stripAnsi(fresh.out)
+      assert(downloads.calls == 1)
+      assert(freshPlain.contains("✅ installed: 1"))
+      assert(freshPlain.contains("⏭ skipped: 0"))
+      assert(freshPlain.contains("• alpha: none -> 1.0.0 (installed)"))
+
+      val second = runCli(Vector("apply", "--config", configV1.toString), service)
+      assert(second.exitCode == 0)
+      val secondPlain = stripAnsi(second.out)
+      assert(downloads.calls == 1)
+      assert(secondPlain.contains("✅ installed: 0"))
+      assert(secondPlain.contains("⏭ skipped: 1"))
+      assert(secondPlain.contains("• alpha: 1.0.0 -> 1.0.0 (skipped)"))
+
+      val forced = runCli(
+        Vector("apply", "--config", configV1.toString, "--force-installed"),
+        service
+      )
+      assert(forced.exitCode == 0)
+      val forcedPlain = stripAnsi(forced.out)
+      assert(downloads.calls == 2)
+      assert(forcedPlain.contains("✅ installed: 1"))
+      assert(forcedPlain.contains("⏭ skipped: 0"))
+      assert(forcedPlain.contains("• alpha: 1.0.0 -> 1.0.0 (reinstalled)"))
+
+      val configV2 = writeConfig(
+        tempRoot,
+        progressYaml(
+          appsDir,
+          version = "2.0.0",
+          downloadUrl = "https://example.invalid/alpha-2.0.0"
+        )
+      )
+      val upgraded = runCli(Vector("apply", "--config", configV2.toString), service)
+      assert(upgraded.exitCode == 0)
+      val upgradedPlain = stripAnsi(upgraded.out)
+      assert(downloads.calls == 3)
+      assert(upgradedPlain.contains("✅ installed: 1"))
+      assert(upgradedPlain.contains("⏭ skipped: 0"))
+      assert(upgradedPlain.contains("• alpha: 1.0.0 -> 2.0.0 (updated)"))
+      assert(Files.readString(appsDir.resolve("alpha/bin/alpha")) == "alpha-v2-bin")
+
+    test("summary styles each version transition outcome and scrubs control characters"):
+      val summaryEvent = new InstallerEvent.Summary(
+        status = InstallerRunStatus.Failed,
+        installed = 3,
+        failed = 1,
+        skipped = 1,
+        stateFilePath = None,
+        elapsedTime = Duration.ZERO,
+        versionTransitions = Vector(
+          VersionTransition(
+            ToolName.trusted("a"),
+            None,
+            "1.0.0",
+            VersionTransitionOutcome.Installed
+          ),
+          VersionTransition(
+            ToolName.trusted("b"),
+            Some("1.0.0"),
+            "2.0.0",
+            VersionTransitionOutcome.Updated
+          ),
+          VersionTransition(
+            ToolName.trusted("c"),
+            Some("1.0.0"),
+            "1.0.0",
+            VersionTransitionOutcome.Reinstalled
+          ),
+          VersionTransition(
+            ToolName.trusted("d"),
+            Some("1.0.0"),
+            "1.0.0",
+            VersionTransitionOutcome.Skipped
+          ),
+          VersionTransition(
+            ToolName.trusted("e"),
+            Some("1.0.0\u001b[31m"),
+            "2.0.0\nnext",
+            VersionTransitionOutcome.Failed
+          )
+        )
+      )
+
+      val ansiLines  = CliApplyOutput.summary(summaryEvent, CliOutputStyle.Ansi)
+      val plainLines = CliApplyOutput.summary(summaryEvent, CliOutputStyle.Plain)
+
+      assert(
+        ansiLines.exists(_.contains(fansi.Color.Green("• a: none -> 1.0.0 (installed)").toString))
+      )
+      assert(
+        ansiLines.exists(_.contains(fansi.Color.Cyan("• b: 1.0.0 -> 2.0.0 (updated)").toString))
+      )
+      assert(
+        ansiLines.exists(
+          _.contains(fansi.Color.Magenta("• c: 1.0.0 -> 1.0.0 (reinstalled)").toString)
+        )
+      )
+      assert(
+        ansiLines.exists(_.contains(fansi.Color.Yellow("• d: 1.0.0 -> 1.0.0 (skipped)").toString))
+      )
+      assert(
+        ansiLines.exists(
+          _.contains(fansi.Color.Red("• e: 1.0.0?[31m -> 2.0.0 next (failed)").toString)
+        )
+      )
+
+      val joinedPlain = plainLines.mkString("\n")
+      assert(!joinedPlain.contains("\u001b["))
+      assert(joinedPlain.contains("  🔄 versions:"))
+      assert(joinedPlain.contains("    • a: none -> 1.0.0 (installed)"))
+      assert(joinedPlain.contains("    • b: 1.0.0 -> 2.0.0 (updated)"))
+      assert(joinedPlain.contains("    • c: 1.0.0 -> 1.0.0 (reinstalled)"))
+      assert(joinedPlain.contains("    • d: 1.0.0 -> 1.0.0 (skipped)"))
+      assert(joinedPlain.contains("    • e: 1.0.0?[31m -> 2.0.0 next (failed)"))
 
     test("apply writes an in-place progress row with terminal auto-wrap off"):
       // A row wider than the terminal would otherwise wrap, and `\r` only returns to the start of
@@ -716,16 +956,20 @@ object CliModuleTest extends TestSuite:
 
       assert(result.exitCode == 0)
       val plainOutput = stripAnsi(result.out)
-      assert(plainOutput.contains("⬇ downloading alpha"))
-      assert(plainOutput.contains("⬇ downloading beta"))
-      assert(plainOutput.contains("✅ completed alpha [██████████████████████████████] 100%"))
-      assert(plainOutput.contains("✅ completed beta [██████████████████████████████] 100%"))
+      assert(plainOutput.contains("⬇ downloading alpha (1.0.0)"))
+      assert(plainOutput.contains("⬇ downloading beta (1.0.0)"))
+      assert(
+        plainOutput.contains("✅ completed alpha (1.0.0) [██████████████████████████████] 100%")
+      )
+      assert(plainOutput.contains("✅ completed beta (1.0.0) [██████████████████████████████] 100%"))
       assert(result.out.contains("\u001b[2A"))
       assert(result.out.contains("\u001b[2K"))
       assert(!plainOutput.contains("https://example.invalid"))
       assert(plainOutput.contains("installed alpha"))
       assert(plainOutput.contains("installed beta"))
       assert(plainOutput.contains("✅ installed: 2"))
+      assert(plainOutput.contains("• alpha: none -> 1.0.0 (installed)"))
+      assert(plainOutput.contains("• beta: none -> 1.0.0 (installed)"))
 
     test("apply writes overlapping progress rows with terminal auto-wrap off"):
       // The block redraw climbs one line per row, so a wrapped row would leave stale lines behind.
@@ -832,29 +1076,34 @@ object CliModuleTest extends TestSuite:
        |            sudo: true
        |""".stripMargin
 
-  private def progressYaml(appsDir: Path): String = s"""
-                                                       |apiVersion: binstaller.io/v1alpha1
-                                                       |kind: BinaryDistributionProfile
-                                                       |metadata:
-                                                       |  name: progress
-                                                       |spec:
-                                                       |  policy:
-                                                       |    appsDir: "$appsDir"
-                                                       |  vars: {}
-                                                       |  versions:
-                                                       |    alpha: "1.0.0"
-                                                       |  plan:
-                                                       |    - name: alpha
-                                                       |      kind: binary-tool
-                                                       |      spec:
-                                                       |        versionRef: alpha
-                                                       |        installDir: "$appsDir/alpha"
-                                                       |        download:
-                                                       |          url: https://example.invalid/alpha
-                                                       |          filename: alpha
-                                                       |        executables:
-                                                       |          - path: bin/alpha
-                                                       |""".stripMargin
+  private def progressYaml(
+      appsDir: Path,
+      version: String = "1.0.0",
+      toolName: String = "alpha",
+      downloadUrl: String = "https://example.invalid/alpha"
+  ): String = s"""
+                 |apiVersion: binstaller.io/v1alpha1
+                 |kind: BinaryDistributionProfile
+                 |metadata:
+                 |  name: progress
+                 |spec:
+                 |  policy:
+                 |    appsDir: "$appsDir"
+                 |  vars: {}
+                 |  versions:
+                 |    $toolName: "$version"
+                 |  plan:
+                 |    - name: $toolName
+                 |      kind: binary-tool
+                 |      spec:
+                 |        versionRef: $toolName
+                 |        installDir: "$appsDir/$toolName"
+                 |        download:
+                 |          url: $downloadUrl
+                 |          filename: $toolName
+                 |        executables:
+                 |          - path: bin/$toolName
+                 |""".stripMargin
 
   private def parallelProgressYaml(appsDir: Path): String =
     s"""
@@ -1033,6 +1282,39 @@ private final class ProgressBinaryDownloadClient(bytes: Array[Byte]) extends Bin
     progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, halfway, total))
     progressObserver.onProgress(BinaryDownloadProgress.Finished(url, bytes.length.toLong, total))
     Right(testArtifact(url, bytes))
+
+private final class IndeterminateProgressBinaryDownloadClient(bytes: Array[Byte])
+    extends BinaryDownloadClient:
+
+  def downloadArtifactWithProvenance(
+      url: String,
+      progressObserver: BinaryDownloadProgressObserver
+  ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+    val step1 = bytes.length.toLong / 3L
+    val step2 = (bytes.length.toLong * 2L) / 3L
+    progressObserver.onProgress(BinaryDownloadProgress.Started(url, None))
+    progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, step1, None))
+    progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, step2, None))
+    progressObserver.onProgress(BinaryDownloadProgress.Finished(url, bytes.length.toLong, None))
+    Right(testArtifact(url, bytes))
+
+private final class CountingProgressBinaryDownloadClient(payloads: Map[String, Array[Byte]])
+    extends BinaryDownloadClient:
+  var calls: Int = 0
+
+  def downloadArtifactWithProvenance(
+      url: String,
+      progressObserver: BinaryDownloadProgressObserver
+  ): Either[BinaryDownloadError, BinaryDownloadArtifact] = payloads.get(url) match
+    case None        => Left(BinaryDownloadError(url, s"unexpected URL $url"))
+    case Some(bytes) =>
+      calls += 1
+      val total   = Some(bytes.length.toLong)
+      val halfway = bytes.length.toLong / 2L
+      progressObserver.onProgress(BinaryDownloadProgress.Started(url, total))
+      progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, halfway, total))
+      progressObserver.onProgress(BinaryDownloadProgress.Finished(url, bytes.length.toLong, total))
+      Right(testArtifact(url, bytes))
 
 private final class ConcurrentProgressBinaryDownloadClient(payloads: Map[String, Array[Byte]])
     extends BinaryDownloadClient:

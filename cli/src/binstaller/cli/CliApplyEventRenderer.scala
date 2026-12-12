@@ -9,6 +9,8 @@ import binstaller.core.InstallerRunStatus
 import binstaller.core.RenderedTerminalLine
 import binstaller.core.RenderSafety
 import binstaller.core.ToolResultStatus
+import binstaller.core.VersionTransition
+import binstaller.core.VersionTransitionOutcome
 
 import java.io.PrintWriter
 import java.net.URI
@@ -18,8 +20,10 @@ private[cli] final class CliApplyEventRenderer(
     outputStyle: CliOutputStyle
 ) extends InstallerEventObserver:
   private val width                                   = 30
+  private val indeterminateSegmentWidth               = 6
   private val display                                 = ProgressBlockDisplay(out)
   private var lastBuckets: Map[ToolName, Int]         = Map.empty
+  private var animationSteps: Map[ToolName, Int]      = Map.empty
   private var activeTools: Set[ToolName]              = Set.empty
   private var downloadOrder: Vector[ToolName]         = Vector.empty
   private var downloads: Map[ToolName, DownloadRow]   = Map.empty
@@ -42,46 +46,61 @@ private[cli] final class CliApplyEventRenderer(
     case None        => Vector.empty
 
   private def renderProgress(progress: InstallerEvent.DownloadProgress): Unit =
-    updateDownloadRow(progress)
-    progress.status match
-      case DownloadProgressStatus.Started  => renderStarted(progress)
-      case DownloadProgressStatus.Advanced => renderAdvanced(progress)
-      case DownloadProgressStatus.Finished => renderFinished(progress)
+    val row = nextDownloadRow(progress)
+    recordDownloadRow(row)
+    row.status match
+      case DownloadProgressStatus.Started  => renderStarted(row)
+      case DownloadProgressStatus.Advanced => renderAdvanced(row)
+      case DownloadProgressStatus.Finished => renderFinished(row)
 
-  private def updateDownloadRow(progress: InstallerEvent.DownloadProgress): Unit =
-    if !downloadOrder.contains(progress.toolName) then
-      downloadOrder = downloadOrder :+ progress.toolName
-    progress.status match
-      case DownloadProgressStatus.Started  => activeTools = activeTools + progress.toolName
-      case DownloadProgressStatus.Finished => activeTools = activeTools - progress.toolName
+  private def nextDownloadRow(progress: InstallerEvent.DownloadProgress): DownloadRow =
+    val step = progress.status match
+      case DownloadProgressStatus.Started  => 0
+      case DownloadProgressStatus.Advanced => animationSteps.getOrElse(progress.toolName, 0) + 1
+      case DownloadProgressStatus.Finished => animationSteps.getOrElse(progress.toolName, 0)
+    DownloadRow(
+      toolName = progress.toolName,
+      url = progress.url,
+      downloadedBytes = progress.downloadedBytes,
+      totalBytes = progress.totalBytes,
+      status = progress.status,
+      version = progress.version,
+      animationStep = step
+    )
+
+  private def recordDownloadRow(row: DownloadRow): Unit =
+    if !downloadOrder.contains(row.toolName) then downloadOrder = downloadOrder :+ row.toolName
+    row.status match
+      case DownloadProgressStatus.Started  => activeTools = activeTools + row.toolName
+      case DownloadProgressStatus.Finished => activeTools = activeTools - row.toolName
       case DownloadProgressStatus.Advanced => ()
+    animationSteps = animationSteps.updated(row.toolName, row.animationStep)
+    downloads = downloads.updated(row.toolName, row)
 
-    downloads = downloads.updated(progress.toolName, rowOf(progress))
-
-  private def renderStarted(progress: InstallerEvent.DownloadProgress): Unit =
-    lastBuckets = lastBuckets.updated(progress.toolName, -1)
+  private def renderStarted(row: DownloadRow): Unit =
+    lastBuckets = lastBuckets.updated(row.toolName, -1)
     if outputStyle.supportsAnsi then
       if !display.enabled && activeTools.size > 1 then enableConcurrentLineMode()
       else if display.enabled then
-        display.add(progress.toolName)
+        display.add(row.toolName)
         redrawProgressBlock()
-      else display.renderInPlace(renderActive(progress))
+      else display.renderInPlace(renderActive(row))
 
-  private def renderAdvanced(progress: InstallerEvent.DownloadProgress): Unit =
-    val bucket = progressBucket(progress.downloadedBytes, progress.totalBytes, display.enabled)
-    if outputStyle.supportsAnsi && bucket != lastBuckets.getOrElse(progress.toolName, -1) then
-      lastBuckets = lastBuckets.updated(progress.toolName, bucket)
+  private def renderAdvanced(row: DownloadRow): Unit =
+    val bucket = progressBucket(row, display.enabled)
+    if outputStyle.supportsAnsi && bucket != lastBuckets.getOrElse(row.toolName, -1) then
+      lastBuckets = lastBuckets.updated(row.toolName, bucket)
       if display.enabled then redrawProgressBlock()
-      else display.renderInPlace(renderActive(progress))
+      else display.renderInPlace(renderActive(row))
 
-  private def renderFinished(progress: InstallerEvent.DownloadProgress): Unit =
-    lastBuckets = lastBuckets.updated(progress.toolName, 100)
+  private def renderFinished(row: DownloadRow): Unit =
+    lastBuckets = lastBuckets.updated(row.toolName, 100)
     if display.enabled then
-      display.add(progress.toolName)
+      display.add(row.toolName)
       redrawProgressBlock()
       if activeTools.isEmpty then display.finish()
-    else if outputStyle.supportsAnsi then display.renderCompleted(renderCompletedLine(progress))
-    else renderCompletedPlain(renderCompletedLine(progress))
+    else if outputStyle.supportsAnsi then display.renderCompleted(renderCompletedLine(row))
+    else renderCompletedPlain(renderCompletedLine(row))
 
   private def enableConcurrentLineMode(): Unit =
     display.enable(activeRows.map(_.toolName))
@@ -93,74 +112,86 @@ private[cli] final class CliApplyEventRenderer(
   private def activeRows: Vector[DownloadRow] = downloadOrder.flatMap: toolName =>
     downloads.get(toolName).filter(row => activeTools.contains(row.toolName))
 
-  private def progressBucket(
-      downloadedBytes: Long,
-      totalBytes: Option[Long],
-      lineMode: Boolean
-  ): Int = totalBytes.filter(_ > 0L) match
-    case Some(total) =>
-      val percent = ((downloadedBytes.toDouble / total.toDouble) * 100.0).floor.toInt
-      if lineMode then (percent / 10) * 10 else percent
-    case None => (downloadedBytes / (1024L * 1024L)).toInt
-
-  private def rowOf(progress: InstallerEvent.DownloadProgress): DownloadRow = DownloadRow(
-    progress.toolName,
-    progress.url,
-    progress.downloadedBytes,
-    progress.totalBytes,
-    progress.status
-  )
-
-  private def renderActive(progress: InstallerEvent.DownloadProgress): ProgressLine =
-    renderActive(rowOf(progress))
+  private def progressBucket(row: DownloadRow, lineMode: Boolean): Int =
+    row.totalBytes.filter(_ > 0L) match
+      case Some(total) =>
+        val percent = ((row.downloadedBytes.toDouble / total.toDouble) * 100.0).floor.toInt
+        if lineMode then (percent / 10) * 10 else percent
+      case None => row.animationStep
 
   private def renderRow(row: DownloadRow): ProgressLine = row.status match
     case DownloadProgressStatus.Finished => renderCompletedLine(row)
     case DownloadProgressStatus.Started | DownloadProgressStatus.Advanced => renderActive(row)
 
   private def renderActive(row: DownloadRow): ProgressLine =
-    val label = downloadLabel(row.toolName, row.url)
-    val bar   = progressBar(row.downloadedBytes, row.totalBytes)
+    val label = downloadLabel(row)
+    val bar   = progressBar(row)
     val bytes = byteText(row.downloadedBytes, row.totalBytes)
     // Progress text is rendered in-place only for the CLI surface; URL-derived labels are scrubbed
     // before they reach the terminal row.
-    val plain  = s"⬇ downloading $label ${bar.plain} $bytes"
+    val plain  = s"⬇ downloading ${label.plain} ${bar.plain} $bytes"
     val styled = s"${outputStyle.color("⬇ downloading")(fansi.Color.Cyan)} " +
-      s"${outputStyle.color(label)(fansi.Color.Yellow)} ${bar.styled} " +
+      s"${label.styled} ${bar.styled} " +
       outputStyle.color(bytes)(fansi.Color.Cyan)
     ProgressLine(plain, styled)
 
-  private def renderCompletedLine(progress: InstallerEvent.DownloadProgress): ProgressLine =
-    renderCompletedLine(rowOf(progress))
-
   private def renderCompletedLine(row: DownloadRow): ProgressLine =
-    val label  = downloadLabel(row.toolName, row.url)
-    val bar    = progressBar(row.downloadedBytes, row.totalBytes)
+    val label  = downloadLabel(row)
+    val bar    = progressBar(row)
     val bytes  = byteText(row.downloadedBytes, row.totalBytes)
-    val plain  = s"✅ completed $label ${bar.plain} $bytes"
-    val styled = outputStyle.color(s"✅ completed $label")(fansi.Color.Green) +
-      s" ${bar.styled} ${outputStyle.color(bytes)(fansi.Color.Green)}"
+    val plain  = s"✅ completed ${label.plain} ${bar.plain} $bytes"
+    val styled = s"${outputStyle.color("✅ completed")(fansi.Color.Green)} " +
+      s"${label.styled} ${bar.styled} ${outputStyle.color(bytes)(fansi.Color.Green)}"
     ProgressLine(plain, styled)
 
   private def renderCompletedPlain(line: ProgressLine): Unit =
     out.println(line.plain)
     out.flush()
 
-  private def progressBar(downloadedBytes: Long, totalBytes: Option[Long]): ProgressLine =
-    totalBytes.filter(_ > 0L) match
-      case Some(total) =>
-        val ratio  = (downloadedBytes.toDouble / total.toDouble).max(0.0).min(1.0)
-        val filled = (ratio * width).round.toInt
-        val pct    = (ratio * 100.0).round.toInt
-        val empty  = width - filled
-        val plain  = s"[${"█" * filled}${"░" * empty}] $pct%"
-        val styled = s"[${outputStyle.color("█" * filled)(barColor(ratio))}" +
-          s"${outputStyle.color("░" * empty)(fansi.Color.Blue)}] " +
-          outputStyle.color(s"$pct%")(percentColor(pct))
-        ProgressLine(plain, styled)
-      case None =>
-        val plain = s"[${"█" * width}]"
-        ProgressLine(plain, outputStyle.color(plain)(fansi.Color.Magenta))
+  private def progressBar(row: DownloadRow): ProgressLine = row.totalBytes.filter(_ > 0L) match
+    case Some(total) => determinateProgressBar(row.downloadedBytes, total)
+    case None        => indeterminateProgressBar(row.status, row.animationStep)
+
+  private def determinateProgressBar(downloadedBytes: Long, total: Long): ProgressLine =
+    val ratio  = (downloadedBytes.toDouble / total.toDouble).max(0.0).min(1.0)
+    val filled = (ratio * width).round.toInt
+    val pct    = (ratio * 100.0).round.toInt
+    val empty  = width - filled
+    val plain  = s"[${"█" * filled}${"░" * empty}] $pct%"
+    val styled = s"[${colorSegment("█" * filled, barColor(ratio))}" +
+      s"${colorSegment("░" * empty, fansi.Color.Blue)}] " +
+      outputStyle.color(s"$pct%")(percentColor(pct))
+    ProgressLine(plain, styled)
+
+  private def indeterminateProgressBar(
+      status: DownloadProgressStatus,
+      animationStep: Int
+  ): ProgressLine = status match
+    case DownloadProgressStatus.Finished =>
+      val filled = "█" * width
+      ProgressLine(s"[$filled]", s"[${outputStyle.color(filled)(fansi.Color.Green)}]")
+    case DownloadProgressStatus.Started | DownloadProgressStatus.Advanced =>
+      val leading  = slidingOffset(animationStep, width, indeterminateSegmentWidth)
+      val trailing = width - indeterminateSegmentWidth - leading
+      val left     = "░" * leading
+      val segment  = "█" * indeterminateSegmentWidth
+      val right    = "░" * trailing
+      val plain    = s"[$left$segment$right]"
+      val styled   = s"[${colorSegment(left, fansi.Color.Blue)}" +
+        s"${colorSegment(segment, fansi.Color.Cyan)}" +
+        s"${colorSegment(right, fansi.Color.Blue)}]"
+      ProgressLine(plain, styled)
+
+  private def colorSegment(text: String, color: fansi.Attrs): String =
+    if text.isEmpty then "" else outputStyle.color(text)(color)
+
+  private def slidingOffset(step: Int, barWidth: Int, segmentWidth: Int): Int =
+    val maxOffset = (barWidth - segmentWidth).max(0)
+    if maxOffset == 0 then 0
+    else
+      val cycle = maxOffset * 2
+      val phase = Math.floorMod(step, cycle)
+      if phase <= maxOffset then phase else cycle - phase
 
   private def barColor(ratio: Double): fansi.Attrs =
     if ratio >= 1.0 then fansi.Color.Green
@@ -185,10 +216,22 @@ private[cli] final class CliApplyEventRenderer(
     else if bytes >= kib then f"${bytes / kib}%.1f KiB"
     else s"$bytes B"
 
-  private def downloadLabel(toolName: ToolName, url: String): String =
-    val safeToolName = RenderSafety.terminalLine(toolName.value)
-    val safeFileName = fileName(url)
-    if safeFileName == safeToolName then safeToolName else s"$safeToolName $safeFileName"
+  private def downloadLabel(row: DownloadRow): ProgressLine =
+    val safeToolName = RenderSafety.terminalLine(row.toolName.value)
+    val safeVersion  = scrubbedVersion(row.version)
+    val safeFileName = fileName(row.url)
+    val distinctFile = Option.when(safeFileName != safeToolName)(safeFileName)
+
+    val plainParts = Vector(Some(safeToolName), safeVersion.map(v => s"($v)"), distinctFile).flatten
+    val styledParts = Vector(
+      Some(outputStyle.color(safeToolName)(fansi.Color.Yellow)),
+      safeVersion.map(v => outputStyle.color(s"($v)")(fansi.Color.Magenta)),
+      distinctFile.map(outputStyle.color(_)(fansi.Color.Yellow))
+    ).flatten
+    ProgressLine(plainParts.mkString(" "), styledParts.mkString(" "))
+
+  private def scrubbedVersion(version: Option[String]): Option[String] =
+    version.map(RenderSafety.terminalLine(_).trim).filter(_.nonEmpty)
 
   private def fileName(url: String): String =
     val fallback = "download"
@@ -266,7 +309,9 @@ private[cli] final case class DownloadRow(
     url: String,
     downloadedBytes: Long,
     totalBytes: Option[Long],
-    status: DownloadProgressStatus
+    status: DownloadProgressStatus,
+    version: Option[String] = None,
+    animationStep: Int = 0
 )
 
 private[cli] final case class ProgressLine(plain: String, styled: String)
@@ -307,7 +352,35 @@ private[cli] object CliApplyOutput:
       outputStyle.color("✨ Summary")(fansi.Color.Magenta),
       s"  ${outputStyle.color(s"✅ installed: ${event.installed}")(fansi.Color.Green)}",
       s"  ${outputStyle.color(s"❌ failed: ${event.failed}")(fansi.Color.Red)}",
-      s"  ${outputStyle.color(s"⏭ skipped: ${event.skipped}")(fansi.Color.Yellow)}",
+      s"  ${outputStyle.color(s"⏭ skipped: ${event.skipped}")(fansi.Color.Yellow)}"
+    ) ++ renderVersionTransitions(event.versionTransitions, outputStyle) ++ Vector(
       s"  ${outputStyle.color(s"🚦 exit code: ${CliExitCode.of(event.status)}")(fansi.Color.Cyan)}",
       s"  $status"
     )
+
+  private def renderVersionTransitions(
+      transitions: Vector[VersionTransition],
+      outputStyle: CliOutputStyle
+  ): Vector[String] =
+    if transitions.isEmpty then Vector.empty
+    else
+      val header = s"  ${outputStyle.color("🔄 versions:")(fansi.Color.Cyan)}"
+      header +: transitions.map(renderTransition(_, outputStyle))
+
+  private def renderTransition(
+      transition: VersionTransition,
+      outputStyle: CliOutputStyle
+  ): String =
+    val tool     = RenderSafety.terminalLine(transition.toolName.value)
+    val previous = transition.previousVersion.map(RenderSafety.terminalLine(_)).getOrElse("none")
+    val target   = RenderSafety.terminalLine(transition.targetVersion)
+    val outcome  = VersionTransition.outcomeLabel(transition.outcome)
+    val line     = s"• $tool: $previous -> $target ($outcome)"
+    s"    ${outputStyle.color(line)(transitionColor(transition.outcome))}"
+
+  private def transitionColor(outcome: VersionTransitionOutcome): fansi.Attrs = outcome match
+    case VersionTransitionOutcome.Installed   => fansi.Color.Green
+    case VersionTransitionOutcome.Updated     => fansi.Color.Cyan
+    case VersionTransitionOutcome.Reinstalled => fansi.Color.Magenta
+    case VersionTransitionOutcome.Skipped     => fansi.Color.Yellow
+    case VersionTransitionOutcome.Failed      => fansi.Color.Red
