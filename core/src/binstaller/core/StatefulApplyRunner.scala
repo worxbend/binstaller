@@ -116,6 +116,9 @@ private[core] object StatefulApplyRunner:
         _
       ))
     val skippedLines = skippedTools.map(tool => s"skipped ${tool.name}: already completed in state")
+    val skippedTransitions = skippedTools.map(
+      VersionTransition.skipped(_, fileSystem, prepared.plan.redactions)
+    )
     val pendingPlan  = prepared.plan.copy(tools = pendingTools)
     var currentState = state
     val terminalObserver: TerminalToolResult => Either[String, Unit] = terminal =>
@@ -140,7 +143,11 @@ private[core] object StatefulApplyRunner:
 
     result.copy(
       lines = skippedLines ++ result.lines,
-      skippedTools = skippedLines.size + result.skippedTools
+      skippedTools = skippedLines.size + result.skippedTools,
+      versionTransitions = VersionTransition.orderByManifest(
+        prepared.plan.tools,
+        skippedTransitions ++ result.versionTransitions
+      )
     )
 
   /**

@@ -278,8 +278,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
             ) => true
         case _ => false)
       assert(observer.events.exists:
-        case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 1, None, _) => true
-        case _                                                                      => false)
+        case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 1, None, _, _) => true
+        case _                                                                         => false)
 
     test("apply with reset-state skips already-installed matching version and checksum"):
       val tempRoot = tempDirectory("meta-reset-state-skip")
@@ -448,8 +448,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
             ) => true
         case _ => false)
       assert(observer.events.exists:
-        case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 1, None, _) => true
-        case _                                                                      => false)
+        case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 1, None, _, _) => true
+        case _                                                                         => false)
 
       current = v2Bytes
       val third = service.apply(applyOptions(config))

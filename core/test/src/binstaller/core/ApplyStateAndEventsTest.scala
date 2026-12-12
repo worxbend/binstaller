@@ -441,7 +441,15 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         eventIndex(
           observer.events,
           {
-            case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 0, Some(_), _) => true
+            case InstallerEvent.Summary(
+                  InstallerRunStatus.Succeeded,
+                  0,
+                  0,
+                  0,
+                  Some(_),
+                  _,
+                  Vector()
+                ) => true
           }
         ))
 
@@ -484,21 +492,29 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
                 _,
                 Some(_),
                 DownloadProgressStatus.Advanced,
-                _
+                _,
+                Some("1.0.0")
               ) => true
         }
       ))
       assert(eventIndex(
         observer.events,
         {
-          case InstallerEvent.DownloadProgress(_, _, _, _, DownloadProgressStatus.Finished, _) =>
-            true
+          case InstallerEvent.DownloadProgress(
+                _,
+                _,
+                _,
+                _,
+                DownloadProgressStatus.Finished,
+                _,
+                Some("1.0.0")
+              ) => true
         }
       ) < eventIndex(observer.events, alphaCompleted))
       assert(eventIndex(observer.events, alphaCompleted) < eventIndex(
         observer.events,
         {
-          case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 1, 0, 0, None, _) => true
+          case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 1, 0, 0, None, _, _) => true
         }
       ))
 
@@ -521,8 +537,8 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
             ) => summary.contains("download:") && summary.contains("network down")
         case _ => false)
       assert(observer.events.exists:
-        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 1, 0, None, _) => true
-        case _                                                                   => false)
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 1, 0, None, _, _) => true
+        case _                                                                      => false)
 
     test("completed state entries emit skipped events with state file path"):
       val tempRoot     = tempDirectory("core-events-skipped")
@@ -558,7 +574,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val summaryIndex = eventIndex(
         observer.events,
         {
-          case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 1, Some(_), _) => true
+          case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 1, Some(_), _, _) => true
         }
       )
       assert(skipIndex < summaryIndex)
@@ -638,6 +654,6 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(eventIndex(observer.events, betaCompleted) < eventIndex(
         observer.events,
         {
-          case InstallerEvent.Summary(InstallerRunStatus.Failed, 1, 1, 0, Some(_), _) => true
+          case InstallerEvent.Summary(InstallerRunStatus.Failed, 1, 1, 0, Some(_), _, _) => true
         }
       ))

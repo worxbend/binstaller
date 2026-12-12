@@ -199,14 +199,17 @@ private[core] final class ResolvingBinaryInstallerService(
       eventContext: InstallerEventContext
   ): Unit =
     val statistics = InstallerRunStatistics.fromResult(result)
-    eventContext.emit(InstallerEvent.Summary(
-      result.status,
-      installed = statistics.installed,
-      failed = statistics.failed,
-      skipped = statistics.skipped,
-      stateFilePath = stateFilePath,
-      _
-    ))
+    eventContext.emit(elapsedTime =>
+      InstallerEvent.Summary(
+        result.status,
+        installed = statistics.installed,
+        failed = statistics.failed,
+        skipped = statistics.skipped,
+        stateFilePath = stateFilePath,
+        elapsedTime = elapsedTime,
+        versionTransitions = result.versionTransitions
+      )
+    )
 
   private def renderVersions(prepared: PreparedPlan): InstallerResult =
     val statuses = GitHubReleaseVersions.versionStatusByTool(prepared.plan, httpTextClient)

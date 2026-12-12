@@ -103,7 +103,8 @@ final case class InstallerResult(
     terminalResults: Vector[TerminalToolResult] = Vector.empty,
     skippedTools: Int = 0,
     renderedTerminalLines: Vector[RenderedTerminalLine] = Vector.empty,
-    versionRows: Vector[VersionSummaryRow] = Vector.empty
+    versionRows: Vector[VersionSummaryRow] = Vector.empty,
+    versionTransitions: Vector[VersionTransition] = Vector.empty
 )
 
 /** Tool selection requested by `--only` and `--skip`. */

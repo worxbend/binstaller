@@ -5,7 +5,6 @@ import binstaller.config.ChecksumAlgorithm
 import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 import binstaller.config.SymlinkPrivilege
-import binstaller.config.ToolName
 
 import java.nio.file.Path
 import java.time.Duration
@@ -19,7 +18,14 @@ private[core] final case class ObservedInstallResults(
     lines: Vector[String],
     results: Vector[TerminalToolResult],
     skippedTools: Int,
-    persistenceError: Option[String]
+    persistenceError: Option[String],
+    transitions: Vector[VersionTransition]
+)
+
+private[core] final case class FinalizedTool(
+    verbose: Vector[String],
+    outcome: Either[ToolInstallError, TerminalToolResult.Completed],
+    transition: VersionTransition
 )
 
 private[core] enum PreparedArtifact:
@@ -42,7 +48,7 @@ private[core] enum PreparedToolResult:
   )
 
   case Failed(
-      toolName: ToolName,
+      tool: ResolvedTool,
       error: ToolInstallError,
       verboseLines: Vector[String]
   )
@@ -93,6 +99,9 @@ final class DirectBinaryInstaller(
         stateFilePath,
         eventContext
       )
+      val preSkippedTransitions = alreadyInstalled.map(
+        VersionTransition.skipped(_, fileSystem, plan.redactions)
+      )
       val observed = installTools(
         plan.policy,
         toInstall,
@@ -111,6 +120,10 @@ final class DirectBinaryInstaller(
           observed.persistenceError.nonEmpty
         then InstallerRunStatus.Failed
         else InstallerRunStatus.Succeeded
+      val transitions = VersionTransition.orderByManifest(
+        plan.tools,
+        preSkippedTransitions ++ observed.transitions
+      )
 
       InstallerResult(
         lines,
@@ -120,7 +133,8 @@ final class DirectBinaryInstaller(
         // Rendered with the same redactions used to build `lines`, so these texts are the very
         // strings that appear there -- a renderer can match on them rather than parse them.
         renderedTerminalLines =
-          observed.results.map(TerminalToolResult.renderedLine(_, plan.redactions))
+          observed.results.map(TerminalToolResult.renderedLine(_, plan.redactions)),
+        versionTransitions = transitions
       )
 
   private def partitionPreDownloadSkips(
@@ -162,7 +176,7 @@ final class DirectBinaryInstaller(
       forceInstalled: ForceInstalled,
       stateFilePath: Option[String]
   ): ObservedInstallResults =
-    if tools.isEmpty then ObservedInstallResults(Vector.empty, Vector.empty, 0, None)
+    if tools.isEmpty then ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
     else
       val ownedStages = ConcurrentLinkedQueue[StagedInstall]()
       try supervised:
@@ -311,12 +325,12 @@ final class DirectBinaryInstaller(
           PreparedToolResult.Ready(tool, stagedInstall, provenance, verbose)
         case Right(PreparedArtifact.Skipped(reason)) =>
           PreparedToolResult.Skipped(tool, reason, verbose)
-        case Left(error) => PreparedToolResult.Failed(tool.name, error, verbose)
+        case Left(error) => PreparedToolResult.Failed(tool, error, verbose)
     catch
       case scala.util.control.NonFatal(error) =>
         val message = Diagnostics.describe(error)
         PreparedToolResult.Failed(
-          tool.name,
+          tool,
           ToolInstallError.StagingFailed(tool.name, message),
           verbose
         )
@@ -418,7 +432,7 @@ final class DirectBinaryInstaller(
       eventContext: InstallerEventContext,
       stateFilePath: Option[String]
   ): ObservedInstallResults =
-    val initial = ObservedInstallResults(Vector.empty, Vector.empty, 0, None)
+    val initial = ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
     preparedResults.foldLeft(initial): (observed, prepared) =>
       if observed.persistenceError.nonEmpty ||
         stoppedAfterFailure(policy, observed.results)
@@ -428,23 +442,34 @@ final class DirectBinaryInstaller(
       else
         prepared match
           case PreparedToolResult.Skipped(tool, reason, verbose) =>
+            val transition = VersionTransition.skipped(tool, fileSystem, redactions)
             eventContext.emit(InstallerEvent.ToolSkipped(tool.name, reason, stateFilePath, _))
             val skippedLine = RenderSafety.display(s"skipped ${tool.name}: $reason", redactions)
             observed.copy(
               lines = observed.lines ++ verbose :+ skippedLine,
-              skippedTools = observed.skippedTools + 1
+              skippedTools = observed.skippedTools + 1,
+              transitions = observed.transitions :+ transition
             )
-          case PreparedToolResult.Failed(_, error, verbose) => appendFinalizedResult(
+          case PreparedToolResult.Failed(tool, error, verbose) =>
+            val previousVersion =
+              VersionTransition.readPreviousVersion(tool, fileSystem, redactions)
+            val outcome    = Left(error)
+            val transition = transitionForOutcome(tool, previousVersion, outcome, redactions)
+            appendFinalizedResult(
               observed,
-              verbose -> Left(error),
+              FinalizedTool(verbose, outcome, transition),
               redactions,
               terminalObserver,
               eventContext
             )
           case PreparedToolResult.Ready(tool, stagedInstall, download, verbose) =>
+            val previousVersion =
+              VersionTransition.readPreviousVersion(tool, fileSystem, redactions)
+            val outcome = completePreparedTool(policy, tool, stagedInstall, download, eventContext)
+            val transition = transitionForOutcome(tool, previousVersion, outcome, redactions)
             appendFinalizedResult(
               observed,
-              verbose -> completePreparedTool(policy, tool, stagedInstall, download, eventContext),
+              FinalizedTool(verbose, outcome, transition),
               redactions,
               terminalObserver,
               eventContext
@@ -479,26 +504,43 @@ final class DirectBinaryInstaller(
       )
     yield TerminalToolResult.Completed(tool.name, tool.installDir, Some(download))
 
+  private def transitionForOutcome(
+      tool: ResolvedTool,
+      previousVersion: Option[String],
+      outcome: Either[ToolInstallError, TerminalToolResult.Completed],
+      redactions: SensitiveValueRedactions
+  ): VersionTransition =
+    val targetVersion = VersionTransition.targetVersion(tool, redactions)
+    outcome match
+      case Right(_) => VersionTransition.forCompleted(tool.name, previousVersion, targetVersion)
+      case Left(_)  => VersionTransition(
+          tool.name,
+          previousVersion,
+          targetVersion,
+          VersionTransitionOutcome.Failed
+        )
+
   private def appendFinalizedResult(
       observed: ObservedInstallResults,
-      finalized: (Vector[String], Either[ToolInstallError, TerminalToolResult.Completed]),
+      finalized: FinalizedTool,
       redactions: SensitiveValueRedactions,
       terminalObserver: TerminalToolResult => Either[String, Unit],
       eventContext: InstallerEventContext
   ): ObservedInstallResults =
-    val (verbose, result) = finalized
-    val terminal          = terminalResult(result, redactions)
+    val terminal = terminalResult(finalized.outcome, redactions)
     eventContext.emit(toolResultEvent(terminal))
     val terminalLines = Vector(TerminalToolResult.line(terminal, redactions))
     terminalObserver(terminal) match
       case Left(message) => observed.copy(
-          lines = observed.lines ++ verbose ++ terminalLines,
+          lines = observed.lines ++ finalized.verbose ++ terminalLines,
           results = observed.results :+ terminal,
-          persistenceError = Some(RenderSafety.display(message, redactions))
+          persistenceError = Some(RenderSafety.display(message, redactions)),
+          transitions = observed.transitions :+ finalized.transition
         )
       case Right(()) => observed.copy(
-          lines = observed.lines ++ verbose ++ terminalLines,
-          results = observed.results :+ terminal
+          lines = observed.lines ++ finalized.verbose ++ terminalLines,
+          results = observed.results :+ terminal,
+          transitions = observed.transitions :+ finalized.transition
         )
 
   private def download(
@@ -521,17 +563,22 @@ final class DirectBinaryInstaller(
       tool: ResolvedTool,
       eventContext: InstallerEventContext,
       redactions: SensitiveValueRedactions
-  ): BinaryDownloadProgressObserver = new BinaryDownloadProgressObserver:
-    def onProgress(progress: BinaryDownloadProgress): Unit =
-      val (url, downloadedBytes, totalBytes, status) = progressSnapshot(progress)
-      eventContext.emit(InstallerEvent.DownloadProgress(
-        tool.name,
-        RenderSafety.display(url, redactions),
-        downloadedBytes,
-        totalBytes,
-        status,
-        _
-      ))
+  ): BinaryDownloadProgressObserver =
+    val version = Some(VersionTransition.targetVersion(tool, redactions))
+    new BinaryDownloadProgressObserver:
+      def onProgress(progress: BinaryDownloadProgress): Unit =
+        val (url, downloadedBytes, totalBytes, status) = progressSnapshot(progress)
+        eventContext.emit(elapsedTime =>
+          InstallerEvent.DownloadProgress(
+            tool.name,
+            RenderSafety.display(url, redactions),
+            downloadedBytes,
+            totalBytes,
+            status,
+            elapsedTime,
+            version
+          )
+        )
 
   /** The one thing that actually differs between the three download progress stages. */
   private def progressSnapshot(

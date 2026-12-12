@@ -58,7 +58,8 @@ enum InstallerEvent:
       downloadedBytes: Long,
       totalBytes: Option[Long],
       status: DownloadProgressStatus,
-      elapsedTime: Duration
+      elapsedTime: Duration,
+      version: Option[String] = None
   )
 
   case LogLine(toolName: Option[ToolName], line: String, elapsedTime: Duration)
@@ -84,7 +85,8 @@ enum InstallerEvent:
       failed: Int,
       skipped: Int,
       stateFilePath: Option[String],
-      elapsedTime: Duration
+      elapsedTime: Duration,
+      versionTransitions: Vector[VersionTransition] = Vector.empty
   )
 
 /** Observer for renderer-agnostic installer events. */
@@ -102,7 +104,7 @@ object InstallerEventObserver:
       progressObserver: BinaryDownloadProgressObserver
   ): InstallerEventObserver = event =>
     event match
-      case InstallerEvent.DownloadProgress(_, url, downloadedBytes, totalBytes, status, _) =>
+      case InstallerEvent.DownloadProgress(_, url, downloadedBytes, totalBytes, status, _, _) =>
         status match
           case DownloadProgressStatus.Started =>
             progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
