@@ -69,6 +69,32 @@ BinaryInstaller.useDefault: installer =>
 new request types are additive. See the [prerelease config API](architecture.md#prerelease-config-api)
 for the validated configuration model and compatibility notes.
 
+## Additive Metadata, Force-Install, And Transition Types
+
+Recent core extensions are additive and preserve source compatibility for existing callers via
+defaulted parameters and default trait methods:
+
+- `ForceInstalled` (`Enabled` | `Disabled`, with `ForceInstalled.fromFlag(Boolean)`): policy toggle
+  for bypassing both state-based and on-disk metadata skip checks during `apply`.
+  `InstallerOptions.forceInstalled` defaults to `ForceInstalled.Disabled`.
+- `InstalledMetadata(version, artifactSha256, fileChecksums)` and
+  `InstalledFileChecksum(relativePath, sha256)`: typed representation and codec for
+  `.binstaller-version` (`InstalledMetadata.versionFileName`) and the `sha256sum`-compatible
+  `.binstaller-checksum` (`InstalledMetadata.checksumFileName`) written inside each staged install
+  directory, with `renderVersionFile`, `parseVersionFile`, `renderChecksumFile`, and
+  `parseChecksumFile`.
+- `InstallFileSystem` default NIO-backed methods: `writeInstalledMetadata`,
+  `readInstalledMetadata`, `readInstalledVersion`, `verifyInstalledChecksums`, and
+  `hasInstalledMetadata`. Existing custom implementations continue to compile without changes.
+- `VersionTransition(toolName, previousVersion, targetVersion, outcome)` and
+  `VersionTransitionOutcome` (`Installed` | `Updated` | `Reinstalled` | `Skipped` | `Failed`):
+  manifest-ordered version transition records with `VersionTransition.forCompleted`,
+  `VersionTransition.render`, and `VersionTransition.outcomeLabel`.
+- New defaulted fields on existing event and result types:
+  - `InstallerEvent.DownloadProgress.version: Option[String] = None`
+  - `InstallerEvent.Summary.versionTransitions: Vector[VersionTransition] = Vector.empty`
+  - `InstallerResult.versionTransitions: Vector[VersionTransition] = Vector.empty`
+
 Source-incompatible changes to the prerelease core types:
 
 - `ResolvedChecksum.isConfigured` and `ResolvedChecksum.isDiscovered` are removed. Match on

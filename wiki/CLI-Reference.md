@@ -103,6 +103,7 @@ that is the value `apply --locked` verifies.
 binstaller apply
 binstaller apply --only lazygit
 binstaller apply --reset-state
+binstaller apply --force-installed
 binstaller apply --locked --lock-file binstaller.lock.json
 binstaller apply --parallelism 1
 ```
@@ -112,15 +113,29 @@ binstaller apply --parallelism 1
 | `--locked` | Require a compatible JSON lock file before running. |
 | `--lock-file FILE` | Path to the lock file used by `--locked`. |
 | `--parallelism N` | Number of tools downloaded and staged concurrently. Default `4`. Must be at least `1`. Lower it to reduce network and disk pressure; `--parallelism 1` makes the run fully sequential. |
+| `--force-installed` | Reinstall tools even when the installed version and checksum already match. |
+
+**Idempotency and metadata:** each installed tool directory stores `.binstaller-version` and a
+`sha256sum`-compatible `.binstaller-checksum` file. On re-runs, tools whose installed version,
+artifact digest, per-file checksums, executables and symlinks already match are skipped
+automatically — even without a state file or after `--reset-state`. Unchecksummed dynamic
+latest-URL tools are checked against the downloaded artifact digest before replacing the live
+install. Pass `--force-installed` to bypass both state and metadata skips and reinstall every
+selected tool.
 
 **Per-tool phases:** `Resolving` → `Planning` → `LoadingState` → `Downloading` →
 `VerifyingChecksum` → `Staging` → `ApplyingModes` → `ReplacingInstall` →
 `VerifyingExecutables` → `CreatingSymlinks` → `SavingState`.
 
 **Output style:** colour, in-place progress bars and a concurrent progress block when a terminal
-is attached; plain, line-oriented, script-friendly text when it is not. Piping to a file or
-another process is safe. A progress row wider than the terminal is clipped at the right edge, not
-wrapped, so widen the terminal to see the percentage and byte counts of a long file name.
+is attached; plain, line-oriented, script-friendly text when it is not. Download rows include the
+tool name, resolved version, and (when distinct) filename; downloads without a known
+`Content-Length` render an animated sliding progress bar that completes as a full bar. The final
+summary includes a `🔄 versions:` block listing each tool's version transition in manifest order
+(`• <tool>: <previous> -> <target> (<outcome>)`, where outcome is `installed`, `updated`,
+`reinstalled`, `skipped`, or `failed`). Piping to a file or another process is safe. A progress
+row wider than the terminal is clipped at the right edge, not wrapped, so widen the terminal to
+see the percentage and byte counts of a long file name.
 
 **Failure behaviour:** by default the run stops at the first failed tool. Set
 `spec.policy.continueOnError: true` to keep going — the run still exits non-zero if anything

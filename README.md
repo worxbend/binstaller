@@ -207,6 +207,7 @@ binstaller apply --locked --lock-file binstaller.lock.json
 | Flag | Meaning |
 |---|---|
 | `--parallelism N` | Number of tools downloaded and staged concurrently. Default `4`. Must be at least `1`. |
+| `--force-installed` | Reinstall tools even when the installed version and checksum already match. |
 
 **`lock` also accepts**
 
@@ -274,17 +275,20 @@ spec:
 
 ---
 
-## ↩️ State And Resume
+## ↩️ State, Idempotency And Resume
 
-`apply` writes state after each per-tool result. State is tied to the profile name and the manifest
-fingerprint, so a later apply can skip tools already completed for the same profile. A completed
-tool is installed again when its resolved download URL changes, for example after a version
-resolver starts returning a newer release.
+`apply` writes state after each per-tool result and persists `.binstaller-version` and a
+`sha256sum`-compatible `.binstaller-checksum` inside every installed tool directory. State is tied
+to the profile name and the manifest fingerprint, and on-disk metadata lets a later `apply` skip
+tools whose installed version, artifact digest, per-file checksums, executables and symlinks
+already match — even without a state file or after `--reset-state`. A completed tool is installed
+again when its resolved version, download URL or checksum changes, or when installed files drift.
 
 - 📍 The state path comes from `--state` or `spec.policy.stateFile`.
 - 🔒 State paths are current-directory filenames only — absolute, nested and empty paths are rejected.
 - 🧊 `plan` never touches state.
-- 🔄 Use `--reset-state` to intentionally ignore compatible saved state and retry from the beginning.
+- 🔄 Use `--reset-state` to ignore compatible saved state, and `--force-installed` to bypass both state and `.binstaller-version` / `.binstaller-checksum` skip checks and reinstall every selected tool.
+- 📊 At the end of `apply`, the summary includes a `versions:` section listing each tool's version transition (`previous -> target (outcome)`).
 
 ---
 

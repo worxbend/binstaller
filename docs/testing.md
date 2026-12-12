@@ -130,6 +130,12 @@ temporary working directory. Assert completed tools are skipped, failed tools
 are retried, incompatible fingerprints require `--reset-state`, and temporary
 state files are cleaned up.
 
+Installed-metadata and transition tests should verify `.binstaller-version` and
+`.binstaller-checksum` persistence, symlink refusal, pre- and post-download
+idempotent skipping, `--force-installed` / `ForceInstalled.Enabled` override,
+and manifest-ordered `VersionTransition` reporting across skipped, installed,
+updated, reinstalled, and failed outcomes.
+
 ## Native Image Checks
 
 Native image builds require GraalVM with `native-image` installed. Locally:

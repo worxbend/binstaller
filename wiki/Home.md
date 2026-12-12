@@ -57,7 +57,7 @@ under a user-controlled apps directory such as `${HOME}/.apps`.
 - ✅ `zip`, `tar.gz` and `tar.xz` archives
 - ✅ Executable verification and mode application
 - ✅ Local symlinks, plus opt-in sudo symlinks
-- ✅ Apply state and resume
+- ✅ Apply state, idempotent installs (`.binstaller-version` / `.binstaller-checksum`) and resume
 - ✅ Lock files
 - ✅ Version reporting with upstream update detection
 

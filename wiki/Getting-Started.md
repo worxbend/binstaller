@@ -139,9 +139,13 @@ The run finishes with a summary:
 
 ```text
 ✨ Summary
-  ✅ installed: 3
+  ✅ installed: 2
   ❌ failed: 0
-  ⏭ skipped: 0
+  ⏭ skipped: 1
+  🔄 versions:
+    • lazygit: none -> 0.61.0 (installed)
+    • kubectl: 1.35.0 -> 1.36.3 (updated)
+    • ripgrep: 14.1.1 -> 14.1.1 (skipped)
   🚦 exit code: 0
   🎉 apply completed successfully
 ```

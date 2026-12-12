@@ -143,8 +143,11 @@ disagree. They must point at the same relative path inside `installDir`.
 | `state path must be a filename in the current working directory` | Remove directory components from `stateFile`. |
 | `state filename must not be empty` | Set a real filename, or drop the field. |
 
-Tools that already succeeded are skipped on a compatible re-run — that's the feature, not a bug.
-Use `--reset-state` when you want a clean run.
+Tools that already succeeded are skipped on a compatible re-run — both via apply state and via
+the `.binstaller-version` / `.binstaller-checksum` files stored in each install directory — that's
+the feature, not a bug. Use `--reset-state` to ignore incompatible or stale state files, and use
+`--force-installed` when you want to bypass on-disk version/checksum checks and reinstall every
+selected tool.
 
 ---
 

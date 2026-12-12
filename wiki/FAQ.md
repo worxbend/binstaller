@@ -145,9 +145,11 @@ digest and its provenance (`configured` vs `discovered`), plus the manifest fing
 
 ### 🔁 Is apply idempotent?
 
-Re-applying a compatible profile skips tools already recorded as complete in state. With
-`--reset-state`, everything is downloaded and installed again, replacing the previous install
-directory atomically.
+Yes. Re-applying a compatible profile skips tools already recorded as complete in state, and every
+installed tool directory also stores `.binstaller-version` and a `sha256sum`-compatible
+`.binstaller-checksum` file so unchanged tools are skipped even without a state file or after
+`--reset-state`. Pass `--force-installed` to bypass both state and on-disk metadata checks and
+reinstall every selected tool, replacing each previous install directory atomically.
 
 ---
 

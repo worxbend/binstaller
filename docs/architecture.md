@@ -74,17 +74,27 @@ happens.
    selected is never resolved, so it makes no network request and cannot fail
    the run.
 5. `plan` renders the selected `ResolvedPlan` directly as script-friendly text.
-6. `apply` checks state compatibility, executes each selected tool, writes apply
-   state after terminal tool results, and emits `InstallerEvent` values. Tools
-   are downloaded and staged with bounded parallelism (`ApplyParallelism`,
-   default 4, overridable with `apply --parallelism N`).
-7. CLI apply progress consumes the event contract to keep a compact progress
-   line and summary without changing core execution behavior.
+6. `apply` checks state compatibility and on-disk install metadata
+   (`.binstaller-version` and `.binstaller-checksum`), skips unchanged tools
+   whose version, artifact digest, per-file checksums, executables, and symlinks
+   already match (unless `ForceInstalled.Enabled` / `--force-installed` is set),
+   stages downloads with `.binstaller-version` and `sha256sum`-compatible
+   `.binstaller-checksum` metadata before atomic replacement, writes apply state
+   after terminal tool results, tracks per-tool `VersionTransition` outcomes in
+   manifest order, and emits `InstallerEvent` values. Tools are downloaded and
+   staged with bounded parallelism (`ApplyParallelism`, default 4, overridable
+   with `apply --parallelism N`). Unchecksummed dynamic latest-URL tools are
+   checked post-download against the downloaded artifact digest so unchanged
+   upstreams still skip replacement.
+7. CLI apply progress consumes the event contract to render versioned download
+   rows (with animated sliding progress bars for indeterminate downloads) and a
+   summary including per-tool version transitions without changing core
+   execution behavior.
 
 `ConfiguredCommand`, `SelectableCommand`, and `LockAwareCommand` build
 `InstallerOptions` through the command hierarchy. This keeps global, selection,
 and lock options consistent across the commands that support them; `apply` adds
-its validated parallelism setting at the leaf command.
+its validated parallelism and `--force-installed` settings at the leaf command.
 
 ## Command Surface
 
@@ -105,11 +115,13 @@ Core emits the following renderer-agnostic events:
 - `StateLoading(path, elapsedTime)`
 - `ToolStarted(toolName, phase, elapsedTime)`
 - `ToolPhaseChanged(toolName, phase, elapsedTime)`
-- `DownloadProgress(toolName, url, downloadedBytes, totalBytes, status, elapsedTime)`
+- `DownloadProgress(toolName, url, downloadedBytes, totalBytes, status, elapsedTime, version)`
+  (`version: Option[String] = None`)
 - `LogLine(toolName, line, elapsedTime)`
 - `ToolResult(toolName, status, installDir, failureSummary, elapsedTime)`
 - `ToolSkipped(toolName, reason, stateFilePath, elapsedTime)`
-- `Summary(status, installed, failed, skipped, stateFilePath, elapsedTime)`
+- `Summary(status, installed, failed, skipped, stateFilePath, elapsedTime, versionTransitions)`
+  (`versionTransitions: Vector[VersionTransition] = Vector.empty`)
 
 Current phases are `Resolving`, `Planning`, `LoadingState`, `Downloading`,
 `VerifyingChecksum`, `Staging`, `ApplyingModes`, `ReplacingInstall`,
@@ -136,6 +148,16 @@ Current phases are `Resolving`, `Planning`, `LoadingState`, `Downloading`,
   line for a prefix.
 - JSON state and lock persistence share a same-directory temporary-file
   and atomic-move mechanism.
+- Installed tool metadata (`.binstaller-version` and `sha256sum`-compatible
+  `.binstaller-checksum`) is computed and written inside the staging directory
+  before atomic replacement. Metadata reads and writes refuse symbolic links
+  (`NOFOLLOW_LINKS`) and enforce bounded strict UTF-8 decoding.
+- Idempotent skipping checks on-disk metadata, per-file SHA-256 checksums,
+  executables, and symlinks; `ForceInstalled.Enabled` (`--force-installed`)
+  bypasses both state-based and metadata-based skips.
+- `Summary.versionTransitions` and `InstallerResult.versionTransitions` preserve
+  manifest order across skipped, installed, updated, reinstalled, and failed
+  tools.
 
 ## Prerelease Config API
 

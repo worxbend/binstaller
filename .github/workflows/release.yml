@@ -216,6 +216,8 @@ jobs:
             cd "${smoke_dir}" || exit 1
             "${native_cli}" apply --config smoke.yaml --skip smoke --parallelism 1 >apply.txt
             echo "✅ Native CLI runs apply"
+            "${native_cli}" apply --config smoke.yaml --skip smoke --force-installed --parallelism 1 >apply-force.txt
+            echo "✅ Native CLI runs apply --force-installed"
             # The same command with a bad value must fail as a usage error, which shows the option
             # value reaches its validation.
             usage_status=0

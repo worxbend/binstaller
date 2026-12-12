@@ -34,12 +34,13 @@ The GitHub Actions build matrix, per target:
 5. Builds `./mill app.nativeImage` with `BINSTALLER_VERSION` set to the release
    version, which `binstaller --version` prints.
 6. Copies the native executable into a `binstaller-<version>-<target>` tarball.
-7. Smokes native `--help`, `--version`, `plan`, `versions`, `apply`, and `lock`.
-   The step fails when `--version` does not match the release or when help
-   writes anything to stderr, such as a JDK warning. `apply` and `lock` run
-   against a temporary manifest whose only tool is skipped, so they need no
-   network and write only under the runner temp directory. The step also
-   requires `apply --parallelism 0` to exit with the usage error code 2.
+7. Smokes native `--help`, `--version`, `plan`, `versions`, `apply`,
+   `apply --force-installed`, and `lock`. The step fails when `--version` does
+   not match the release or when help writes anything to stderr, such as a JDK
+   warning. `apply` and `lock` run against a temporary manifest whose only tool
+   is skipped, so they need no network and write only under the runner temp
+   directory. The step also requires `apply --parallelism 0` to exit with the
+   usage error code 2.
 8. Writes a per-file `.sha256` checksum.
 9. Uploads the tarball as a build artifact.
 
