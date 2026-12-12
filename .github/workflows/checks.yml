@@ -14,6 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  shellcheck:
+    name: Lint shell scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint shell scripts
+        run: shellcheck scripts/install.sh .github/scripts/tag-commit.sh
+
   test:
     name: Test on ${{ matrix.os }} / JDK ${{ matrix.java }}
     strategy:
@@ -51,7 +63,7 @@ jobs:
         run: ./mill mill.scalalib.scalafmt/checkFormatAll
 
       - name: Check patch whitespace
-        run: git diff --check
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
 
       - name: Compile with warnings as errors
         run: ./mill __.compile

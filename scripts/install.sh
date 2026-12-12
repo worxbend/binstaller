@@ -16,13 +16,6 @@ REPO="worxbend/binstaller"
 VERSION="${BINSTALLER_VERSION:-latest}"
 INSTALL_DIR="${BINSTALLER_INSTALL_DIR:-${HOME:?HOME is not set; set BINSTALLER_INSTALL_DIR explicitly}/.local/bin}"
 
-# The download is unpacked from a temporary working directory that is deleted on exit, so a
-# relative install directory has to be anchored to the caller's directory first.
-case "${INSTALL_DIR}" in
-  /*) ;;
-  *) INSTALL_DIR="$(pwd)/${INSTALL_DIR}" ;;
-esac
-
 info() {
   printf '%s\n' "$*"
 }
@@ -36,10 +29,42 @@ require() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
 }
 
+validate_version() {
+  case "$1" in
+    v*[!0-9A-Za-z.+-]* | *..* | v | "")
+      die "invalid release version: $1 (expected a tag like v0.3.0)"
+      ;;
+    v*) ;;
+    *)
+      die "invalid release version: $1 (expected a tag starting with v, like v0.3.0)"
+      ;;
+  esac
+}
+
+quote_sh_single() {
+  escaped="$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+  printf "'%s'" "${escaped}"
+}
+
+nl='
+'
+case "${INSTALL_DIR}" in
+  *"${nl}"*) die "BINSTALLER_INSTALL_DIR must not contain newlines" ;;
+  *) ;;
+esac
+
+# The download is unpacked from a temporary working directory that is deleted on exit, so a
+# relative install directory has to be anchored to the caller's directory first.
+case "${INSTALL_DIR}" in
+  /*) ;;
+  *) INSTALL_DIR="$(pwd)/${INSTALL_DIR}" ;;
+esac
+
 require curl
 require tar
 require uname
 require mktemp
+require sed
 
 os="$(uname -s)"
 case "${os}" in
@@ -63,7 +88,8 @@ min_glibc="2.39"
 
 if [ "${os}" = "linux" ]; then
   require ldd
-  libc_line="$(ldd --version 2>&1 | head -n 1 || true)"
+  libc_output="$(ldd --version 2>&1 || true)"
+  libc_line="$(printf '%s\n' "${libc_output}" | sed -n '1p')"
   case "${libc_line}" in
     *"GNU libc"* | *GLIBC*) ;;
     *) die "unsupported C library: ${libc_line:-unknown} (binstaller requires glibc ${min_glibc} or newer)" ;;
@@ -71,37 +97,57 @@ if [ "${os}" = "linux" ]; then
   glibc_version="$(printf '%s\n' "${libc_line}" | sed -n 's/.* \([0-9][0-9.]*\)$/\1/p')"
   [ -n "${glibc_version}" ] ||
     die "could not determine the glibc version (binstaller requires glibc ${min_glibc} or newer)"
-  oldest="$(printf '%s\n%s\n' "${min_glibc}" "${glibc_version}" | sort -V | head -n 1)"
+  sorted_versions="$(printf '%s\n%s\n' "${min_glibc}" "${glibc_version}" | sort -V)"
+  oldest="$(printf '%s\n' "${sorted_versions}" | sed -n '1p')"
   [ "${oldest}" = "${min_glibc}" ] ||
     die "glibc ${glibc_version} is too old; binstaller requires glibc ${min_glibc} or newer"
 fi
 
 if [ "${VERSION}" = "latest" ]; then
   info "resolving latest release version"
-  latest_url="$(curl --proto '=https' --tlsv1.2 -fsSL -o /dev/null -w '%{url_effective}' \
+  latest_url="$(curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 \
+    -fsSL -o /dev/null -w '%{url_effective}' \
     "https://github.com/${REPO}/releases/latest")"
-  VERSION="${latest_url##*/}"
-  [ -n "${VERSION}" ] || die "failed to resolve the latest release version"
+  case "${latest_url}" in
+    "https://github.com/${REPO}/releases/tag/"*)
+      VERSION="${latest_url#"https://github.com/${REPO}/releases/tag/"}"
+      ;;
+    *)
+      die "failed to resolve the latest release version (unexpected redirect: ${latest_url})"
+      ;;
+  esac
 fi
+
+validate_version "${VERSION}"
 
 archive="binstaller-${VERSION}-${target}.tar.gz"
 base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 
 tmp_dir="$(mktemp -d)"
-trap 'rm -rf "${tmp_dir}"' EXIT
+install_tmp=""
+cleanup() {
+  if [ -n "${install_tmp}" ]; then
+    rm -f -- "${install_tmp}"
+  fi
+  rm -rf -- "${tmp_dir}"
+}
+trap cleanup EXIT
 trap 'exit 1' INT TERM
 
 info "downloading ${base_url}/${archive}"
-curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
-curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${archive}.sha256" -o "${tmp_dir}/${archive}.sha256"
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 \
+  -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 \
+  -fsSL "${base_url}/${archive}.sha256" -o "${tmp_dir}/${archive}.sha256"
 
 if command -v cosign >/dev/null 2>&1; then
   info "downloading Sigstore bundle"
-  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${archive}.sigstore.json" \
+  curl --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 300 \
+    -fsSL "${base_url}/${archive}.sigstore.json" \
     -o "${tmp_dir}/${archive}.sigstore.json"
 fi
 
-cd "${tmp_dir}"
+cd -- "${tmp_dir}"
 
 info "verifying checksum"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -118,7 +164,7 @@ if command -v cosign >/dev/null 2>&1; then
   cosign verify-blob "${archive}" \
     --bundle "${archive}.sigstore.json" \
     --certificate-identity-regexp \
-      "^https://github.com/${repo_regexp}/.github/workflows/release.yml@refs/(tags/.+|heads/main)$" \
+      "^https://github\\.com/${repo_regexp}/\\.github/workflows/release\\.yml@refs/(tags/.+|heads/main)$" \
     --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
     >/dev/null || die "Sigstore verification failed"
 else
@@ -130,20 +176,24 @@ tar -xzf "${archive}"
 binary_path="binstaller-${VERSION}-${target}/binstaller"
 [ -f "${binary_path}" ] || die "extracted archive is missing the binstaller binary"
 
-mkdir -p "${INSTALL_DIR}"
-cp "${binary_path}" "${INSTALL_DIR}/binstaller"
-chmod +x "${INSTALL_DIR}/binstaller"
+mkdir -p -- "${INSTALL_DIR}"
+install_tmp="$(mktemp "${INSTALL_DIR}/.binstaller.XXXXXX")"
+cp -- "${binary_path}" "${install_tmp}"
+chmod 0755 -- "${install_tmp}"
+mv -f -- "${install_tmp}" "${INSTALL_DIR}/binstaller"
+install_tmp=""
 
 info "installed binstaller ${VERSION} to ${INSTALL_DIR}/binstaller"
 
-path_line="export PATH=\"${INSTALL_DIR}:\$PATH\""
+quoted_install_dir="$(quote_sh_single "${INSTALL_DIR}")"
+path_line="export PATH=${quoted_install_dir}:\"\$PATH\""
 
 # add_to_rc adds the install directory to an existing shell startup file when it is not already
 # present. A missing file is left alone: creating ~/.zshrc for a bash user changes their setup.
 add_to_rc() {
   rc_file="$1"
   [ -f "${rc_file}" ] || return 0
-  if grep -qxF "${path_line}" "${rc_file}"; then
+  if grep -qxF -- "${path_line}" "${rc_file}"; then
     return 0
   fi
   printf '\n# Added by the binstaller install script\n%s\n' "${path_line}" >> "${rc_file}"
@@ -151,6 +201,7 @@ add_to_rc() {
 }
 
 if [ "${BINSTALLER_UPDATE_PATH:-0}" = "1" ]; then
+  [ -n "${HOME:-}" ] || die "HOME is not set; cannot update shell rc files"
   add_to_rc "${HOME}/.bashrc"
   add_to_rc "${HOME}/.zshrc"
 else
@@ -159,4 +210,4 @@ fi
 
 info ""
 info "binstaller ${VERSION} is installed. For this shell, run:"
-info "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+info "  ${path_line}"

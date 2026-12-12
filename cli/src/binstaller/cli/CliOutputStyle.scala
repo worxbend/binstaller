@@ -16,19 +16,20 @@ private[cli] object CliOutputStyle:
   /**
    * Testable seam: `System.console()` is non-null only when both stdin and stdout are TTYs, so a
    * real output terminal loses color when stdin is redirected. The force-color escape hatches
-   * (CLICOLOR_FORCE / FORCE_COLOR, per the ecosystem convention) let users opt back in; NO_COLOR
-   * and TERM=dumb still win.
+   * (CLICOLOR_FORCE / FORCE_COLOR, per the ecosystem convention) let users opt back in;
+   * `CLICOLOR=0` disables color unless forced; `NO_COLOR` and `TERM=dumb` still win.
    */
   private[cli] def forProcessOutput(
       env: Map[String, String],
       interactive: Boolean
   ): CliOutputStyle =
-    val noColor      = env.contains("NO_COLOR")
-    val dumbTerminal = env.get("TERM").contains("dumb")
-    if !noColor && !dumbTerminal && (interactive || forceColorRequested(env)) then
-      CliOutputStyle.Ansi
+    val noColor         = env.contains("NO_COLOR")
+    val dumbTerminal    = env.get("TERM").contains("dumb")
+    val cliColorEnabled = !env.get("CLICOLOR").contains("0")
+    if !noColor && !dumbTerminal && (forceColorRequested(env) || (interactive && cliColorEnabled))
+    then CliOutputStyle.Ansi
     else CliOutputStyle.Plain
 
   private def forceColorRequested(env: Map[String, String]): Boolean =
-    env.get("CLICOLOR_FORCE").exists(value => value != "0") ||
+    env.get("CLICOLOR_FORCE").exists(value => value.nonEmpty && value != "0") ||
       env.get("FORCE_COLOR").exists(value => value.nonEmpty && value != "0")

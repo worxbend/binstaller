@@ -22,8 +22,9 @@ private[cli] object CliVersionsOutput:
     else
       result.lines match
         case title +: _ if result.versionRows.nonEmpty =>
-          boldColor(title, fansi.Color.Magenta, outputStyle) +:
-            colorTable(result.versionRows, outputStyle)
+          val trailing = result.lines.drop(2 + result.versionRows.size)
+          (boldColor(title, fansi.Color.Magenta, outputStyle) +:
+            colorTable(result.versionRows, outputStyle)) ++ trailing
         case title +: _ => boldColor(title, fansi.Color.Magenta, outputStyle) +:
             result.lines.drop(1)
         case empty => empty

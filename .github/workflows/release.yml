@@ -234,6 +234,64 @@ jobs:
             fi
             echo "✅ Native CLI runs lock"
           )
+          # Verify blocked-host protection in the built native image.
+          cat > "${smoke_dir}/blocked-loopback.yaml" <<BLOCKED
+          apiVersion: binstaller.io/v1alpha1
+          kind: BinaryDistributionProfile
+          metadata:
+            name: release-smoke-blocked
+          spec:
+            policy:
+              appsDir: "${smoke_dir}/apps"
+            versions:
+              blocked: "1.0.0"
+            plan:
+              - name: blocked
+                kind: binary-tool
+                spec:
+                  versionRef: blocked
+                  installDir: "${smoke_dir}/apps/blocked"
+                  download:
+                    url: https://127.0.0.1/smoke
+                    filename: smoke
+                  executables:
+                    - path: bin/smoke
+          BLOCKED
+          (
+            cd "${smoke_dir}" || exit 1
+            blocked_status=0
+            "${native_cli}" plan --config blocked-loopback.yaml >blocked-loopback.out 2>blocked-loopback.err || blocked_status=$?
+            if [[ "${blocked_status}" == 0 ]]; then
+              echo "❌ Native CLI accepted a loopback URL" >&2
+              exit 1
+            fi
+            echo "✅ Native CLI rejects loopback URLs"
+            # When /etc/hosts exposes a non-localhost loopback alias (such as ip6-localhost on Linux),
+            # also prove the JVM-wide GuardedInetAddressResolverProvider SPI itself is active in the
+            # native image and fails closed on resolution.
+            dns_probe_host="$(awk '
+              !/^[[:space:]]*#/ && ($1 == "127.0.0.1" || $1 == "127.0.1.1" || $1 == "::1") {
+                for (i = 2; i <= NF; i++) {
+                  h = tolower($i)
+                  if (h != "localhost" && h != "localhost.localdomain" && h !~ /\.localhost$/ && h !~ /\.local$/ && h ~ /^[a-z0-9][a-z0-9.-]*$/) {
+                    print $i
+                    exit
+                  }
+                }
+              }
+            ' /etc/hosts || true)"
+            if [[ -n "${dns_probe_host}" ]]; then
+              sed "s|https://127.0.0.1/smoke|https://${dns_probe_host}/smoke|" blocked-loopback.yaml > blocked-dns.yaml
+              dns_status=0
+              "${native_cli}" apply --config blocked-dns.yaml --parallelism 1 >blocked-dns.out 2>blocked-dns.err || dns_status=$?
+              if [[ "${dns_status}" == 0 ]] || ! grep -q "resolves only to blocked" blocked-dns.out blocked-dns.err; then
+                echo "❌ Native CLI DNS-rebinding SPI guard did not reject ${dns_probe_host} (exit=${dns_status})" >&2
+                cat blocked-dns.out blocked-dns.err >&2
+                exit 1
+              fi
+              echo "✅ Native CLI GuardedInetAddressResolverProvider SPI rejected ${dns_probe_host}"
+            fi
+          )
           echo "::endgroup::"
 
           tar -C dist -czf "${archive}" "binstaller-${version}-${target}"

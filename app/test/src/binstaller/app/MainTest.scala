@@ -4,6 +4,7 @@ import utest.*
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.regex.Pattern
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 import picocli.CommandLine.Command
@@ -36,6 +37,24 @@ object MainTest extends TestSuite:
       val cliAncestors = commands.flatMap(superclassChain).filter(_.startsWith("binstaller.cli."))
       assert(cliAncestors.toSet.subsetOf(configured))
 
+    test("native-image metadata explicitly registers GuardedInetAddressResolverProvider SPI"):
+      val reflectEntries = ujson.read(Files.readString(reflectConfigPath)).arr
+      val providerName   = classOf[binstaller.core.GuardedInetAddressResolverProvider].getName
+      val providerEntry  = reflectEntries.find(entry => entry("name").str == providerName)
+      assert(providerEntry.nonEmpty)
+      val hasNoArgInit = providerEntry.exists: entry =>
+        entry.obj.get("allDeclaredConstructors").exists(_.bool) ||
+          entry.obj.get("allPublicConstructors").exists(_.bool) ||
+          entry.obj.get("methods").exists: methods =>
+            methods.arr.exists: method =>
+              method("name").str == "<init>" && method("parameterTypes").arr.isEmpty
+      assert(hasNoArgInit)
+
+      val resourceConfig = ujson.read(Files.readString(resourceConfigPath))
+      val includes       = resourceConfig("resources")("includes").arr.map(_("pattern").str)
+      val servicePath    = "META-INF/services/java.net.spi.InetAddressResolverProvider"
+      assert(includes.exists(pattern => Pattern.compile(pattern).matcher(servicePath).matches()))
+
   private def superclassChain(className: String): Vector[String] = Iterator
     .iterate(Class.forName(className): Class[?])(_.getSuperclass)
     .takeWhile(_ != null)
@@ -46,10 +65,14 @@ object MainTest extends TestSuite:
     val entries = ujson.read(Files.readString(reflectConfigPath))
     entries.arr.map(entry => entry("name").str).toSet
 
-  private def reflectConfigPath: Path = repoRootCandidates
-    .map(_.resolve("app/resources/META-INF/native-image/binstaller/binstaller/reflect-config.json"))
+  private def reflectConfigPath: Path = nativeImageMetadataPath("reflect-config.json")
+
+  private def resourceConfigPath: Path = nativeImageMetadataPath("resource-config.json")
+
+  private def nativeImageMetadataPath(fileName: String): Path = repoRootCandidates
+    .map(_.resolve(s"app/resources/META-INF/native-image/binstaller/binstaller/$fileName"))
     .find(Files.exists(_))
-    .getOrElse(abort("could not locate reflect-config.json"))
+    .getOrElse(abort(s"could not locate $fileName"))
 
   private def repoRootCandidates: Iterator[Path] =
     sys.props.get("binstaller.repoRoot").iterator.map(Path.of(_).toAbsolutePath) ++

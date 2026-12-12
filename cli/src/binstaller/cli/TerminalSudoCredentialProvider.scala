@@ -1,6 +1,7 @@
 package binstaller.cli
 
 import binstaller.config.Diagnostics
+import binstaller.core.RenderSafety
 import binstaller.core.SudoCredentialError
 import binstaller.core.SudoCredentialProvider
 import binstaller.core.SudoCredentialRequest
@@ -8,24 +9,31 @@ import binstaller.core.SudoPassword
 
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.io.PrintWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
     extends SudoCredentialProvider:
 
   def requestSudoPassword(
       request: SudoCredentialRequest
-  ): Either[SudoCredentialError, SudoPassword] = Option(System.console()) match
-    case None          => requestFromDevTty(request.operation)
-    case Some(console) =>
-      err.println(s"sudo password required for ${request.operation}")
-      err.flush()
-      TerminalSudoCredentialProvider.passwordFromChars(
-        Option(console.readPassword("sudo password: "))
-      )
+  ): Either[SudoCredentialError, SudoPassword] =
+    val safeOperation = RenderSafety.terminalLine(request.operation)
+    Option(System.console()) match
+      case None          => requestFromDevTty(safeOperation)
+      case Some(console) =>
+        err.println(s"sudo password required for $safeOperation")
+        err.flush()
+        TerminalSudoCredentialProvider.passwordFromChars(
+          Option(console.readPassword("sudo password: "))
+        )
 
   private def requestFromDevTty(operation: String): Either[SudoCredentialError, SudoPassword] =
     val tty = Path.of("/dev/tty")
@@ -49,8 +57,8 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
 
   private def readPasswordFromDevTty(
       operation: String,
-      input: FileInputStream,
-      output: FileOutputStream
+      input: InputStream,
+      output: OutputStream
   ): Either[SudoCredentialError, SudoPassword] = setDevTtyEcho(enabled = false) match
     case Left(reason) => Left(SudoCredentialError.Unavailable(
         s"sudo credentials required, but terminal password input is unavailable ($reason)"
@@ -65,29 +73,101 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
         // skip the finally that re-enables echo and leaves the terminal wedged.
         try Runtime.getRuntime.addShutdownHook(restoreHook)
         catch case _: IllegalStateException => ()
-        output.write(
-          s"sudo password required for $operation\nsudo password: "
-            .getBytes(StandardCharsets.UTF_8)
-        )
-        output.flush()
-        // Caller-owned fixed buffer, zeroed unconditionally, so no password bytes linger on the
-        // heap (unlike a growable stream whose reallocated backing arrays are never cleared).
-        val buffer = Array.ofDim[Byte](TerminalSudoCredentialProvider.maxPasswordBytes)
-        try readPasswordBytes(input, buffer) match
-            case Left(error)   => Left(error)
-            case Right(length) =>
-              output.write('\n')
-              output.flush()
-              passwordFromBytes(buffer, length)
-        finally java.util.Arrays.fill(buffer, 0.toByte)
+        TerminalSudoCredentialProvider.readPasswordFromStream(operation, input, output)
       finally
         val _ = setDevTtyEcho(enabled = true)
         try
           val _ = Runtime.getRuntime.removeShutdownHook(restoreHook)
         catch case _: IllegalStateException => ()
 
+  /**
+   * Turn terminal echo on or off, reporting why it failed rather than only that it did.
+   *
+   * Turning echo *off* is a precondition for reading a password, so its failure reason reaches the
+   * user. Turning it back *on* is best-effort cleanup and its result is deliberately discarded —
+   * there is nothing useful to do about a failure there, and throwing would mask the real error.
+   */
+  private def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+    val mode = if enabled then "echo" else "-echo"
+    TerminalSudoCredentialProvider.runBoundedProcess(
+      argv = Vector("stty", mode),
+      inputFile = Some(Path.of("/dev/tty")),
+      timeoutMillis = TerminalSudoCredentialProvider.sttyTimeoutMillis
+    )
+
+private[cli] object TerminalSudoCredentialProvider:
+
+  /** Hard cap on interactive password length; bounds the caller-owned read buffer. */
+  private[cli] val maxPasswordBytes: Int = 4096
+
+  /** Bounded timeout for `stty` so a wedged PTY or SIGTTOU cannot hang prompts or JVM shutdown. */
+  private[cli] val sttyTimeoutMillis: Long = 5_000L
+
+  private[cli] def minimalEnvironment(): Map[String, String] =
+    Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
+
+  private[cli] def readPasswordFromStream(
+      operation: String,
+      input: InputStream,
+      output: OutputStream
+  ): Either[SudoCredentialError, SudoPassword] =
+    val safeOperation = RenderSafety.terminalLine(operation)
+    output.write(
+      s"sudo password required for $safeOperation\nsudo password: "
+        .getBytes(StandardCharsets.UTF_8)
+    )
+    output.flush()
+    // Caller-owned fixed buffer, zeroed unconditionally, so no password bytes linger on the
+    // heap (unlike a growable stream whose reallocated backing arrays are never cleared).
+    val buffer = Array.ofDim[Byte](maxPasswordBytes)
+    try
+      val readResult = readPasswordBytes(input, buffer)
+      output.write('\n')
+      output.flush()
+      readResult.flatMap(length => passwordFromBytes(buffer, length))
+    finally java.util.Arrays.fill(buffer, 0.toByte)
+
+  private[cli] def runBoundedProcess(
+      argv: Vector[String],
+      inputFile: Option[Path],
+      timeoutMillis: Long
+  ): Either[String, Unit] =
+    val label = argv.mkString(" ")
+    try
+      val builder = ProcessBuilder(argv.asJava)
+      inputFile.foreach: path =>
+        val _ = builder.redirectInput(path.toFile)
+      val _   = builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+      val _   = builder.redirectError(ProcessBuilder.Redirect.DISCARD)
+      val env = builder.environment()
+      // Isolate from inherited shell/linker variables (ENV, BASH_ENV, LD_PRELOAD, etc.).
+      env.clear()
+      minimalEnvironment().foreach:
+        case (name, value) => val _ = env.put(name, value)
+      val process = builder.start()
+      try
+        val completed = process.waitFor(timeoutMillis.max(1L), TimeUnit.MILLISECONDS)
+        if !completed then
+          val _ = process.destroyForcibly()
+          Left(s"$label timed out")
+        else
+          process.exitValue() match
+            case 0    => Right(())
+            case code => Left(s"$label exited with status $code")
+      catch
+        case _: InterruptedException =>
+          val _ = process.destroyForcibly()
+          Thread.currentThread().interrupt()
+          Left(s"$label interrupted")
+      finally
+        val _ = Try(process.getOutputStream.close())
+        val _ = Try(process.getInputStream.close())
+        val _ = Try(process.getErrorStream.close())
+    catch
+      case error: Exception => Left(s"$label failed (${Diagnostics.describe(error)})")
+
   private def readPasswordBytes(
-      input: FileInputStream,
+      input: InputStream,
       buffer: Array[Byte]
   ): Either[SudoCredentialError, Int] =
     var length   = 0
@@ -125,32 +205,7 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
     // A named binding avoids Scala 3.10 inspecting JDK-internal buffer fields for `val _`.
     val consumedBuffer = charBuffer.get(chars)
     if consumedBuffer.hasArray then java.util.Arrays.fill(consumedBuffer.array(), ' ')
-    TerminalSudoCredentialProvider.passwordFromChars(Some(chars))
-
-  /**
-   * Turn terminal echo on or off, reporting why it failed rather than only that it did.
-   *
-   * Turning echo *off* is a precondition for reading a password, so its failure reason reaches the
-   * user. Turning it back *on* is best-effort cleanup and its result is deliberately discarded —
-   * there is nothing useful to do about a failure there, and throwing would mask the real error.
-   */
-  private def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
-    val mode = if enabled then "echo" else "-echo"
-    try
-      val process = ProcessBuilder("sh", "-c", s"stty $mode < /dev/tty")
-        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-        .redirectError(ProcessBuilder.Redirect.DISCARD)
-        .start()
-      process.waitFor() match
-        case 0    => Right(())
-        case code => Left(s"stty $mode exited with status $code")
-    catch
-      case error: Exception => Left(s"stty $mode failed (${Diagnostics.describe(error)})")
-
-private[cli] object TerminalSudoCredentialProvider:
-
-  /** Hard cap on interactive password length; bounds the caller-owned read buffer. */
-  private[cli] val maxPasswordBytes: Int = 4096
+    passwordFromChars(Some(chars))
 
   def passwordFromChars(charsOption: Option[Array[Char]])
       : Either[SudoCredentialError, SudoPassword] = charsOption match

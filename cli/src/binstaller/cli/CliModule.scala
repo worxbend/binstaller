@@ -5,6 +5,7 @@ import binstaller.core.BinaryInstallerService
 import binstaller.core.ApplyParallelism
 import binstaller.core.ApplyParallelismError
 import binstaller.core.ForceInstalled
+import binstaller.core.InstallerEventObserver
 import binstaller.core.InstallerOptions
 import binstaller.core.InstallerResult
 import binstaller.core.InstallerRunStatus
@@ -44,8 +45,23 @@ object CliModule:
       out: PrintWriter,
       err: PrintWriter,
       outputStyle: CliOutputStyle
-  ): Int = BinaryInstaller.useDefault(TerminalSudoCredentialProvider(err)): service =>
-    commandLine(service, out, err, outputStyle).execute(args*)
+  ): Int = runWithScope(
+    args,
+    out,
+    err,
+    outputStyle,
+    new ManagedServiceScope:
+      def use[A](action: BinaryInstallerService => A): A =
+        BinaryInstaller.useDefault(TerminalSudoCredentialProvider(err))(action)
+  )
+
+  private[cli] def runWithScope(
+      args: Vector[String],
+      out: PrintWriter,
+      err: PrintWriter,
+      outputStyle: CliOutputStyle,
+      scope: ManagedServiceScope
+  ): Int = commandLine(ManagedInstallerService(scope), out, err, outputStyle).execute(args*)
 
   /** Build the root command with an injectable core service. */
   def commandLine(
@@ -102,6 +118,27 @@ object CliModule:
     // mixes in -V, and picocli does not inherit the version text from the parent command.
     val _ = commandLine.getCommandSpec.version(s"binstaller ${BuildInfo.version}")
     commandLine
+
+private[cli] trait ManagedServiceScope:
+  def use[A](action: BinaryInstallerService => A): A
+
+private[cli] final class ManagedInstallerService(scope: ManagedServiceScope)
+    extends BinaryInstallerService:
+
+  override def planWithEvents(
+      options: InstallerOptions,
+      eventObserver: InstallerEventObserver
+  ): InstallerResult = scope.use(_.planWithEvents(options, eventObserver))
+
+  override def applyWithEvents(
+      options: InstallerOptions,
+      eventObserver: InstallerEventObserver
+  ): InstallerResult = scope.use(_.applyWithEvents(options, eventObserver))
+
+  override def versions(options: InstallerOptions): InstallerResult = scope.use(_.versions(options))
+
+  override def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
+    scope.use(_.lock(options, lockOptions))
 
 private[cli] final case class GlobalOptions(
     configPath: Option[String],

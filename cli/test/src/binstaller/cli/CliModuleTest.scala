@@ -20,9 +20,11 @@ import binstaller.core.InstallFileSystem
 import binstaller.core.InstallerEventObserver
 import binstaller.core.InstallerEvent
 import binstaller.core.InstallerOptions
+import binstaller.core.InstallerPhase
 import binstaller.core.InstallerResult
 import binstaller.core.NewerVersionStatus
 import binstaller.core.InstallerRunStatus
+import binstaller.core.ToolResultStatus
 import binstaller.core.VersionSummaryRow
 import binstaller.core.VersionTransition
 import binstaller.core.VersionTransitionOutcome
@@ -38,8 +40,11 @@ import picocli.CommandLine
 import utest.*
 
 import scala.jdk.CollectionConverters.*
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
@@ -324,7 +329,7 @@ object CliModuleTest extends TestSuite:
       assert(!result.out.contains("must be at least 1"))
       assert(service.applyOptions.isEmpty)
 
-    test("output style honors NO_COLOR, TERM=dumb, and force-color escape hatches"):
+    test("output style honors NO_COLOR, TERM=dumb, CLICOLOR, and force-color escape hatches"):
       import CliOutputStyle.{Ansi, Plain}
       assert(CliOutputStyle.forProcessOutput(Map.empty, interactive = true) == Ansi)
       assert(CliOutputStyle.forProcessOutput(Map.empty, interactive = false) == Plain)
@@ -338,6 +343,20 @@ object CliModuleTest extends TestSuite:
       )
       assert(CliOutputStyle.forProcessOutput(Map("FORCE_COLOR" -> "0"), interactive = false) ==
         Plain)
+      assert(CliOutputStyle.forProcessOutput(Map("FORCE_COLOR" -> ""), interactive = false) ==
+        Plain)
+      assert(CliOutputStyle.forProcessOutput(Map("CLICOLOR_FORCE" -> ""), interactive = false) ==
+        Plain)
+      assert(CliOutputStyle.forProcessOutput(Map("CLICOLOR_FORCE" -> "0"), interactive = false) ==
+        Plain)
+      // CLICOLOR=0 disables color on interactive terminals unless forced:
+      assert(CliOutputStyle.forProcessOutput(Map("CLICOLOR" -> "0"), interactive = true) == Plain)
+      assert(
+        CliOutputStyle.forProcessOutput(
+          Map("CLICOLOR" -> "0", "CLICOLOR_FORCE" -> "1"),
+          interactive = true
+        ) == Ansi
+      )
       // NO_COLOR wins even against a force request:
       assert(
         CliOutputStyle.forProcessOutput(
@@ -485,6 +504,8 @@ object CliModuleTest extends TestSuite:
       )
 
       assert(CliVersionsOutput.colorLines(result, CliOutputStyle.Plain) == result.lines)
+      val ansiLines = CliVersionsOutput.colorLines(result, CliOutputStyle.Ansi)
+      assert(ansiLines.map(stripAnsi) == CliVersionsOutput.colorLines(result, CliOutputStyle.Plain))
 
     test("styled versions preserve spaces within a version value"):
       val result = InstallerResult(
@@ -1005,6 +1026,258 @@ object CliModuleTest extends TestSuite:
       assert(blockRows.nonEmpty)
       assert(blockRows.forall(_.endsWith("\u001b[K")))
 
+    test("managed CLI scope does not allocate a service for help, version, or usage errors"):
+      val noServiceCases = Vector(
+        Vector("--help"),
+        Vector("--version"),
+        Vector.empty,
+        Vector("plan", "--bogus"),
+        Vector("apply", "--parallelism", "0"),
+        Vector("plan", "--only", ",")
+      )
+      noServiceCases.foreach: args =>
+        var opened = 0
+        val scope  = new ManagedServiceScope:
+          def use[A](action: BinaryInstallerService => A): A =
+            opened += 1
+            action(StubBinaryInstallerService)
+        val out = PrintWriter(StringWriter(), true)
+        val err = PrintWriter(StringWriter(), true)
+        val _   = CliModule.runWithScope(args, out, err, CliOutputStyle.Plain, scope)
+        assert(opened == 0)
+
+      Vector(
+        Vector("plan"),
+        Vector("apply"),
+        Vector("versions"),
+        Vector("lock")
+      ).foreach: args =>
+        var opened = 0
+        var closed = 0
+        val scope  = new ManagedServiceScope:
+          def use[A](action: BinaryInstallerService => A): A =
+            opened += 1
+            try action(RecordingInstallerService())
+            finally closed += 1
+        val out      = PrintWriter(StringWriter(), true)
+        val err      = PrintWriter(StringWriter(), true)
+        val exitCode = CliModule.runWithScope(args, out, err, CliOutputStyle.Plain, scope)
+        assert(exitCode == 0)
+        assert(opened == 1)
+        assert(closed == 1)
+
+    test("mid-download failure retires the active row cleanly under parallelism 1 and 2"):
+      val tempRoot = tempDirectory("cli-mid-download-failure")
+      val appsDir  = tempRoot.resolve("apps")
+      val config   = writeConfig(
+        tempRoot,
+        multiToolProgressYaml(appsDir, Vector("alpha", "beta", "gamma"), continueOnError = true)
+      )
+
+      val seqService = BinaryInstallerService.resolving(
+        FakeHttpTextClient("v1.34.0"),
+        DirectBinaryInstaller(
+          MidFailureDownloadClient(
+            failingUrls = Set("https://example.invalid/alpha"),
+            payloads = Map(
+              "https://example.invalid/beta"  -> "beta-binary!".getBytes,
+              "https://example.invalid/gamma" -> "gamma-binary".getBytes
+            ),
+            rendezvousCount = 1
+          ),
+          InstallFileSystem.nio
+        )
+      )
+      val seqResult = runCli(
+        Vector("apply", "--config", config.toString, "--parallelism", "1"),
+        seqService
+      )
+      val seqPlain = stripAnsi(seqResult.out)
+      assert(seqResult.exitCode == 1)
+      assert(seqPlain.contains("❌ failed alpha (1.0.0)"))
+      assert(seqPlain.contains("✅ completed beta (1.0.0)"))
+      assert(seqPlain.contains("✅ completed gamma (1.0.0)"))
+      // Parallelism 1 must never enter concurrent multi-line mode after alpha fails mid-download.
+      assert(!seqResult.out.contains("\u001b[2A"))
+      assert(seqPlain.contains("✅ installed: 2"))
+      assert(seqPlain.contains("❌ failed: 1"))
+
+      val parAppsDir = tempRoot.resolve("apps-par")
+      val parConfig  = writeConfig(
+        tempRoot,
+        multiToolProgressYaml(parAppsDir, Vector("alpha", "beta", "gamma"), continueOnError = true)
+      )
+      val parService = BinaryInstallerService.resolving(
+        FakeHttpTextClient("v1.34.0"),
+        DirectBinaryInstaller(
+          MidFailureDownloadClient(
+            failingUrls = Set("https://example.invalid/alpha"),
+            payloads = Map(
+              "https://example.invalid/beta"  -> "beta-binary!".getBytes,
+              "https://example.invalid/gamma" -> "gamma-binary".getBytes
+            ),
+            rendezvousCount = 2
+          ),
+          InstallFileSystem.nio
+        )
+      )
+      val parResult = runCli(
+        Vector("apply", "--config", parConfig.toString, "--parallelism", "2"),
+        parService
+      )
+      val parPlain = stripAnsi(parResult.out)
+      assert(parResult.exitCode == 1)
+      assert(parPlain.contains("❌ failed alpha (1.0.0)"))
+      assert(parPlain.contains("✅ completed beta (1.0.0)"))
+      assert(parPlain.contains("✅ completed gamma (1.0.0)"))
+      assert(maxCursorUpLines(parResult.out) <= 2)
+      assert(parPlain.contains("✅ installed: 2"))
+      assert(parPlain.contains("❌ failed: 1"))
+
+    test("concurrent progress block bounds cursor-up height to active parallelism across waves"):
+      val tempRoot = tempDirectory("cli-bounded-block")
+      val appsDir  = tempRoot.resolve("apps")
+      val tools    = Vector("alpha", "beta", "gamma", "delta")
+      val config   = writeConfig(tempRoot, multiToolProgressYaml(appsDir, tools))
+      val service  = BinaryInstallerService.resolving(
+        FakeHttpTextClient("v1.34.0"),
+        DirectBinaryInstaller(
+          WaveConcurrentDownloadClient(
+            tools.map(name => s"https://example.invalid/$name" -> s"$name-binary".getBytes).toMap,
+            firstWaveSize = 2
+          ),
+          InstallFileSystem.nio
+        )
+      )
+
+      val result = runCli(
+        Vector("apply", "--config", config.toString, "--parallelism", "2"),
+        service
+      )
+      val plain = stripAnsi(result.out)
+      assert(result.exitCode == 0)
+      tools.foreach: name =>
+        assert(plain.contains(s"✅ completed $name (1.0.0)"))
+      // Even with 4 tools across waves, cursor-up never exceeds active concurrency (2).
+      assert(maxCursorUpLines(result.out) <= 2)
+      assert(maxCursorUpLines(result.out) >= 1)
+
+    test("CliApplyEventRenderer retires tools on ToolResult, ToolSkipped, and post-download phase"):
+      val buffer   = StringWriter()
+      val renderer = CliApplyEventRenderer(PrintWriter(buffer, true), CliOutputStyle.Ansi)
+      val alpha    = ToolName.trusted("alpha")
+      val beta     = ToolName.trusted("beta")
+      val gamma    = ToolName.trusted("gamma")
+
+      renderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(10L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      renderer.onEvent(InstallerEvent.ToolResult(
+        alpha,
+        ToolResultStatus.Failed,
+        None,
+        Some("boom"),
+        Duration.ZERO
+      ))
+      renderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(10L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      renderer.onEvent(InstallerEvent.ToolPhaseChanged(
+        beta,
+        InstallerPhase.VerifyingChecksum,
+        Duration.ZERO
+      ))
+      renderer.onEvent(InstallerEvent.DownloadProgress(
+        gamma,
+        "https://example.invalid/gamma",
+        0L,
+        Some(10L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      renderer.onEvent(InstallerEvent.ToolSkipped(gamma, "already installed", None, Duration.ZERO))
+      renderer.finish()
+
+      val raw   = buffer.toString
+      val plain = stripAnsi(raw)
+      assert(plain.contains("❌ failed alpha (1.0.0)"))
+      assert(!raw.contains("\u001b[2A"))
+
+    test(
+      "ProgressRowFormatter uses unified rounded percentage thresholds for bar and percent color"
+    ):
+      val formatter = ProgressRowFormatter(CliOutputStyle.Ansi)
+      val at70      = formatter.renderActive(DownloadRow(
+        ToolName.trusted("alpha"),
+        "https://example.invalid/alpha",
+        downloadedBytes = 696L,
+        totalBytes = Some(1000L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(at70.contains(fansi.Color.Yellow("70%").toString))
+      assert(at70.contains(fansi.Color.Yellow("█" * 21).toString))
+
+      val at100 = formatter.renderActive(DownloadRow(
+        ToolName.trusted("alpha"),
+        "https://example.invalid/alpha",
+        downloadedBytes = 996L,
+        totalBytes = Some(1000L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(at100.contains(fansi.Color.Green("100%").toString))
+      assert(at100.contains(fansi.Color.Green("█" * 30).toString))
+
+    test(
+      "terminal sudo stream scrubs operation, emits newline on overflow, and bounds process wait"
+    ):
+      val validOut    = ByteArrayOutputStream()
+      val validInput  = ByteArrayInputStream("hunter2\n".getBytes(StandardCharsets.UTF_8))
+      val validResult = TerminalSudoCredentialProvider.readPasswordFromStream(
+        "install \u001b[31mtool\nnext",
+        validInput,
+        validOut
+      )
+      val validPrompt = validOut.toString(StandardCharsets.UTF_8)
+      assert(validResult.isRight)
+      assert(!validPrompt.contains("\u001b["))
+      assert(validPrompt.contains("sudo password required for install ?[31mtool next\n"))
+      assert(validPrompt.endsWith("sudo password: \n"))
+
+      val overflowBytes =
+        Array.fill[Byte](TerminalSudoCredentialProvider.maxPasswordBytes + 16)('a'.toByte) :+
+          '\n'.toByte
+      val overflowOut    = ByteArrayOutputStream()
+      val overflowResult = TerminalSudoCredentialProvider.readPasswordFromStream(
+        "sudo symlink",
+        ByteArrayInputStream(overflowBytes),
+        overflowOut
+      )
+      assert(overflowResult.isLeft)
+      assert(overflowOut.toString(StandardCharsets.UTF_8).endsWith("sudo password: \n"))
+
+      assert(TerminalSudoCredentialProvider.minimalEnvironment().keySet == Set("PATH"))
+      val timedOut = TerminalSudoCredentialProvider.runBoundedProcess(
+        argv = Vector("sleep", "10"),
+        inputFile = None,
+        timeoutMillis = 100L
+      )
+      assert(timedOut.left.exists(_.contains("timed out")))
+
   private def runCli(
       args: Vector[String],
       service: BinaryInstallerService = StubBinaryInstallerService,
@@ -1022,6 +1295,11 @@ object CliModuleTest extends TestSuite:
       case ToolHeading(name) => name
 
   private def stripAnsi(output: String): String = output.replaceAll("\u001b\\[[;\\d]*m", "")
+
+  private val CursorUpPattern = """\u001b\[(\d+)A""".r
+
+  private def maxCursorUpLines(output: String): Int =
+    CursorUpPattern.findAllMatchIn(output).map(_.group(1).toInt).foldLeft(0)(_ max _)
 
   // DECAWM: `ESC[?7l` switches terminal auto-wrap off and `ESC[?7h` switches it back on.
   private val AutoWrapOff = "\u001b[?7l"
@@ -1106,39 +1384,39 @@ object CliModuleTest extends TestSuite:
                  |""".stripMargin
 
   private def parallelProgressYaml(appsDir: Path): String =
-    s"""
-       |apiVersion: binstaller.io/v1alpha1
+    multiToolProgressYaml(appsDir, Vector("alpha", "beta"))
+
+  private def multiToolProgressYaml(
+      appsDir: Path,
+      tools: Vector[String],
+      continueOnError: Boolean = false
+  ): String =
+    val versionsBlock = tools.map(name => s"""    $name: "1.0.0"""").mkString("\n")
+    val planBlock     = tools.map: name =>
+      s"""    - name: $name
+         |      kind: binary-tool
+         |      spec:
+         |        versionRef: $name
+         |        installDir: "$appsDir/$name"
+         |        download:
+         |          url: https://example.invalid/$name
+         |          filename: $name
+         |        executables:
+         |          - path: bin/$name""".stripMargin
+    .mkString("\n")
+    s"""apiVersion: binstaller.io/v1alpha1
        |kind: BinaryDistributionProfile
        |metadata:
-       |  name: parallel-progress
+       |  name: multi-progress
        |spec:
        |  policy:
        |    appsDir: "$appsDir"
+       |    continueOnError: $continueOnError
        |  vars: {}
        |  versions:
-       |    alpha: "1.0.0"
-       |    beta: "1.0.0"
+       |$versionsBlock
        |  plan:
-       |    - name: alpha
-       |      kind: binary-tool
-       |      spec:
-       |        versionRef: alpha
-       |        installDir: "$appsDir/alpha"
-       |        download:
-       |          url: https://example.invalid/alpha
-       |          filename: alpha
-       |        executables:
-       |          - path: bin/alpha
-       |    - name: beta
-       |      kind: binary-tool
-       |      spec:
-       |        versionRef: beta
-       |        installDir: "$appsDir/beta"
-       |        download:
-       |          url: https://example.invalid/beta
-       |          filename: beta
-       |        executables:
-       |          - path: bin/beta
+       |$planBlock
        |""".stripMargin
 
   private def findRepoFile(name: String): Path = repoRootCandidates
@@ -1332,6 +1610,59 @@ private final class ConcurrentProgressBinaryDownloadClient(payloads: Map[String,
       progressObserver.onProgress(BinaryDownloadProgress.Started(url, total))
       starts.countDown()
       requireRendezvous(starts, "all concurrent downloads to start")
+      progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, halfway, total))
+      progressObserver.onProgress(BinaryDownloadProgress.Finished(url, bytes.length.toLong, total))
+      Right(testArtifact(url, bytes))
+
+private final class MidFailureDownloadClient(
+    failingUrls: Set[String],
+    payloads: Map[String, Array[Byte]],
+    rendezvousCount: Int
+) extends BinaryDownloadClient:
+  private val starts = CountDownLatch(rendezvousCount)
+
+  def downloadArtifactWithProvenance(
+      url: String,
+      progressObserver: BinaryDownloadProgressObserver
+  ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+    if failingUrls.contains(url) then
+      progressObserver.onProgress(BinaryDownloadProgress.Started(url, Some(100L)))
+      starts.countDown()
+      requireRendezvous(starts, "initial wave downloads to start")
+      progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, 40L, Some(100L)))
+      Left(BinaryDownloadError(url, "connection reset mid-stream"))
+    else
+      payloads.get(url) match
+        case None        => Left(BinaryDownloadError(url, s"unexpected URL $url"))
+        case Some(bytes) =>
+          val total   = Some(bytes.length.toLong)
+          val halfway = bytes.length.toLong / 2L
+          progressObserver.onProgress(BinaryDownloadProgress.Started(url, total))
+          starts.countDown()
+          requireRendezvous(starts, "initial wave downloads to start")
+          progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, halfway, total))
+          progressObserver.onProgress(
+            BinaryDownloadProgress.Finished(url, bytes.length.toLong, total)
+          )
+          Right(testArtifact(url, bytes))
+
+private final class WaveConcurrentDownloadClient(
+    payloads: Map[String, Array[Byte]],
+    firstWaveSize: Int
+) extends BinaryDownloadClient:
+  private val firstWave = CountDownLatch(firstWaveSize)
+
+  def downloadArtifactWithProvenance(
+      url: String,
+      progressObserver: BinaryDownloadProgressObserver
+  ): Either[BinaryDownloadError, BinaryDownloadArtifact] = payloads.get(url) match
+    case None        => Left(BinaryDownloadError(url, s"unexpected URL $url"))
+    case Some(bytes) =>
+      val total   = Some(bytes.length.toLong)
+      val halfway = bytes.length.toLong / 2L
+      progressObserver.onProgress(BinaryDownloadProgress.Started(url, total))
+      firstWave.countDown()
+      requireRendezvous(firstWave, "first wave concurrent downloads to start")
       progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, halfway, total))
       progressObserver.onProgress(BinaryDownloadProgress.Finished(url, bytes.length.toLong, total))
       Right(testArtifact(url, bytes))

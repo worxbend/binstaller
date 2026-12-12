@@ -310,14 +310,26 @@ private[core] final class ToolInstallPipeline(
       eventContext: InstallerEventContext,
       redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, BinaryDownloadArtifact] =
-    downloadClient.downloadArtifactWithProvenance(
-      tool.download.url,
+    val progressObserver =
       ApplyEventAdapter.downloadProgressObserver(tool, eventContext, redactions)
-    ).left.map: error =>
+    val result =
+      try downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver)
+      catch
+        case scala.util.control.NonFatal(error) =>
+          eventContext.emitDownloadFailed(
+            tool.name,
+            RenderSafety.display(tool.download.url, redactions),
+            RenderSafety.display(Diagnostics.describe(error), redactions)
+          )
+          throw error
+    result.left.map: error =>
+      val safeUrl     = RenderSafety.display(error.url, redactions)
+      val safeMessage = RenderSafety.display(error.message, redactions)
+      eventContext.emitDownloadFailed(tool.name, safeUrl, safeMessage)
       ToolInstallError.DownloadFailed(
         tool.name,
-        RenderSafety.display(error.url, redactions),
-        RenderSafety.display(error.message, redactions),
+        safeUrl,
+        safeMessage,
         error.provenance
       )
 

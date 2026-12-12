@@ -31,15 +31,38 @@ object BinaryInstaller:
    * The shared HTTP client is closed deterministically after `use` returns or throws.
    */
   def useDefault[A](sudoCredentials: SudoCredentialProvider)(use: BinaryInstaller => A): A =
-    Using.resource(RuntimeHttpClient.create()): httpClient =>
-      val installer = DirectBinaryInstaller(
-        JdkBinaryDownloadClient(httpClient),
-        InstallFileSystem.nio,
-        CommandExecutor.process,
-        sudoCredentials
-      )
-      use(BinaryInstallerService.resolving(
-        JdkHttpTextClient(httpClient),
-        installer,
-        metadataClient = JdkBinaryMetadataClient(httpClient)
-      ))
+    useWith(sudoCredentials = sudoCredentials)(use)
+
+  /**
+   * Use a production installer backed by one shared JDK HTTP client with customizable runtime
+   * boundaries.
+   *
+   * Every parameter defaults to the production wiring so callers can override only the boundaries
+   * they need while sharing one deterministically closed `HttpClient` across resolution, download,
+   * and lock inspection.
+   */
+  def useWith[A](
+      sudoCredentials: SudoCredentialProvider = SudoCredentialProvider.unavailable,
+      stateStore: ApplyStateStore = ApplyStateStore.cwd,
+      lockFileStore: LockFileStore = LockFileStore.nio,
+      resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment(),
+      profileSource: ProfileSource = ProfileSource.yamlFile,
+      fileSystem: InstallFileSystem = InstallFileSystem.nio,
+      commandExecutor: CommandExecutor = CommandExecutor.process,
+      downloadLimits: BinaryDownloadLimits = BinaryDownloadLimits.default
+  )(use: BinaryInstaller => A): A = Using.resource(RuntimeHttpClient.create()): httpClient =>
+    val installer = DirectBinaryInstaller(
+      JdkBinaryDownloadClient(httpClient, downloadLimits),
+      fileSystem,
+      commandExecutor,
+      sudoCredentials
+    )
+    use(BinaryInstallerService.resolving(
+      JdkHttpTextClient(httpClient),
+      installer,
+      stateStore = stateStore,
+      metadataClient = JdkBinaryMetadataClient(httpClient),
+      lockFileStore = lockFileStore,
+      resolutionOptions = resolutionOptions,
+      profileSource = profileSource
+    ))

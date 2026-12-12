@@ -30,16 +30,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          remote="https://github.com/${GITHUB_REPOSITORY}.wiki.git"
 
-          if ! git ls-remote "$remote" >/dev/null 2>&1; then
+          askpass="$(mktemp)"
+          trap 'rm -f -- "${askpass}"' EXIT
+          chmod 0700 -- "${askpass}"
+          cat > "${askpass}" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *[Uu]sername*) printf '%s\n' 'x-access-token' ;;
+            *[Pp]assword*) printf '%s\n' "${GH_TOKEN}" ;;
+            *) printf '\n' ;;
+          esac
+          EOF
+          export GIT_ASKPASS="${askpass}"
+          export GIT_TERMINAL_PROMPT=0
+
+          if ! git ls-remote "${remote}" >/dev/null 2>&1; then
             echo "::error::The wiki repository does not exist yet."
             echo "Create the first page once at https://github.com/${GITHUB_REPOSITORY}/wiki," \
                  "then re-run this workflow."
             exit 1
           fi
 
-          git clone --depth 1 "$remote" wiki-repo
+          git clone --depth 1 "${remote}" wiki-repo
           find wiki-repo -mindepth 1 -maxdepth 1 -name '.git' -prune -o -exec rm -rf {} +
           cp wiki/*.md wiki-repo/
 

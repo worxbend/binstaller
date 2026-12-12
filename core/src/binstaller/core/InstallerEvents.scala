@@ -95,6 +95,15 @@ trait InstallerEventObserver:
   /** Receive one installer lifecycle event. */
   def onEvent(event: InstallerEvent): Unit
 
+  /**
+   * Receive notification that an in-flight download for `toolName` terminated without completing
+   * (for example due to a network error, timeout, or size limit).
+   *
+   * Default is a no-op so existing observers and single-abstract-method lambdas remain source- and
+   * binary-compatible.
+   */
+  def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit = ()
+
 /** Installer event observer constructors and adapters. */
 object InstallerEventObserver:
   /** Observer that ignores all installer events. */
@@ -128,22 +137,30 @@ private[core] final case class InstallerEventContext(
     try observer.onEvent(event(elapsedTime))
     catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
+  def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
+    try observer.onDownloadFailed(toolName, url, reason)
+    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+
   def serialized(using Ox, BufferCapacity): InstallerEventContext =
     val sink = Actor.create(SerializedInstallerEventSink(observer))
-    copy(observer =
-      event =>
-        try sink.ask(_.emit(event))
-        catch
-          case closed: ChannelClosedException =>
-            // SerializedInstallerEventSink catches NonFatal observer failures inside the Actor, so a
-            // ChannelClosedException here means the Actor/supervised scope is shutting down or
-            // cancelled. Propagate interruption cleanly instead of logging a spurious observer error.
-            findInterruptedCause(closed) match
-              case Some(interrupted)                            => throw interrupted
-              case None if Thread.currentThread().isInterrupted =>
-                throw new InterruptedException("installer event sink closed during cancellation")
-              case None => ()
-    )
+    copy(observer = new InstallerEventObserver:
+      override def onEvent(event: InstallerEvent): Unit = askActor(sink.ask(_.emit(event)))
+
+      override def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
+        askActor(sink.ask(_.emitDownloadFailed(toolName, url, reason))))
+
+  private def askActor(call: => Unit): Unit =
+    try call
+    catch
+      case closed: ChannelClosedException =>
+        // SerializedInstallerEventSink catches NonFatal observer failures inside the Actor, so a
+        // ChannelClosedException here means the Actor/supervised scope is shutting down or
+        // cancelled. Propagate interruption cleanly instead of logging a spurious observer error.
+        findInterruptedCause(closed) match
+          case Some(interrupted)                            => throw interrupted
+          case None if Thread.currentThread().isInterrupted =>
+            throw new InterruptedException("installer event sink closed during cancellation")
+          case None => ()
 
   private def findInterruptedCause(error: Throwable): Option[InterruptedException] =
     var current: Throwable = error
@@ -172,6 +189,10 @@ private[core] final class SerializedInstallerEventSink(observer: InstallerEventO
 
   def emit(event: InstallerEvent): Unit =
     try observer.onEvent(event)
+    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+
+  def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
+    try observer.onDownloadFailed(toolName, url, reason)
     catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
 /** Terminal result emitted for state persistence and renderer summaries. */

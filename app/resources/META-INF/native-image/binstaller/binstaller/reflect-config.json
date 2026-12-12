@@ -56,6 +56,12 @@
     "allPublicMethods" : true
   },
   {
+    "name" : "binstaller.core.GuardedInetAddressResolverProvider",
+    "methods" : [
+      { "name" : "<init>", "parameterTypes" : [] }
+    ]
+  },
+  {
     "name" : "picocli.CommandLine$AutoHelpMixin",
     "allDeclaredConstructors" : true,
     "allPublicConstructors" : true,

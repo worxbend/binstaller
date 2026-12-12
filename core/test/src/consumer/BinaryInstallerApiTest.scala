@@ -276,6 +276,38 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(HttpTextClient.useJdk(_ => "ok") == "ok")
       assert(BinaryMetadataClient.useJdk(_ => "ok") == "ok")
 
+    test("BinaryInstaller.useWith supports customized boundaries with a shared managed HttpClient"):
+      val store      = RecordingLockFileStore()
+      val stateStore = RecordingStateStore()
+      val options    = ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64"))
+      val limits     =
+        BinaryDownloadLimits(maxBytes = 1024L * 1024L, bodyTimeout = Duration.ofMinutes(5))
+
+      val planned = BinaryInstaller.useWith(
+        sudoCredentials = SudoCredentialProvider.unavailable,
+        stateStore = stateStore,
+        lockFileStore = store,
+        resolutionOptions = options,
+        profileSource = ProfileSource.yamlText(profileYaml),
+        downloadLimits = limits
+      ): installer =>
+        installer.plan(PlanRequest(
+          ProfileInput.Yaml(profileYaml),
+          ToolSelection(Vector("alpha"), Vector.empty)
+        ))
+
+      planned match
+        case Right(plan) => assert(plan.tools.map(_.name.value) == Vector("alpha"))
+        case Left(error) =>
+          throw new java.lang.AssertionError(s"expected resolved plan from useWith, got $error")
+
+      val observer: InstallerEventObserver = _ => ()
+      observer.onDownloadFailed(
+        ToolName.fromString("alpha").toOption.get,
+        "https://example.invalid/alpha",
+        "timeout"
+      )
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),
