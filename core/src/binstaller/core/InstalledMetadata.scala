@@ -3,14 +3,20 @@ package binstaller.core
 import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 import scala.util.Failure
 import scala.util.Success
@@ -38,7 +44,12 @@ object InstalledMetadata:
   private val artifactHeaderKey: String    = "# artifact-sha256:"
   private val artifactHeaderPrefix: String = "# artifact-sha256: "
   private val maxVersionFileBytes: Long    = 64L * 1024L
-  private val maxChecksumFileBytes: Long   = 1024L * 1024L
+  // Sized to accommodate ArchiveExtractor.maxEntries (65,536) multi-file toolchains such as Zig
+  // while still bounding untrusted disk reads against memory exhaustion.
+  private val maxChecksumFileBytes: Long = 16L * 1024L * 1024L
+
+  private val maxInstalledFileBytes: Long =
+    math.max(BinaryDownloadLimits.default.maxBytes, ArchiveExtractor.maxExtractedBytes)
 
   /** Render `.binstaller-version` as a single trimmed line terminated by a newline. */
   def renderVersionFile(version: String): String = s"${trimSpaces(version)}\n"
@@ -67,12 +78,7 @@ object InstalledMetadata:
    * unique, traversal-free file entry.
    */
   def parseChecksumFile(content: String): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
-    val initial = ParseState(None, Vector.empty, Set.empty)
-    val parsed  = content.linesIterator.foldLeft(Option(initial)): (stateOpt, line) =>
-      stateOpt.flatMap(stepChecksumLine(_, line))
-
-    parsed.flatMap: state =>
-      state.artifactSha256.filter(_ => state.entries.nonEmpty).map(_ -> state.entries)
+    Using.resource(BufferedReader(StringReader(content)))(parseChecksumLines)
 
   /**
    * Walk `root` without following symlinks and compute the SHA-256 of every regular non-metadata
@@ -105,44 +111,53 @@ object InstalledMetadata:
       artifactSha256: Sha256Digest
   ): Either[String, InstalledMetadata] =
     val normalizedStaging = stagingDir.toAbsolutePath.normalize()
-    val versionPath       = normalizedStaging.resolve(versionFileName)
-    val checksumPath      = normalizedStaging.resolve(checksumFileName)
-    parseVersionFile(version) match
-      case None                    => Left(s"invalid version value for $versionFileName")
-      case Some(normalizedVersion) =>
-        if Files.isSymbolicLink(versionPath) then
-          Left(s"refusing to write $versionFileName through a symbolic link")
-        else if Files.isSymbolicLink(checksumPath) then
-          Left(s"refusing to write $checksumFileName through a symbolic link")
-        else
-          computeFileChecksums(normalizedStaging).flatMap: fileChecksums =>
-            val metadata = InstalledMetadata(normalizedVersion, artifactSha256, fileChecksums)
-            writeMetadataFiles(versionPath, checksumPath, metadata)
+    if !Files.isDirectory(normalizedStaging, LinkOption.NOFOLLOW_LINKS) then
+      Left("staging directory must be a non-symlink directory")
+    else
+      val versionPath  = normalizedStaging.resolve(versionFileName)
+      val checksumPath = normalizedStaging.resolve(checksumFileName)
+      parseVersionFile(version) match
+        case None                    => Left(s"invalid version value for $versionFileName")
+        case Some(normalizedVersion) =>
+          if Files.isSymbolicLink(versionPath) then
+            Left(s"refusing to write $versionFileName through a symbolic link")
+          else if Files.isSymbolicLink(checksumPath) then
+            Left(s"refusing to write $checksumFileName through a symbolic link")
+          else
+            computeFileChecksums(normalizedStaging).flatMap: fileChecksums =>
+              val metadata = InstalledMetadata(normalizedVersion, artifactSha256, fileChecksums)
+              writeMetadataFiles(versionPath, checksumPath, metadata)
 
   /** Read `.binstaller-version` from `installDir` without following symlinks. */
   private[core] def readVersion(installDir: Path): Option[String] =
-    readBoundedUtf8File(installDir.resolve(versionFileName), maxVersionFileBytes)
-      .flatMap(parseVersionFile)
+    val normalizedDir = installDir.toAbsolutePath.normalize()
+    if !Files.isDirectory(normalizedDir, LinkOption.NOFOLLOW_LINKS) then None
+    else
+      readBoundedUtf8File(normalizedDir.resolve(versionFileName), maxVersionFileBytes)
+        .flatMap(parseVersionFile)
 
   /** Read both `.binstaller-version` and `.binstaller-checksum` without following symlinks. */
   private[core] def read(installDir: Path): Option[InstalledMetadata] =
-    for
-      version     <- readVersion(installDir)
-      rawChecksum <- readBoundedUtf8File(
-        installDir.resolve(checksumFileName),
-        maxChecksumFileBytes
-      )
-      (artifactSha256, fileChecksums) <- parseChecksumFile(rawChecksum)
-    yield InstalledMetadata(version, artifactSha256, fileChecksums)
+    val normalizedDir = installDir.toAbsolutePath.normalize()
+    if !Files.isDirectory(normalizedDir, LinkOption.NOFOLLOW_LINKS) then None
+    else
+      for
+        version                         <- readVersion(normalizedDir)
+        (artifactSha256, fileChecksums) <- readChecksumFileStreaming(
+          normalizedDir.resolve(checksumFileName),
+          maxChecksumFileBytes
+        )
+      yield InstalledMetadata(version, artifactSha256, fileChecksums)
 
   /**
    * Verify every file recorded in `metadata` exists as a non-symlink regular file matching SHA-256.
    */
   private[core] def verifyChecksums(installDir: Path, metadata: InstalledMetadata): Boolean =
     val normalizedRoot = installDir.toAbsolutePath.normalize()
+    Files.isDirectory(normalizedRoot, LinkOption.NOFOLLOW_LINKS) &&
     metadata.fileChecksums.nonEmpty && metadata.fileChecksums.forall: entry =>
       SafePaths.resolveInside(normalizedRoot, entry.relativePath).exists: resolved =>
-        !hasSymlinkSegment(normalizedRoot, resolved) &&
+        !SafePaths.hasSymlinkSegment(normalizedRoot, resolved) &&
           Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) &&
           digestRegularFile(resolved).contains(entry.sha256)
 
@@ -151,27 +166,91 @@ object InstalledMetadata:
     name =>
       Try(Files.exists(installDir.resolve(name), LinkOption.NOFOLLOW_LINKS)).getOrElse(false)
 
-  private final case class ParseState(
-      artifactSha256: Option[Sha256Digest],
-      entries: Vector[InstalledFileChecksum],
-      seenNormalizedPaths: Set[String]
-  )
+  /** Normalize a relative path string into `/`-separated form for checksum coverage matching. */
+  private[core] def normalizeRelativePathString(rawPath: String): Option[String] =
+    RelativeInstallPath.fromString(rawPath, allowCurrentDirectory = false).toOption
+      .map(validated => normalizeRelativePath(validated.path))
 
-  private def stepChecksumLine(state: ParseState, line: String): Option[ParseState] =
-    if line.isEmpty then Some(state)
-    else if line.startsWith(artifactHeaderKey) then parseArtifactHeader(state, line)
-    else if line.startsWith("#") then Some(state)
-    else parseEntryLine(state, line)
+  private final class ChecksumLimitExceededException extends RuntimeException
 
-  private def parseArtifactHeader(state: ParseState, line: String): Option[ParseState] =
-    if state.artifactSha256.isDefined || !line.startsWith(artifactHeaderPrefix) then None
+  private final class BoundedInputStream(underlying: InputStream, maxBytes: Long)
+      extends InputStream:
+    private var readSoFar = 0L
+
+    override def read(): Int =
+      val value = underlying.read()
+      if value != -1 then charge(1L)
+      value
+
+    override def read(buffer: Array[Byte], offset: Int, length: Int): Int =
+      val count = underlying.read(buffer, offset, length)
+      if count > 0 then charge(count.toLong)
+      count
+
+    override def close(): Unit = underlying.close()
+
+    private def charge(bytes: Long): Unit =
+      readSoFar += bytes
+      if readSoFar > maxBytes then throw ChecksumLimitExceededException()
+
+  // Stream `.binstaller-checksum` line-by-line through a byte-bounded UTF-8 reader so peak heap
+  // stays O(line) even for 16 MiB / 65,536-entry toolchains.
+  private def readChecksumFileStreaming(
+      path: Path,
+      maxBytes: Long
+  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] = Try:
+    if !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) then None
+    else
+      Using.Manager: use =>
+        val raw     = use(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
+        val bounded = use(BoundedInputStream(raw, maxBytes))
+        val decoder = StandardCharsets.UTF_8
+          .newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val reader = use(BufferedReader(InputStreamReader(bounded, decoder)))
+        parseChecksumLines(reader)
+      .get
+  .toOption.flatten
+
+  private def parseChecksumLines(
+      reader: BufferedReader
+  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
+    var artifactSha256 = Option.empty[Sha256Digest]
+    val entries        = Vector.newBuilder[InstalledFileChecksum]
+    val seenNormalized = mutable.HashSet.empty[String]
+    var valid          = true
+    var line           = reader.readLine()
+    while line != null && valid do
+      if line.isEmpty then ()
+      else if line.startsWith(artifactHeaderKey) then
+        parseArtifactHeader(artifactSha256, line) match
+          case Some(digest) => artifactSha256 = Some(digest)
+          case None         => valid = false
+      else if line.startsWith("#") then ()
+      else
+        parseEntryLine(line, seenNormalized) match
+          case Some(entry) => val _ = entries += entry
+          case None        => valid = false
+      if valid then line = reader.readLine()
+    if valid then
+      val collected = entries.result()
+      artifactSha256.filter(_ => collected.nonEmpty).map(_ -> collected)
+    else None
+
+  private def parseArtifactHeader(
+      existing: Option[Sha256Digest],
+      line: String
+  ): Option[Sha256Digest] =
+    if existing.isDefined || !line.startsWith(artifactHeaderPrefix) then None
     else
       val rawDigest = line.stripPrefix(artifactHeaderPrefix)
-      Sha256Digest.fromString(rawDigest).toOption.map(digest =>
-        state.copy(artifactSha256 = Some(digest))
-      )
+      Sha256Digest.fromString(rawDigest).toOption
 
-  private def parseEntryLine(state: ParseState, line: String): Option[ParseState] =
+  private def parseEntryLine(
+      line: String,
+      seenNormalizedPaths: mutable.HashSet[String]
+  ): Option[InstalledFileChecksum] =
     val escaped = line.startsWith("\\")
     val body    = if escaped then line.drop(1) else line
     if body.length <= 66 then None
@@ -185,11 +264,8 @@ object InstalledMetadata:
           path      <- if escaped then unescapePath(rawPath) else Some(rawPath)
           validated <- RelativeInstallPath.fromString(path, allowCurrentDirectory = false).toOption
           normalized = normalizeRelativePath(validated.path)
-          if !state.seenNormalizedPaths.contains(normalized)
-        yield state.copy(
-          entries = state.entries :+ InstalledFileChecksum(path, digest),
-          seenNormalizedPaths = state.seenNormalizedPaths + normalized
-        )
+          if seenNormalizedPaths.add(normalized)
+        yield InstalledFileChecksum(path, digest)
 
   private def renderChecksumLine(entry: InstalledFileChecksum): String =
     if needsEscaping(entry.relativePath) then
@@ -252,7 +328,14 @@ object InstalledMetadata:
 
   private def digestRegularFile(path: Path): Either[String, Sha256Digest] = Try:
     Using.resource(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)): input =>
-      Sha256.digestStream(input, BinaryDownloadLimits.default.maxBytes).map(_._1)
+      Sha256
+        .digestStream(
+          input,
+          maxInstalledFileBytes,
+          onLimitExceeded = (actual, limit) =>
+            s"installed file size $actual exceeds max allowed $limit bytes"
+        )
+        .map(_._1)
   match
     case Success(result) => result
     case Failure(error)  => Left(Diagnostics.describe(error))
@@ -265,12 +348,20 @@ object InstalledMetadata:
     val _ = Files.writeString(
       versionPath,
       renderVersionFile(metadata.version),
-      StandardCharsets.UTF_8
+      StandardCharsets.UTF_8,
+      StandardOpenOption.CREATE,
+      StandardOpenOption.TRUNCATE_EXISTING,
+      StandardOpenOption.WRITE,
+      LinkOption.NOFOLLOW_LINKS
     )
     val _ = Files.writeString(
       checksumPath,
       renderChecksumFile(metadata.artifactSha256, metadata.fileChecksums),
-      StandardCharsets.UTF_8
+      StandardCharsets.UTF_8,
+      StandardOpenOption.CREATE,
+      StandardOpenOption.TRUNCATE_EXISTING,
+      StandardOpenOption.WRITE,
+      LinkOption.NOFOLLOW_LINKS
     )
     metadata
   match
@@ -284,17 +375,19 @@ object InstalledMetadata:
         readBoundedBytes(input, maxBytes).flatMap(decodeStrictUtf8)
   .toOption.flatten
 
-  private def readBoundedBytes(input: java.io.InputStream, maxBytes: Long): Option[Array[Byte]] =
-    val output = new ByteArrayOutputStream()
-    val buffer = Array.ofDim[Byte](8 * 1024)
-    var total  = 0L
-    var count  = input.read(buffer)
-    while count != -1 do
+  private def readBoundedBytes(input: InputStream, maxBytes: Long): Option[Array[Byte]] =
+    val output   = new ByteArrayOutputStream()
+    val buffer   = Array.ofDim[Byte](8 * 1024)
+    var total    = 0L
+    var exceeded = false
+    var count    = input.read(buffer)
+    while count != -1 && !exceeded do
       total += count
-      if total > maxBytes then return None
-      output.write(buffer, 0, count)
-      count = input.read(buffer)
-    Some(output.toByteArray)
+      if total > maxBytes then exceeded = true
+      else
+        output.write(buffer, 0, count)
+        count = input.read(buffer)
+    if exceeded then None else Some(output.toByteArray)
 
   private def decodeStrictUtf8(bytes: Array[Byte]): Option[String] =
     val decoder = StandardCharsets.UTF_8
@@ -302,12 +395,3 @@ object InstalledMetadata:
       .onMalformedInput(CodingErrorAction.REPORT)
       .onUnmappableCharacter(CodingErrorAction.REPORT)
     Try(decoder.decode(ByteBuffer.wrap(bytes)).toString).toOption
-
-  private def hasSymlinkSegment(root: Path, resolved: Path): Boolean =
-    val relative = root.relativize(resolved)
-    var current  = root
-    val segments = relative.iterator()
-    while segments.hasNext do
-      current = current.resolve(segments.next())
-      if Files.isSymbolicLink(current) then return true
-    false

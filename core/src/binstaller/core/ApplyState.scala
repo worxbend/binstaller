@@ -134,17 +134,21 @@ private[core] object StatePathResolver:
   def resolve(rawPath: String, cwd: Path): Either[ApplyStateError.InvalidPath, Path] =
     if rawPath.trim.isEmpty then invalid(rawPath, "state filename must not be empty")
     else
-      try
-        val path = Path.of(rawPath)
-        if path.isAbsolute then invalid(rawPath, "absolute state paths are not allowed")
-        else if path.getNameCount != 1 then
-          invalid(rawPath, "state path must be a filename in the current working directory")
-        else
-          val resolved = cwd.toAbsolutePath.normalize().resolve(path).normalize()
-          if resolved.getParent == cwd.toAbsolutePath.normalize() then Right(resolved)
-          else invalid(rawPath, "state path must stay in the current working directory")
-      catch
-        case error: InvalidPathException => invalid(rawPath, error.getReason)
+      PathSyntaxRules.validate(rawPath) match
+        case Left(violation) => invalid(rawPath, s"state filename ${violation.message}")
+        case Right(())       =>
+          try
+            val path = Path.of(rawPath)
+            if path.isAbsolute then invalid(rawPath, "absolute state paths are not allowed")
+            else if path.getNameCount != 1 then
+              invalid(rawPath, "state path must be a filename in the current working directory")
+            else
+              val normalizedCwd = cwd.toAbsolutePath.normalize()
+              val resolved      = normalizedCwd.resolve(path).normalize()
+              if resolved.getParent == normalizedCwd then Right(resolved)
+              else invalid(rawPath, "state path must stay in the current working directory")
+          catch
+            case error: InvalidPathException => invalid(rawPath, error.getReason)
 
   private def invalid(
       path: String,
@@ -154,7 +158,7 @@ private[core] object StatePathResolver:
 private[core] final class NioApplyStateStore(val cwd: Path) extends ApplyStateStore:
 
   def load(path: Path): Either[ApplyStateError, Option[ApplyState]] =
-    PersistedJson.load[ApplyState](path).left.map:
+    PersistedJson.load[ApplyState](path, followLinks = false).left.map:
       case PersistedJsonReadError.DecodeFailed(message) =>
         ApplyStateError.DecodeFailed(path, message)
       case PersistedJsonReadError.ReadFailed(message) => ApplyStateError.ReadFailed(path, message)

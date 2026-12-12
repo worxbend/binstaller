@@ -98,7 +98,7 @@ object ConfigLoader:
     .setCodePointLimit(maxYamlCodePoints)
     .build()
 
-  private def parseYaml(yaml: String): Either[ConfigLoadError, Any] =
+  private def parseYaml(yaml: String): Either[ConfigLoadError, YamlValue] =
     val settings = loadSettings
     try
       if hasMergeTag(settings, yaml) then
@@ -124,7 +124,7 @@ object ConfigLoader:
       case event: CollectionStartEvent => event.getTag.toScala.contains(Tag.MERGE.getValue)
       case _                           => false
 
-  private def loadParsedYaml(value: Any): Either[ConfigLoadError, BinaryDistributionProfile] =
+  private def loadParsedYaml(value: YamlValue): Either[ConfigLoadError, BinaryDistributionProfile] =
     val decoded = ManifestDecoder.decode(value)
     // An unknown key left no placeholder behind, and its path is the key as the user spelled it:
     // `$` or `plan[0]` would read as a failed block and hide the validator's real errors.
@@ -143,7 +143,7 @@ object ConfigLoader:
   private final class YamlConversion:
     private var convertedNodes = 0
 
-    def convert(value: Any, depth: Int): Either[String, Any] =
+    def convert(value: Any, depth: Int): Either[String, YamlValue] =
       convertedNodes += 1
       if depth > maxYamlDepth then
         Left(s"YAML nesting exceeds the maximum supported depth of $maxYamlDepth")
@@ -151,20 +151,29 @@ object ConfigLoader:
         Left(s"YAML aliases expand the document past the supported $maxYamlNodes nodes")
       else
         value match
-          case map: java.util.Map[?, ?] => map.asScala.toVector.foldLeft(
-              Right(Map.empty): Either[String, Map[String, Any]]
-            ):
-              case (acc, (key: String, child)) =>
-                for
-                  convertedMap   <- acc
-                  convertedChild <- convert(child, depth + 1)
-                yield convertedMap.updated(key, convertedChild)
-              case (_, (key, _)) => Left(s"YAML mapping keys must be strings, found: $key")
-          case list: java.util.List[?] => list.asScala.toVector.foldLeft(
-              Right(Vector.empty): Either[String, Vector[Any]]
-            ): (acc, child) =>
-              for
-                convertedList  <- acc
-                convertedChild <- convert(child, depth + 1)
-              yield convertedList :+ convertedChild
-          case scalar => Right(scalar)
+          case map: java.util.Map[?, ?] =>
+            val builder = Map.newBuilder[String, YamlValue]
+            var failure = Option.empty[String]
+            val entries = map.entrySet().iterator()
+            while entries.hasNext && failure.isEmpty do
+              val entry = entries.next()
+              entry.getKey match
+                case key: String => convert(entry.getValue, depth + 1) match
+                    case Right(convertedChild) => val _ = builder += (key -> convertedChild)
+                    case Left(message)         => failure = Some(message)
+                case key => failure = Some(s"YAML mapping keys must be strings, found: $key")
+            failure.toLeft(YamlValue.Mapping(builder.result()))
+          case list: java.util.List[?] =>
+            val builder = Vector.newBuilder[YamlValue]
+            var failure = Option.empty[String]
+            val items   = list.iterator()
+            while items.hasNext && failure.isEmpty do
+              convert(items.next(), depth + 1) match
+                case Right(convertedChild) => val _ = builder += convertedChild
+                case Left(message)         => failure = Some(message)
+            failure.toLeft(YamlValue.Sequence(builder.result()))
+          case null           => Right(YamlValue.Null)
+          case scalar: String => Right(YamlValue.Str(scalar))
+          case flag: Boolean  => Right(YamlValue.Bool(flag))
+          case num: Number    => Right(YamlValue.Num(num))
+          case other          => Right(YamlValue.Other(other))

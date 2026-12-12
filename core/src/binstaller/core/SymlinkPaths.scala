@@ -1,8 +1,10 @@
 package binstaller.core
 
+import binstaller.config.Diagnostics
 import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Path
+import scala.util.Try
 
 /**
  * The one rule for where the two ends of a manifest symlink point.
@@ -26,11 +28,19 @@ private[core] object SymlinkPaths:
       privilege: SymlinkPrivilege
   ): Either[String, Path] = privilege match
     case SymlinkPrivilege.User => SafePaths.resolveInside(installDir, path)
-    case SymlinkPrivilege.Sudo =>
-      val destination = Path.of(path)
-      // A privileged write must name its destination outright. A relative one would depend on the
-      // process working directory.
-      if destination.isAbsolute then Right(destination) else Left("must be absolute")
+    case SymlinkPrivilege.Sudo => PathSyntaxRules.validate(path).left.map(_.message).flatMap: _ =>
+        if path.endsWith("/") then Left("must not end with '/'")
+        else
+          Try(Path.of(path)).toEither
+            .left.map(error => s"is invalid: ${Diagnostics.describe(error)}")
+            .flatMap: destination =>
+              // A privileged write must name its destination outright. A relative one would depend
+              // on the process working directory, and the filesystem root cannot be a symlink.
+              if !destination.isAbsolute then Left("must be absolute")
+              else
+                val normalized = destination.normalize()
+                if normalized.getNameCount == 0 then Left("must not be filesystem root")
+                else Right(normalized)
 
   /** What the link points at: an absolute value or one taken from installDir, always inside it. */
   def target(installDir: Path, target: String): Either[String, Path] =

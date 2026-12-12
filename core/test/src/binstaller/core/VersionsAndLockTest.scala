@@ -777,3 +777,102 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         "checksum source: discovered from https://example.invalid/<redacted>/SHA256SUMS"
       ))
       assert(!output.contains(secret))
+
+    test("VersionOrdering handles >32-bit segments and SemVer prerelease numeric rules"):
+      assert(VersionOrdering.compare("1.0.202501011234", "1.0.202501011235") == VersionOrder.Less)
+      assert(VersionOrdering.compare("1.0.202501011235", "1.0.202501011234") ==
+        VersionOrder.Greater)
+      assert(
+        VersionOrdering.compare("1.0.0-20250101123456", "1.0.0-2") == VersionOrder.Greater
+      )
+      // "-1" is non-numeric per SemVer 2.0.0 and therefore has higher precedence than numeric "1".
+      assert(VersionOrdering.compare("1.0.0--1", "1.0.0-1") == VersionOrder.Greater)
+      assert(VersionOrdering.compare("1.0.0-1", "1.0.0--1") == VersionOrder.Less)
+
+    test("GitHubRepo.fromReleaseDownloadUrl handles mixed case and rejects encoded injection"):
+      assert(
+        GitHubRepo.fromReleaseDownloadUrl(
+          "https://GitHub.com/jj-vcs/jj/releases/download/v0.40.0/jj.tar.gz"
+        ) == Some(GitHubRepo("jj-vcs", "jj"))
+      )
+      assert(
+        GitHubRepo.fromReleaseDownloadUrl(
+          "https://github.com/org/repo%3Ffoo=bar/releases/download/v1/x"
+        ).isEmpty
+      )
+      assert(
+        GitHubRepo.fromReleaseDownloadUrl(
+          "https://github.com/org/repo%23frag/releases/download/v1/x"
+        ).isEmpty
+      )
+      assert(
+        GitHubRepo.fromReleaseDownloadUrl(
+          "https://github.com/org/../releases/download/v1/x"
+        ).isEmpty
+      )
+
+    test("versions table layout uses redacted values and lock report scrubs output"):
+      val tempRoot = tempDirectory("core-versions-lock-redaction")
+      val secret   = "very-long-secret-token-value-1234567890"
+      val config   = writeConfig(
+        tempRoot,
+        s"""
+           |apiVersion: binstaller.io/v1alpha1
+           |kind: BinaryDistributionProfile
+           |metadata:
+           |  name: redact-test
+           |spec:
+           |  policy:
+           |    appsDir: "$tempRoot/apps"
+           |  vars: {}
+           |  versions:
+           |    alpha: "1.0.0-$secret"
+           |  plan:
+           |    - name: alpha
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: alpha
+           |        installDir: "$tempRoot/apps/alpha"
+           |        download:
+           |          url: https://example.invalid/alpha
+           |          filename: alpha
+           |        executables:
+           |          - path: bin/alpha
+           |""".stripMargin
+      )
+      val options = ResolutionOptions(
+        Map("API_TOKEN" -> secret),
+        HostPlatform("linux", "x86_64")
+      )
+      val lockPath = tempRoot.resolve(s"out-$secret.lock.json")
+      val service  = BinaryInstallerService.resolving(
+        FakeHttpTextClient(""),
+        DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("unused"),
+          InstallFileSystem.nio
+        ),
+        ApplyStateStore.nio(tempRoot),
+        RoutingBinaryMetadataClient(Map(
+          "https://example.invalid/alpha" -> BinaryMetadata(
+            Some(5L),
+            UrlProvenance.direct("https://example.invalid/alpha"),
+            Some(Sha256Digest.trusted("a" * 64))
+          )
+        )),
+        LockFileStore.nio,
+        resolutionOptions = options
+      )
+
+      val versionsResult = service.versions(applyOptions(config))
+      assert(versionsResult.status == InstallerRunStatus.Succeeded)
+      val headerLine =
+        versionsResult.lines.find(_.startsWith("package")).getOrElse(abort("no header"))
+      val alphaLine = versionsResult.lines.find(_.startsWith("alpha")).getOrElse(abort("no row"))
+      assert(!versionsResult.lines.mkString("\n").contains(secret))
+      // Column alignment matches "<redacted>" length (16 chars for "1.0.0-<redacted>"), not secret length.
+      assert(headerLine.indexOf("newer version") == alphaLine.indexOf("?"))
+
+      val lockResult = service.lock(applyOptions(config), LockOptions(lockPath.toString))
+      assert(lockResult.status == InstallerRunStatus.Succeeded)
+      assert(!lockResult.lines.mkString("\n").contains(secret))
+      assert(lockResult.lines.exists(_.contains("<redacted>")))

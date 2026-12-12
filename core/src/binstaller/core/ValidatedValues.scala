@@ -2,11 +2,12 @@ package binstaller.core
 
 import binstaller.config.Diagnostics
 
-import java.net.URI
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.URI
 import java.nio.file.Path
+import java.util.Locale
 import scala.util.Try
 
 /** Validated HTTPS URL used at the network boundary. */
@@ -32,16 +33,19 @@ private[core] object NetworkTargetGuard:
   )
 
   def validate(host: String): Either[String, Unit] =
-    // A single trailing dot (FQDN root) still resolves to the same target, so strip it before the
-    // static name/literal checks or `localhost.` would slip past them.
-    val normalized = host.stripPrefix("[").stripSuffix("]").stripSuffix(".").toLowerCase
-    if blockedNames(normalized) || normalized.endsWith(".localhost") ||
+    // Trailing dots (FQDN root) still resolve to the same target, so strip them before static
+    // name/literal checks or `localhost.` / `localhost..` would slip past them. Always lowercase
+    // with Locale.ROOT so dotted/dotless-I locales (e.g. tr-TR) cannot bypass metadata blocklists.
+    val normalized = stripTrailingDots(host.stripPrefix("[").stripSuffix("]"))
+      .toLowerCase(Locale.ROOT)
+    if normalized.isEmpty then Left("URL must include a host")
+    else if blockedNames(normalized) || normalized.endsWith(".localhost") ||
       normalized.endsWith(".local")
     then Left("URL host must not target a local or metadata endpoint")
-    else if isIpLiteral(normalized) then
-      Try(InetAddress.getByName(normalized)).toEither.left
-        .map(_ => "URL host contains an invalid IP address")
-        .flatMap: address =>
+    else if isIpLiteralCandidate(normalized) then
+      parseIpLiteral(normalized) match
+        case None          => Left("URL host contains an invalid IP address")
+        case Some(address) =>
           // Route the literal through the same predicate as resolved addresses so the static and
           // resolved checks cannot drift.
           if isBlockedAddress(address) then
@@ -71,8 +75,99 @@ private[core] object NetworkTargetGuard:
         Left(s"URL host '$host' resolves to a private, local, link-local, or multicast address")
       else Right(())
 
-  private def isIpLiteral(host: String): Boolean = host.contains(':') ||
-    host.nonEmpty && host.forall(character => character.isDigit || character == '.')
+  private def stripTrailingDots(value: String): String =
+    var end = value.length
+    while end > 0 && value.charAt(end - 1) == '.' do end -= 1
+    value.substring(0, end)
+
+  private def isIpLiteralCandidate(host: String): Boolean = host.contains(':') ||
+    looksLikeIpv4Literal(host)
+
+  private def looksLikeIpv4Literal(host: String): Boolean =
+    if host.isEmpty then false
+    else if host.forall(character => isAsciiDigit(character) || character == '.') then true
+    else
+      val parts = host.split("\\.", -1)
+      parts.length >= 1 && parts.length <= 4 && parts.forall(isNumericIpv4Part)
+
+  private def isNumericIpv4Part(part: String): Boolean = part.nonEmpty && (
+    part.forall(isAsciiDigit) ||
+      (part.startsWith("0x") && part.length > 2 && part.drop(2).forall(isAsciiHexDigit))
+  )
+
+  // Parse IP literals purely from bytes without calling InetAddress.getByName, which would
+  // trigger a live DNS lookup on malformed digit-and-dot hosts like `999.999.999.999`.
+  private def parseIpLiteral(host: String): Option[InetAddress] =
+    val rawBytes =
+      if host.contains(':') then parseIpv6Literal(host)
+      else parseCanonicalIpv4(host)
+    rawBytes.flatMap(bytes => Try(InetAddress.getByAddress(bytes)).toOption)
+
+  private def parseCanonicalIpv4(host: String): Option[Array[Byte]] =
+    val parts = host.split("\\.", -1)
+    if parts.length != 4 then None
+    else
+      val bytes = Array.ofDim[Byte](4)
+      var index = 0
+      var valid = true
+      while index < 4 && valid do
+        val part = parts(index)
+        if part.isEmpty || part.length > 3 || (part.length > 1 && part.charAt(0) == '0') ||
+          !part.forall(isAsciiDigit)
+        then valid = false
+        else
+          val value = part.toInt
+          if value > 255 then valid = false
+          else bytes(index) = value.toByte
+        index += 1
+      if valid then Some(bytes) else None
+
+  private def parseIpv6Literal(host: String): Option[Array[Byte]] =
+    if host.isEmpty || host.contains('%') then None
+    else
+      val halves = host.split("::", -1)
+      if halves.length > 2 then None
+      else if halves.length == 1 then
+        parseIpv6Groups(halves(0), allowEmbeddedIpv4 = true).filter(_.length == 16)
+      else
+        for
+          left  <- parseIpv6Groups(halves(0), allowEmbeddedIpv4 = false)
+          right <- parseIpv6Groups(halves(1), allowEmbeddedIpv4 = true)
+          if left.length + right.length <= 14
+        yield
+          val result = Array.ofDim[Byte](16)
+          System.arraycopy(left, 0, result, 0, left.length)
+          System.arraycopy(right, 0, result, 16 - right.length, right.length)
+          result
+
+  private def parseIpv6Groups(section: String, allowEmbeddedIpv4: Boolean): Option[Array[Byte]] =
+    if section.isEmpty then Some(Array.emptyByteArray)
+    else
+      val tokens = section.split(":", -1)
+      val out    = new java.io.ByteArrayOutputStream(16)
+      var index  = 0
+      var valid  = true
+      while index < tokens.length && valid do
+        val token  = tokens(index)
+        val isLast = index == tokens.length - 1
+        if token.contains('.') then
+          if allowEmbeddedIpv4 && isLast then
+            parseCanonicalIpv4(token) match
+              case Some(v4) => out.write(v4, 0, 4)
+              case None     => valid = false
+          else valid = false
+        else if token.isEmpty || token.length > 4 || !token.forall(isAsciiHexDigit) then
+          valid = false
+        else
+          val word = Integer.parseInt(token, 16)
+          out.write((word >>> 8) & 0xff)
+          out.write(word & 0xff)
+        index += 1
+      if valid then Some(out.toByteArray) else None
+
+  private def isAsciiDigit(ch: Char): Boolean = ch >= '0' && ch <= '9'
+
+  private def isAsciiHexDigit(ch: Char): Boolean = isAsciiDigit(ch) || (ch >= 'a' && ch <= 'f')
 
   /** Shared by the static literal path, the pre-request check, and the JVM-wide resolver guard. */
   private[core] def isBlockedAddress(resolved: InetAddress): Boolean =
@@ -83,24 +178,60 @@ private[core] object NetworkTargetGuard:
     address.isAnyLocalAddress ||
     address.isLoopbackAddress || address.isLinkLocalAddress ||
     address.isSiteLocalAddress || address.isMulticastAddress ||
-    isUniqueLocalIpv6(address) || isCarrierGradeNat(address) || isUnspecifiedIpv4Block(address)
+    isBlockedIpv4Special(address) || isBlockedIpv6Special(address)
 
-  // IPv6 unique-local fc00::/7 (first byte 1111 110x).
-  private def isUniqueLocalIpv6(address: InetAddress): Boolean = address match
-    case v6: Inet6Address => (v6.getAddress()(0) & 0xfe) == 0xfc
-    case _                => false
-
-  // IPv4 carrier-grade NAT 100.64.0.0/10.
-  private def isCarrierGradeNat(address: InetAddress): Boolean = address match
+  private def isBlockedIpv4Special(address: InetAddress): Boolean = address match
     case v4: Inet4Address =>
       val bytes = v4.getAddress()
-      (bytes(0) & 0xff) == 100 && (bytes(1) & 0xc0) == 0x40
+      val b0    = bytes(0) & 0xff
+      val b1    = bytes(1) & 0xff
+      val b2    = bytes(2) & 0xff
+      // 0.0.0.0/8 ("this network")
+      b0 == 0 ||
+      // 100.64.0.0/10 (carrier-grade NAT, RFC 6598)
+      (b0 == 100 && (b1 & 0xc0) == 0x40) ||
+      // 192.0.0.0/24 (IETF protocol assignments, RFC 6890)
+      (b0 == 192 && b1 == 0 && b2 == 0) ||
+      // 198.18.0.0/15 (benchmarking, RFC 2544)
+      (b0 == 198 && (b1 & 0xfe) == 18) ||
+      // 240.0.0.0/4 (reserved + 255.255.255.255 limited broadcast)
+      (b0 & 0xf0) == 240
     case _ => false
 
-  // IPv4 "this network" 0.0.0.0/8.
-  private def isUnspecifiedIpv4Block(address: InetAddress): Boolean = address match
-    case v4: Inet4Address => (v4.getAddress()(0) & 0xff) == 0
-    case _                => false
+  private def isBlockedIpv6Special(address: InetAddress): Boolean = address match
+    case v6: Inet6Address =>
+      val bytes = v6.getAddress()
+      val b0    = bytes(0) & 0xff
+      val b1    = bytes(1) & 0xff
+      val b2    = bytes(2) & 0xff
+      val b3    = bytes(3) & 0xff
+      val b4    = bytes(4) & 0xff
+      val b5    = bytes(5) & 0xff
+      // fc00::/7 (unique-local, RFC 4193)
+      (b0 & 0xfe) == 0xfc ||
+      // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
+      (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b && allZero(bytes, 4, 12)) ||
+      // 64:ff9b:1::/48 (NAT64 local-use prefix, RFC 8215)
+      (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b && b4 == 0x00 && b5 == 0x01) ||
+      // 2002::/16 (6to4, RFC 3056 — embeds arbitrary IPv4 in bytes 2..5)
+      (b0 == 0x20 && b1 == 0x02) ||
+      // ::/96 (deprecated IPv4-compatible IPv6)
+      allZero(bytes, 0, 12) ||
+      // ::ffff:0:0:0/96 (SIIT IPv4-translated, RFC 2765)
+      (allZero(bytes, 0, 8) && (bytes(8) & 0xff) == 0xff && (bytes(9) & 0xff) == 0xff &&
+        bytes(10) == 0 && bytes(11) == 0) ||
+      // 2001::/32 (Teredo tunneling, RFC 4380)
+      (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) ||
+      // 100::/64 (discard-only, RFC 6666)
+      (b0 == 0x01 && b1 == 0x00 && allZero(bytes, 2, 8))
+    case _ => false
+
+  private def allZero(bytes: Array[Byte], from: Int, until: Int): Boolean =
+    var index = from
+    while index < until do
+      if bytes(index) != 0 then return false
+      index += 1
+    true
 
 /** A syntactically safe relative path that cannot traverse above its root. */
 final case class RelativeInstallPath private (value: String, path: Path)

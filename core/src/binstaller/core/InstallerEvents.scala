@@ -7,6 +7,7 @@ import java.time.Duration
 import ox.Ox
 import ox.channels.Actor
 import ox.channels.BufferCapacity
+import ox.channels.ChannelClosedException
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -129,7 +130,28 @@ private[core] final case class InstallerEventContext(
 
   def serialized(using Ox, BufferCapacity): InstallerEventContext =
     val sink = Actor.create(SerializedInstallerEventSink(observer))
-    copy(observer = event => sink.ask(_.emit(event)))
+    copy(observer =
+      event =>
+        try sink.ask(_.emit(event))
+        catch
+          case closed: ChannelClosedException =>
+            // SerializedInstallerEventSink catches NonFatal observer failures inside the Actor, so a
+            // ChannelClosedException here means the Actor/supervised scope is shutting down or
+            // cancelled. Propagate interruption cleanly instead of logging a spurious observer error.
+            findInterruptedCause(closed) match
+              case Some(interrupted)                            => throw interrupted
+              case None if Thread.currentThread().isInterrupted =>
+                throw new InterruptedException("installer event sink closed during cancellation")
+              case None => ()
+    )
+
+  private def findInterruptedCause(error: Throwable): Option[InterruptedException] =
+    var current: Throwable = error
+    while current != null do
+      current match
+        case interrupted: InterruptedException => return Some(interrupted)
+        case _                                 => current = current.getCause
+    None
 
 private[core] object InstallerEventContext:
 

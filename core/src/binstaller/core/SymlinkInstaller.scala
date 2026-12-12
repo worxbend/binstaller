@@ -1,11 +1,15 @@
 package binstaller.core
 
-import binstaller.config.PolicyOverride
 import binstaller.config.Diagnostics
+import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -36,23 +40,76 @@ private[core] object SymlinkInstaller:
       tool: ResolvedTool,
       symlink: ResolvedSymlink
   ): Either[ToolInstallError, Unit] =
+    val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
     for
       path   <- linkPath(tool, symlink).left.map(ToolInstallError.StagingFailed(tool.name, _))
       target <- resolveSymlinkTarget(tool, symlink)
       _      <- distinctEnds(tool, symlink, path, target)
-      _      <- Try:
-        Option(path.getParent).foreach(parent => Files.createDirectories(parent))
-        val _ = Files.deleteIfExists(path)
-        Files.createSymbolicLink(path, target)
+      _      <- rejectExistingDirectory(tool, path, target)
+      _      <- replaceLocalSymlinkAtomically(tool, installRoot, path, target)
+    yield ()
+
+  private def rejectExistingDirectory(
+      tool: ResolvedTool,
+      path: Path,
+      target: Path
+  ): Either[ToolInstallError, Unit] =
+    if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
+      Left(ToolInstallError.SymlinkFailed(
+        tool.name,
+        path.toString,
+        target.toString,
+        "symlink path is an existing directory"
+      ))
+    else Right(())
+
+  private def replaceLocalSymlinkAtomically(
+      tool: ResolvedTool,
+      installRoot: Path,
+      path: Path,
+      target: Path
+  ): Either[ToolInstallError, Unit] =
+    val parent = Option(path.getParent).getOrElse(installRoot)
+    if SafePaths.hasSymlinkSegment(installRoot, parent) then
+      Left(ToolInstallError.SymlinkFailed(
+        tool.name,
+        path.toString,
+        target.toString,
+        "symlink parent traverses a symbolic link inside installDir"
+      ))
+    else
+      var tempLink = Option.empty[Path]
+      Try:
+        val _ = Files.createDirectories(parent)
+        if SafePaths.hasSymlinkSegment(installRoot, parent) then
+          throw IllegalStateException("symlink parent traverses a symbolic link inside installDir")
+        if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
+          throw IllegalStateException("symlink path is an existing directory")
+        val sibling = parent.resolve(s".${path.getFileName}.symlink-tmp-${UUID.randomUUID()}")
+        val _       = Files.createSymbolicLink(sibling, target)
+        tempLink = Some(sibling)
+        try
+          val _ = Files.move(
+            sibling,
+            path,
+            StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING
+          )
+        catch
+          case _: AtomicMoveNotSupportedException =>
+            val _ = Files.move(sibling, path, StandardCopyOption.REPLACE_EXISTING)
+        tempLink = None
       match
         case Success(_)     => Right(())
-        case Failure(error) => Left(ToolInstallError.SymlinkFailed(
+        case Failure(error) =>
+          tempLink.foreach: tmp =>
+            val _ = Try(Files.deleteIfExists(tmp))
+          Left(ToolInstallError.SymlinkFailed(
             tool.name,
             path.toString,
             target.toString,
             Diagnostics.describe(error)
           ))
-    yield ()
 
   private def createSudoSymlink(
       policy: ResolvedPolicy,
@@ -68,8 +125,29 @@ private[core] object SymlinkInstaller:
           .map(message => symlinkFailed(tool, symlink, s"sudo symlink path $message"))
         target <- resolveSymlinkTarget(tool, symlink)
         _      <- distinctEnds(tool, symlink, path, target)
-        _      <- runSudoSymlink(tool, path, target, commandExecutor, sudoCredentials)
+        // GNU and BSD `ln -sfn <target> <path>` create `<path>/<basename(target)>` when `<path>`
+        // is an existing directory instead of failing; refuse before invoking sudo.
+        _ <- rejectExistingDirectory(tool, path, target)
+        _ <- runSudoSymlink(tool, path, target, commandExecutor, sudoCredentials)
+        _ <- verifySudoSymlinkIfVisible(tool, path, target)
       yield ()
+
+  private def verifySudoSymlinkIfVisible(
+      tool: ResolvedTool,
+      path: Path,
+      target: Path
+  ): Either[ToolInstallError, Unit] =
+    val existsButNotSymlink = Try:
+      Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path)
+    .getOrElse(false)
+    if existsButNotSymlink then
+      Left(ToolInstallError.SymlinkFailed(
+        tool.name,
+        path.toString,
+        target.toString,
+        "symlink path is not a symbolic link after sudo ln"
+      ))
+    else Right(())
 
   private def runSudoSymlink(
       tool: ResolvedTool,
@@ -82,6 +160,15 @@ private[core] object SymlinkInstaller:
     commandExecutor.run(cachedCredentialCheck(cwd)) match
       case Right(()) =>
         runSudoCommand(tool, path, target, cachedSudoSpec(cwd, path, target), commandExecutor)
+      case Left(error) if error.exitCode.isEmpty =>
+        // Spawn error (e.g. missing sudo / EACCES / bad cwd) or timeout: do not prompt for a
+        // password into memory only to fail or time out a second time.
+        Left(ToolInstallError.SymlinkFailed(
+          tool.name,
+          path.toString,
+          target.toString,
+          CommandFailureDetails.render(error)
+        ))
       case Left(_) =>
         val request = SudoCredentialRequest(
           tool.name,

@@ -373,7 +373,7 @@ private[core] final class SequencedCommandExecutor(results: Vector[Either[String
     recordedCommands = recordedCommands :+ spec
     val index  = recordedCommands.size - 1
     val result = results.lift(index).getOrElse(Right(()))
-    result.left.map(message => CommandExecutionError(spec, message, None))
+    result.left.map(message => CommandExecutionError(spec, message, Some(1)))
 
 private[core] final class PasswordLeakingCommandExecutor(password: String) extends CommandExecutor:
 

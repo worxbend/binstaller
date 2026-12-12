@@ -183,17 +183,27 @@ private[core] final class ProcessCommandExecutor(timeout: Duration) extends Comm
       case (name, value) => val _ = env.put(name, value)
     val process = builder.start()
     try
-      Using.resource(process.getOutputStream)(spec.input.writeTo)
       supervised:
+        val stdin = fork:
+          try Using.resource(process.getOutputStream)(spec.input.writeTo)
+          catch
+            // An early-exiting child (e.g., cached sudo or immediate CLI error) may close stdin
+            // before we finish writing; absorb IOException so stdout/stderr and the real exit
+            // status are still collected instead of failing with "Broken pipe".
+            case _: java.io.IOException => ()
         val stdout  = fork(readBounded(process.getInputStream))
         val stderr  = fork(readBounded(process.getErrorStream))
         val outcome =
           try
-            if process.waitFor(timeout.toMillis, TimeUnit.MILLISECONDS) then
+            val waitNanos = Try(timeout.toNanos).getOrElse(Long.MaxValue).max(0L)
+            if process.waitFor(waitNanos, TimeUnit.NANOSECONDS) then
               Some(process.exitValue())
             else None
-          finally destroyProcessTree(process)
+          finally
+            destroyProcessTree(process)
+            val _ = Try(process.getOutputStream.close())
 
+        val _      = stdin.join()
         val output = spec.input.redact(CommandOutput(stdout.join(), stderr.join()))
         outcome match
           case Some(0)    => Right(())
@@ -213,7 +223,9 @@ private[core] final class ProcessCommandExecutor(timeout: Duration) extends Comm
                 output
               )
             )
-    finally destroyProcessTree(process)
+    finally
+      destroyProcessTree(process)
+      closeStreamsQuietly(process)
   match
     case Success(result) => result
     case Failure(error)  =>
@@ -228,21 +240,36 @@ private[core] final class ProcessCommandExecutor(timeout: Duration) extends Comm
       val _ = Try(descendant.destroyForcibly())
     val _ = Try(handle.destroyForcibly())
 
-  private def readBounded(input: InputStream): String = Using.resource(input): stream =>
+  private def closeStreamsQuietly(process: Process): Unit =
+    val _ = Try(process.getOutputStream.close())
+    val _ = Try(process.getInputStream.close())
+    val _ = Try(process.getErrorStream.close())
+
+  private def readBounded(input: InputStream): String =
     val output  = ByteArrayOutputStream()
     val buffer  = Array.ofDim[Byte](8 * 1024)
-    var read    = stream.read(buffer)
     var stored  = 0
     var clipped = false
-    while read != -1 do
-      val remaining = capturedOutputLimitBytes - stored
-      if remaining > 0 then
-        val writable = read.min(remaining)
-        output.write(buffer, 0, writable)
-        stored += writable
-        clipped = clipped || writable < read
-      else clipped = true
-      read = stream.read(buffer)
+    var eof     = false
+    try
+      while !eof do
+        val read =
+          try input.read(buffer)
+          catch
+            // Forced process destruction on timeout/exit can close the pipe mid-read; keep bytes
+            // already captured so a secondary stream error never masks the primary exit/timeout.
+            case _: java.io.IOException => -1
+        if read == -1 then eof = true
+        else
+          val remaining = capturedOutputLimitBytes - stored
+          if remaining > 0 then
+            val writable = read.min(remaining)
+            output.write(buffer, 0, writable)
+            stored += writable
+            clipped = clipped || writable < read
+          else clipped = true
+    finally
+      val _ = Try(input.close())
     val suffix =
       if clipped then s"\n... output truncated after $capturedOutputLimitBytes bytes ..."
       else ""

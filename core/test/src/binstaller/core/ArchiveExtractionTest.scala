@@ -663,6 +663,103 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       assertInstallSuccess(result, installDir.toString)
       assert(Files.readString(installDir.resolve("bin/alpha")) == "base256")
 
+    test(
+      "tar extraction enforces custom ArchiveExtractionLimits on headers, PAX size, and metadata"
+    ):
+      val tempRoot = tempDirectory("core-tar-custom-limits")
+      val archive  = archiveTool(
+        tempRoot.resolve("install"),
+        ArchiveType.TarGz,
+        files = Vector("pkg/alpha" -> "bin/alpha")
+      ).download.archive.get
+      val tightLimits = ArchiveExtractionLimits(
+        maxExtractedBytes = 64L,
+        maxInflatedBytes = 32L,
+        maxEntries = 10,
+        timeBudgetMillis = 5_000L
+      )
+
+      // 1) Declared header size exceeding custom maxInflatedBytes fails immediately.
+      val bigHeader = tempRoot.resolve("big-header.tar.gz")
+      Files.write(
+        bigHeader,
+        gzippedTar(gzip => gzip.write(tarHeader("pkg/alpha", 64L, '0')))
+      )
+      val stage1 = Files.createDirectory(tempRoot.resolve("stage1"))
+      assert(
+        ArchiveExtractor.extractFile(archive, bigHeader, stage1, tightLimits)
+          .left.exists(_.contains("inflated byte limit of 32 bytes"))
+      )
+
+      // 2) PAX size exceeding custom maxInflatedBytes fails immediately.
+      val bigPax = tempRoot.resolve("big-pax.tar.gz")
+      Files.write(
+        bigPax,
+        gzippedTar: gzip =>
+          writePaxHeader(gzip, 'x', Vector("size" -> "64"))
+          gzip.write(tarHeader("pkg/alpha", 0, '0'))
+      )
+      val stage2 = Files.createDirectory(tempRoot.resolve("stage2"))
+      assert(
+        ArchiveExtractor.extractFile(archive, bigPax, stage2, tightLimits)
+          .left.exists(_.contains("inflated byte limit of 32 bytes"))
+      )
+
+      // 3) Metadata payload (global header) is charged against custom maxInflatedBytes.
+      val bigMeta = tempRoot.resolve("big-meta.tar.gz")
+      Files.write(
+        bigMeta,
+        gzippedTar: gzip =>
+          writePaxHeader(gzip, 'g', Vector("comment" -> ("x" * 50)))
+          writeTarMember(gzip, "pkg/alpha", "ok")
+      )
+      val stage3 = Files.createDirectory(tempRoot.resolve("stage3"))
+      assert(
+        ArchiveExtractor.extractFile(archive, bigMeta, stage3, tightLimits)
+          .left.exists(_.contains("inflated byte limit of 32 bytes"))
+      )
+
+    test("truncated tar padding and control characters in tar names are rejected"):
+      val tempRoot = tempDirectory("core-tar-padding-ctrl")
+      val archive  = archiveTool(
+        tempRoot.resolve("install"),
+        ArchiveType.TarGz,
+        files = Vector("pkg/alpha" -> "bin/alpha")
+      ).download.archive.get
+
+      // Truncated inside the 512-byte padding after a 3-byte member payload.
+      val truncatedOut = java.io.ByteArrayOutputStream()
+      val truncGzip    = java.util.zip.GZIPOutputStream(truncatedOut)
+      truncGzip.write(tarHeader("pkg/alpha", 3, '0'))
+      truncGzip.write("abc".getBytes(StandardCharsets.UTF_8))
+      truncGzip.write(Array.fill[Byte](10)(0)) // Missing 499 padding bytes!
+      truncGzip.close()
+      val truncatedFile = tempRoot.resolve("truncated-pad.tar.gz")
+      Files.write(truncatedFile, truncatedOut.toByteArray)
+      val stageTrunc = Files.createDirectory(tempRoot.resolve("stage-trunc"))
+      assert(
+        ArchiveExtractor.extractFile(archive, truncatedFile, stageTrunc)
+          .left.exists(_.contains("truncated tar archive"))
+      )
+
+      // Leading/trailing control characters in tar header name must not be silently trimmed.
+      val ctrlArchive = tarGzArchive(Vector("\u001bpkg/alpha\n" -> "bad"))
+      val ctrlResult  = installArchive(tempRoot.resolve("install-ctrl"), ctrlArchive)
+      assertArchiveExtractionFailed(ctrlResult, "control character")
+
+      // Corrupt gzip and xz headers fail cleanly without throwing.
+      val corruptFile = tempRoot.resolve("corrupt.bin")
+      Files.write(corruptFile, "not-compressed-bytes".getBytes(StandardCharsets.UTF_8))
+      val stageGz = Files.createDirectory(tempRoot.resolve("stage-gz"))
+      assert(ArchiveExtractor.extractFile(archive, corruptFile, stageGz).isLeft)
+      val xzArchiveSpec = archiveTool(
+        tempRoot.resolve("install-xz"),
+        ArchiveType.TarXz,
+        files = Vector("pkg/alpha" -> "bin/alpha")
+      ).download.archive.get
+      val stageXz = Files.createDirectory(tempRoot.resolve("stage-xz"))
+      assert(ArchiveExtractor.extractFile(xzArchiveSpec, corruptFile, stageXz).isLeft)
+
   /**
    * Install one tar.gz whose single member is named `evilName`, asserting the extraction failure
    * message and that a pre-existing install is untouched. Mirrors the zip-slip test above across

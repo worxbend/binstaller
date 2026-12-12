@@ -779,6 +779,146 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(rendered.contains("verify executable: missing bin/alpha"))
       assert(rendered.contains("suggestion: check spec.plan[].spec.executables[].path"))
 
+    test("SafePaths.deleteRecursively deletes dangling symlinks and cleans readable siblings"):
+      val root    = tempDirectory("core-delete-dangling")
+      val missing = root.resolve("does-not-exist")
+      val link    = root.resolve("dangling-link")
+      Files.createSymbolicLink(link, missing)
+      assert(SafePaths.deleteRecursively(link).isEmpty)
+      assert(!Files.exists(link, LinkOption.NOFOLLOW_LINKS))
+
+      val tree    = Files.createDirectory(root.resolve("tree"))
+      val sibling = Files.writeString(tree.resolve("sibling.txt"), "ok")
+      val locked  = Files.createDirectory(tree.resolve("locked"))
+      val _       = Files.createFile(locked.resolve("hidden"))
+      assert(locked.toFile.setReadable(false))
+      val unlistable = !Files.isReadable(locked)
+      try
+        val residue = SafePaths.deleteRecursively(tree)
+        if unlistable then
+          assert(residue.nonEmpty)
+          assert(!Files.exists(sibling))
+        else notVerified("deleteRecursively partial cleanup", "privileged user can list any dir")
+      finally
+        val _ = locked.toFile.setReadable(true)
+
+    test("NioInstallFileSystem.applyExecutableModes rejects root '.', NUL paths, and symlinks"):
+      val tempRoot   = tempDirectory("core-mode-guards")
+      val stagingDir = Files.createDirectory(tempRoot.resolve("stage"))
+      val installDir = tempRoot.resolve("install")
+      val binDir     = Files.createDirectory(stagingDir.resolve("bin"))
+      val realFile   = Files.writeString(binDir.resolve("real"), "bin")
+      val symExec    = binDir.resolve("sym")
+      Files.createSymbolicLink(symExec, realFile)
+
+      val staged = StagedInstall(stagingDir, installDir)
+      assert(NioInstallFileSystem.applyExecutableModes(
+        staged,
+        Vector(ExecutableModeRequest(".", ExecutableInstallMode.default))
+      ).isLeft)
+      assert(!Files.exists(stagingDir))
+
+      val stagingDir2 = Files.createDirectory(tempRoot.resolve("stage2"))
+      assert(NioInstallFileSystem.applyExecutableModes(
+        StagedInstall(stagingDir2, installDir),
+        Vector(ExecutableModeRequest("bin/bad\u0000exec", ExecutableInstallMode.default))
+      ).isLeft)
+      assert(!Files.exists(stagingDir2))
+
+      val stagingDir3 = Files.createDirectory(tempRoot.resolve("stage3"))
+      val binDir3     = Files.createDirectory(stagingDir3.resolve("bin"))
+      val real3       = Files.writeString(binDir3.resolve("real"), "bin")
+      Files.createSymbolicLink(binDir3.resolve("sym"), real3)
+      assert(NioInstallFileSystem.applyExecutableModes(
+        StagedInstall(stagingDir3, installDir),
+        Vector(ExecutableModeRequest("bin/sym", ExecutableInstallMode.default))
+      ).isLeft)
+      assert(!Files.exists(stagingDir3))
+
+    test("ProcessCommandExecutor preserves exit code/stderr on early exit with SecretLine stdin"):
+      val cwd      = tempDirectory("core-cmd-epipe")
+      val executor = CommandExecutor.processWithTimeout(Duration.ofSeconds(5))
+      // Child exits immediately with code 7 and writes to stderr without reading stdin.
+      val failResult = executor.run(CommandSpec(
+        argv = Vector("/bin/sh", "-c", "echo 'early failure' >&2; exit 7"),
+        cwd = cwd,
+        env = CommandEnvironment.baseline,
+        input = CommandInput.SecretLine(SecretText.fromString("my-secret-pass"))
+      ))
+      failResult match
+        case Left(err) =>
+          assert(err.exitCode == Some(7))
+          assert(err.output.stderr.contains("early failure"))
+        case Right(()) => abort("expected non-zero command failure")
+
+      // Child exits 0 without reading stdin (e.g. cached sudo credentials).
+      val okResult = executor.run(CommandSpec(
+        argv = Vector("/bin/sh", "-c", "exit 0"),
+        cwd = cwd,
+        env = CommandEnvironment.baseline,
+        input = CommandInput.SecretLine(SecretText.fromString("my-secret-pass"))
+      ))
+      assert(okResult.isRight)
+
+    test(
+      "InstallerEventContext.serialized propagates cancellation without logging observer failure"
+    ):
+      val previousErr = System.err
+      val errBuffer   = java.io.ByteArrayOutputStream()
+      try
+        System.setErr(java.io.PrintStream(errBuffer, true, StandardCharsets.UTF_8))
+        val started = CountDownLatch(1)
+        val outcome = unsupervised:
+          val fiber = forkCancellable:
+            ox.supervised:
+              given ox.channels.BufferCapacity = ox.channels.BufferCapacity(1)
+              val events                       = InstallerEventContext.start(_ => ()).serialized
+              started.countDown()
+              var i = 0
+              while i < 10_000 do
+                events.emit(InstallerEvent.LogLine(None, s"line-$i", _))
+                Thread.sleep(1L)
+                i += 1
+          assert(started.await(2, TimeUnit.SECONDS))
+          Thread.sleep(10L)
+          fiber.cancel()
+        assert(outcome.left.exists(_.isInstanceOf[InterruptedException]))
+        assert(!errBuffer.toString(StandardCharsets.UTF_8).contains("event observer failed"))
+      finally System.setErr(previousErr)
+
+    test(
+      "cancellation during metadata write cleans up staging directory on synchronous installTool"
+    ):
+      val tempRoot       = tempDirectory("core-meta-cancel")
+      val installDir     = tempRoot.resolve("alpha")
+      val interruptingFs = new InstallFileSystem:
+        private val delegate = InstallFileSystem.nio
+        export delegate.{
+          applyExecutableModes,
+          discardStaged,
+          replaceInstall,
+          stageArchiveFromFile,
+          stageDirectBinaryFromFile
+        }
+        override def writeInstalledMetadata(
+            stagedInstall: StagedInstall,
+            version: String,
+            artifactSha256: binstaller.config.Sha256Digest
+        ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
+          throw new InterruptedException("cancelled during metadata write")
+
+      val installer = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success("alpha".getBytes(StandardCharsets.UTF_8)),
+        interruptingFs
+      )
+      val caught =
+        try
+          val _ = installer.installTool(directTool(installDir))
+          false
+        catch case _: InterruptedException => true
+      assert(caught)
+      assert(!hasStagedInstall(tempRoot, "alpha"))
+
   // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
   // there. Printing that keeps a green run from claiming a check it did not make.
   private def notVerified(test: String, reason: String): Unit =

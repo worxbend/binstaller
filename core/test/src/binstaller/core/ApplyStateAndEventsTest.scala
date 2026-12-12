@@ -657,3 +657,111 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
           case InstallerEvent.Summary(InstallerRunStatus.Failed, 1, 1, 0, Some(_), _, _) => true
         }
       ))
+
+    test("StatePathResolver rejects backslashes, drive prefixes, and ANSI control characters"):
+      val tempRoot = tempDirectory("core-state-syntax")
+      Vector("foo\\bar.json", "C:state.json", "foo\u001b[31m.json", "..").foreach: bad =>
+        assert(StatePathResolver.resolve(bad, tempRoot).isLeft)
+
+    test("PersistedJson rejects symlinked state files, directories, and oversized files"):
+      val tempRoot    = tempDirectory("core-persisted-json-guards")
+      val outsideFile = Files.writeString(tempRoot.resolve("outside.json"), "{}")
+      val stateLink   = tempRoot.resolve("linked.state.json")
+      Files.createSymbolicLink(stateLink, outsideFile)
+      assert(
+        ApplyStateStore.nio(tempRoot).load(stateLink)
+          .left.exists(_.isInstanceOf[ApplyStateError.ReadFailed])
+      )
+
+      val dirPath = Files.createDirectory(tempRoot.resolve("dir.state.json"))
+      assert(
+        ApplyStateStore.nio(tempRoot).load(dirPath)
+          .left.exists(_.isInstanceOf[ApplyStateError.ReadFailed])
+      )
+
+      val hugeFile = tempRoot.resolve("huge.state.json")
+      Files.write(hugeFile, Array.fill[Byte](16 * 1024 * 1024 + 1)(' '.toByte))
+      assert(
+        ApplyStateStore.nio(tempRoot).load(hugeFile)
+          .left.exists:
+            case ApplyStateError.ReadFailed(_, msg) => msg.contains("larger than")
+            case _                                  => false
+      )
+
+    test("reset-state persists fresh state even when all tools are already installed on disk"):
+      val tempRoot  = tempDirectory("core-reset-state-persist")
+      val stateFile = "reset-skip.state.json"
+      val config    = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+      val service   = statefulService(tempRoot, RoutingBinaryDownloadClient.success)
+
+      // Initial install populates disk + metadata + state.
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+
+      // Corrupt/replace state file with an incompatible fingerprint.
+      val store     = ApplyStateStore.nio(tempRoot)
+      val statePath = tempRoot.resolve(stateFile)
+      assert(store.save(statePath, ApplyState.empty("other-profile", "stale-fp")).isRight)
+
+      // Applying with --reset-state skips both already-installed tools AND persists the reset state.
+      val resetResult = service.apply(applyOptions(config).copy(resetState = ResetState.Enabled))
+      assert(resetResult.status == InstallerRunStatus.Succeeded)
+      assert(resetResult.skippedTools == 2)
+      val persisted = loadState(tempRoot, stateFile)
+      assert(persisted.profileName == "resume-profile")
+      assert(persisted.tools.map(t => t.name.value -> t.status).toMap == Map(
+        "alpha" -> ApplyStateToolStatus.Completed,
+        "beta"  -> ApplyStateToolStatus.Completed
+      ))
+
+      // Subsequent apply without --reset-state now succeeds cleanly!
+      val nextResult = service.apply(applyOptions(config))
+      assert(nextResult.status == InstallerRunStatus.Succeeded)
+
+    test("lifecycle events redact secrets and scrub control characters in paths"):
+      val tempRoot = tempDirectory("core-event-scrub")
+      val secret   = "event-secret-token-999"
+      val config   = writeConfig(
+        tempRoot,
+        s"""
+           |apiVersion: binstaller.io/v1alpha1
+           |kind: BinaryDistributionProfile
+           |metadata:
+           |  name: scrub-events
+           |spec:
+           |  policy:
+           |    appsDir: "$tempRoot/$secret/apps"
+           |  vars: {}
+           |  versions:
+           |    alpha: "1.0.0"
+           |  plan:
+           |    - name: alpha
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: alpha
+           |        installDir: "$tempRoot/$secret/apps/alpha"
+           |        download:
+           |          url: https://example.invalid/alpha
+           |          filename: alpha
+           |        executables:
+           |          - path: bin/alpha
+           |""".stripMargin
+      )
+      val options = ResolutionOptions(
+        Map("API_TOKEN" -> secret),
+        HostPlatform("linux", "x86_64")
+      )
+      val service = BinaryInstallerService.resolving(
+        FakeHttpTextClient(""),
+        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        ApplyStateStore.nio(tempRoot),
+        RoutingBinaryMetadataClient(Map.empty),
+        LockFileStore.nio,
+        resolutionOptions = options
+      )
+      val observer = RecordingInstallerEventObserver()
+      val result   = service.applyWithEvents(
+        applyOptions(config).copy(statePath = Some(s"state-$secret.json")),
+        observer
+      )
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(!observer.events.map(_.toString).mkString("\n").contains(secret))

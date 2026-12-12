@@ -99,3 +99,50 @@ object NetworkGuardTest extends TestSuite with CoreTestSupport:
           .toVector
       )
       assert(rebindOnly.failed.toOption.exists(_.isInstanceOf[java.net.UnknownHostException]))
+
+    test("network target guard resists Turkish locale case-folding bypasses"):
+      val previous = java.util.Locale.getDefault
+      try
+        java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+        assert(HttpsUrl.fromString("https://METADATA.GOOGLE.INTERNAL/computeMetadata/v1/").isLeft)
+        assert(HttpsUrl.fromString("https://LOCALHOST.LOCALDOMAIN/tool").isLeft)
+        assert(HostPlatform.normalizeOs("LINUX") == "linux")
+        assert(HostPlatform.normalizeArchitecture("MIPS64") == "mips64")
+      finally java.util.Locale.setDefault(previous)
+
+    test("network target guard blocks NAT64, 6to4, IPv4-compatible, Teredo, and reserved ranges"):
+      val blockedLiterals = Vector(
+        "localhost..",
+        "240.0.0.1",
+        "255.255.255.255",
+        "198.18.0.1",
+        "198.19.255.254",
+        "192.0.0.1",
+        "[64:ff9b::169.254.169.254]",
+        "[64:ff9b:1::1]",
+        "[2002:7f00:0001::1]",
+        "[::169.254.169.254]",
+        "[::ffff:0:169.254.169.254]",
+        "[::ffff:0:0:0]",
+        "[2001:0000::1]",
+        "[100::1]"
+      )
+      blockedLiterals.foreach: host =>
+        assert(NetworkTargetGuard.validate(host).isLeft)
+
+      // Public IPv6 remains allowed.
+      assert(NetworkTargetGuard.validate("[2606:4700:4700::1111]").isRight)
+
+    test("network target guard rejects malformed and non-canonical IP literals statically"):
+      val invalidLiterals = Vector(
+        "999.999.999.999",
+        "0177.0.0.1",
+        "0x7f000001",
+        "2130706433",
+        "127.1",
+        "0x7f.0.0.1",
+        "[fe80::1%eth0]",
+        "[::1::2]"
+      )
+      invalidLiterals.foreach: host =>
+        assert(NetworkTargetGuard.validate(host) == Left("URL host contains an invalid IP address"))

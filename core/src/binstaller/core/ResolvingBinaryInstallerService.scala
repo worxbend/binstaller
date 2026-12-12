@@ -50,7 +50,10 @@ private[core] final class ResolvingBinaryInstallerService(
       eventObserver: InstallerEventObserver
   ): InstallerResult =
     val eventContext = InstallerEventContext.start(eventObserver)
-    eventContext.emit(InstallerEvent.ResolvingStarted(options.configPath, _))
+    eventContext.emit(InstallerEvent.ResolvingStarted(
+      RenderSafety.display(options.configPath, resolutionOptions.redactions),
+      _
+    ))
     // Both failure channels are already rendered InstallerResults, so the whole thing is one flat
     // sequence and the happy path stays at the top indentation level rather than the bottom of a
     // three-deep pyramid.
@@ -63,9 +66,10 @@ private[core] final class ResolvingBinaryInstallerService(
       yield
         val lockedPrepared = lockedProvenance.fold(prepared)(applyLockedChecksums(prepared, _))
         val statePath      = StatePathResolver.selected(options, lockedPrepared.plan)
+        val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
         eventContext.emit(InstallerEvent.PlanReady(
           lockedPrepared.plan.tools.map(_.name),
-          statePath,
+          safeStatePath,
           _
         ))
         val result = StatefulApplyRunner.run(
@@ -75,7 +79,7 @@ private[core] final class ResolvingBinaryInstallerService(
           stateStore,
           eventContext
         )
-        emitSummary(result, statePath, eventContext)
+        emitSummary(result, safeStatePath, eventContext)
         result
     outcome.merge
 
@@ -98,7 +102,10 @@ private[core] final class ResolvingBinaryInstallerService(
       options: InstallerOptions,
       eventContext: InstallerEventContext
   ): InstallerResult =
-    eventContext.emit(InstallerEvent.ResolvingStarted(options.configPath, _))
+    eventContext.emit(InstallerEvent.ResolvingStarted(
+      RenderSafety.display(options.configPath, resolutionOptions.redactions),
+      _
+    ))
     val outcome =
       for
         prepared <- resolveSelectedPreparedPlan(options)
@@ -110,13 +117,14 @@ private[core] final class ResolvingBinaryInstallerService(
       yield
         // The plan shows the checksums apply would verify, so it takes the same locked overlay.
         val lockedPrepared = lockedProvenance.fold(prepared)(applyLockedChecksums(prepared, _))
+        val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
         eventContext.emit(InstallerEvent.PlanReady(
           lockedPrepared.plan.tools.map(_.name),
-          statePath,
+          safeStatePath,
           _
         ))
         val result = PlanRenderer.render(lockedPrepared.plan, statePath, lockedProvenance)
-        emitSummary(result, statePath, eventContext)
+        emitSummary(result, safeStatePath, eventContext)
         result
     outcome.merge
 
@@ -235,11 +243,10 @@ private[core] final class ResolvingBinaryInstallerService(
             NewerVersionStatus.Available(RenderSafety.display(tag, prepared.plan.redactions))
           case other => other
       )
+    // Compute table layout from the already-redacted and scrubbed `safeRows` so column widths
+    // stay aligned when redactions trigger and never leak original secret lengths via padding.
     InstallerResult(
-      RenderSafety.displayLines(
-        "binstaller versions" +: renderVersionSummaryTable(rows),
-        prepared.plan.redactions
-      ),
+      "binstaller versions" +: renderVersionSummaryTable(safeRows),
       InstallerRunStatus.Succeeded,
       versionRows = safeRows
     )
@@ -267,13 +274,16 @@ private[core] final class ResolvingBinaryInstallerService(
   )
 
   private def renderLockReport(report: LockReport): InstallerResult = InstallerResult(
-    Vector(
-      s"wrote lock file: ${report.path}",
-      s"profile: ${report.lockFile.profileName}",
-      s"manifest fingerprint: ${report.lockFile.manifestFingerprint}",
-      s"tools: ${report.lockFile.tools.size}",
-      s"kept from existing lock file: ${report.keptEntries}",
-      s"checksums: ${LockFileChecksum.summary(report.lockFile.tools)}"
+    RenderSafety.displayLines(
+      Vector(
+        s"wrote lock file: ${report.path}",
+        s"profile: ${report.lockFile.profileName}",
+        s"manifest fingerprint: ${report.lockFile.manifestFingerprint}",
+        s"tools: ${report.lockFile.tools.size}",
+        s"kept from existing lock file: ${report.keptEntries}",
+        s"checksums: ${LockFileChecksum.summary(report.lockFile.tools)}"
+      ),
+      resolutionOptions.redactions
     ),
     InstallerRunStatus.Succeeded
   )

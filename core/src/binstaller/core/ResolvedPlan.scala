@@ -27,7 +27,15 @@ final case class ResolutionOptions(
     runtimeVariables: Map[String, String],
     redactions: SensitiveValueRedactions,
     hostPlatform: HostPlatform
-)
+):
+
+  override def toString: String =
+    val safeVars = runtimeVariables.map: (name, value) =>
+      val rendered =
+        if SensitiveValueRedactions.isSensitiveName(name) then "<redacted>"
+        else RenderSafety.display(value, redactions)
+      s"$name -> $rendered"
+    s"ResolutionOptions(runtimeVariables=Map(${safeVars.mkString(", ")}), redactions=$redactions, hostPlatform=$hostPlatform)"
 
 /** Resolution option constructors. */
 object ResolutionOptions:
@@ -80,11 +88,11 @@ object HostPlatform:
 
   /** Normalize common operating-system aliases. */
   def normalizeOs(value: String): String = HostVocabulary.hostOsFamily(value)
-    .getOrElse(value.trim.toLowerCase.replaceAll("\\s+", "-"))
+    .getOrElse(value.trim.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "-"))
 
   /** Normalize common CPU architecture aliases. */
   def normalizeArchitecture(value: String): String =
-    HostVocabulary.architecture(value).getOrElse(value.trim.toLowerCase)
+    HostVocabulary.architecture(value).getOrElse(value.trim.toLowerCase(java.util.Locale.ROOT))
 
 /** Resolved install plan after interpolation, version lookup, and validation. */
 final case class ResolvedPlan(

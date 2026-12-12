@@ -94,15 +94,22 @@ private[core] final case class GitHubRepo(owner: String, name: String):
 
 private[core] object GitHubRepo:
 
+  private val validSegment = "^[A-Za-z0-9._-]+$".r
+
   def fromReleaseDownloadUrl(url: String): Option[GitHubRepo] = Try(URI.create(url)) match
-    case Success(uri) if Option(uri.getHost).contains("github.com") =>
+    case Success(uri) if Option(uri.getHost).exists(_.equalsIgnoreCase("github.com")) =>
       releaseDownloadPathSegments(uri).collect:
-        case owner +: repo +: "releases" +: "download" +: _ if owner.nonEmpty && repo.nonEmpty =>
-          GitHubRepo(owner, repo)
+        case owner +: repo +: "releases" +: "download" +: _
+            if isValidSegment(owner) && isValidSegment(repo) => GitHubRepo(owner, repo)
     case _ => None
 
+  private def isValidSegment(segment: String): Boolean = segment.nonEmpty && segment != "." &&
+    segment != ".." && validSegment.matches(segment)
+
+  // Split getRawPath (not getPath) so percent-encoded traversal/query/fragment characters like
+  // %2f, %3f, or %23 are never decoded and interpolated into api.github.com URLs.
   private def releaseDownloadPathSegments(uri: URI): Option[Vector[String]] =
-    Option(uri.getPath).map:
+    Option(uri.getRawPath).map:
       _.split('/').toVector.filter(_.nonEmpty)
 
 private[core] enum VersionOrder:
@@ -120,16 +127,17 @@ private[core] object VersionOrdering:
         case order              => order
     case _ => VersionOrder.Unknown
 
-  private def parse(value: String): Option[(Vector[Int], Option[Vector[String]])] = value match
+  private def parse(value: String): Option[(Vector[BigInt], Option[Vector[String]])] = value match
     case SemanticVersion(numbers, prerelease) => Try:
-        numbers.split("\\.").toVector.map(_.toInt) ->
+        numbers.split("\\.").toVector.map(BigInt(_)) ->
           Option(prerelease).map(_.split("\\.").toVector)
       .toOption
     case _ => None
 
-  private def compareNumbers(left: Vector[Int], right: Vector[Int]): VersionOrder =
+  private def compareNumbers(left: Vector[BigInt], right: Vector[BigInt]): VersionOrder =
     val size   = left.size.max(right.size)
-    val padded = left.padTo(size, 0).zip(right.padTo(size, 0))
+    val zero   = BigInt(0)
+    val padded = left.padTo(size, zero).zip(right.padTo(size, zero))
     padded.collectFirst:
       case (leftValue, rightValue) if leftValue > rightValue => VersionOrder.Greater
       case (leftValue, rightValue) if leftValue < rightValue => VersionOrder.Less
@@ -148,14 +156,18 @@ private[core] object VersionOrdering:
         case (leftId, rightId) if leftId != rightId => compareIdentifier(leftId, rightId)
       .getOrElse(VersionOrder.Equal)
 
+  private def parseNumericIdentifier(id: String): Option[BigInt] =
+    if id.nonEmpty && id.forall(c => c >= '0' && c <= '9') then Some(BigInt(id))
+    else None
+
   private def compareIdentifier(left: String, right: String): VersionOrder =
-    (left.toIntOption, right.toIntOption) match
-      case (Some(leftNumber), Some(rightNumber)) => compareInt(leftNumber, rightNumber)
+    (parseNumericIdentifier(left), parseNumericIdentifier(right)) match
+      case (Some(leftNumber), Some(rightNumber)) => compareOrdered(leftNumber.compare(rightNumber))
       case (Some(_), None)                       => VersionOrder.Less
       case (None, Some(_))                       => VersionOrder.Greater
-      case (None, None)                          => compareInt(left.compareTo(right), 0)
+      case (None, None)                          => compareOrdered(left.compareTo(right))
 
-  private def compareInt(left: Int, right: Int): VersionOrder =
-    if left > right then VersionOrder.Greater
-    else if left < right then VersionOrder.Less
+  private def compareOrdered(comparison: Int): VersionOrder =
+    if comparison > 0 then VersionOrder.Greater
+    else if comparison < 0 then VersionOrder.Less
     else VersionOrder.Equal

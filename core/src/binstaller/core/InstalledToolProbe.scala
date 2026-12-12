@@ -28,7 +28,8 @@ private[core] object InstalledToolProbe:
         .resolveInside(root, executable.path)
         .left.map(message => ToolInstallError.StagingFailed(tool.name, message))
         .flatMap: path =>
-          if fileSystem.isRegularFile(path) then Right(())
+          if !hasSymlinkSegment(root, path, fileSystem) && fileSystem.isRegularFile(path) then
+            Right(())
           else Left(ToolInstallError.MissingExecutable(tool.name, executable.path))
     .collectFirst:
       case Left(error) => error
@@ -54,6 +55,7 @@ private[core] object InstalledToolProbe:
     fileSystem.readInstalledMetadata(installDir).exists: installed =>
       preDownloadVersionMatches(tool, installed) &&
         configuredChecksumMatches(tool, installed) &&
+        executablesCoveredByMetadata(tool, installed) &&
         fileSystem.verifyInstalledChecksums(installDir, installed) &&
         artifactsAndLinksPresent(tool, fileSystem)
 
@@ -72,6 +74,7 @@ private[core] object InstalledToolProbe:
     fileSystem.readInstalledMetadata(installDir).exists: installed =>
       installed.version == ResolvedVersion.render(tool.version) &&
         installed.artifactSha256 == artifactSha256 &&
+        executablesCoveredByMetadata(tool, installed) &&
         fileSystem.verifyInstalledChecksums(installDir, installed) &&
         artifactsAndLinksPresent(tool, fileSystem)
 
@@ -90,7 +93,38 @@ private[core] object InstalledToolProbe:
       fileSystem.readInstalledMetadata(installDir).exists: installed =>
         installed.version == ResolvedVersion.render(tool.version) &&
           configuredChecksumMatches(tool, installed) &&
+          executablesCoveredByMetadata(tool, installed) &&
           fileSystem.verifyInstalledChecksums(installDir, installed)
+
+  private def executablesCoveredByMetadata(
+      tool: ResolvedTool,
+      installed: InstalledMetadata
+  ): Boolean =
+    val covered = installed.fileChecksums.flatMap: entry =>
+      InstalledMetadata.normalizeRelativePathString(entry.relativePath)
+    .toSet
+    tool.executables.forall: executable =>
+      InstalledMetadata.normalizeRelativePathString(executable.path).exists(covered.contains)
+
+  private def hasSymlinkSegment(
+      root: Path,
+      resolved: Path,
+      fileSystem: InstallFileSystem
+  ): Boolean =
+    val normalizedRoot     = root.toAbsolutePath.normalize()
+    val normalizedResolved = resolved.toAbsolutePath.normalize()
+    if !normalizedResolved.startsWith(normalizedRoot) then true
+    else
+      val relative = normalizedRoot.relativize(normalizedResolved)
+      var current  = normalizedRoot
+      val segments = relative.iterator()
+      var found    = false
+      while segments.hasNext && !found do
+        val segment = segments.next()
+        if segment.toString.nonEmpty then
+          current = current.resolve(segment)
+          if fileSystem.symlinkTarget(current).isDefined then found = true
+      found
 
   private def preDownloadVersionMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.version match

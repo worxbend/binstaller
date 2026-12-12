@@ -4,7 +4,7 @@ import binstaller.config.YamlDecode.*
 
 private[config] object ManifestDecoder:
 
-  def decode(value: Any): DecodeResult[BinaryDistributionProfile] =
+  def decode(value: YamlValue): DecodeResult[BinaryDistributionProfile] =
     DecodeResult.accumulateFrom(asMap(value, "$")): (root, acc) =>
       acc.report(unknownKeyErrors(root, "$", Set("apiVersion", "kind", "metadata", "spec")))
       val apiVersion = acc(enumValue(
@@ -107,23 +107,23 @@ private[config] object ManifestDecoder:
       case (name, source) => name -> acc(decodeVersionSource(source, s"spec.versions.$name"))
     entries.toMap
 
-  private def decodeVersionSource(value: Any, path: String): DecodeResult[VersionSource] =
+  private def decodeVersionSource(value: YamlValue, path: String): DecodeResult[VersionSource] =
     value match
-      case scalar: String => DecodeResult.valid(VersionSource.Pinned(scalar))
+      case YamlValue.Str(scalar) => DecodeResult.valid(VersionSource.Pinned(scalar))
       // YAML parses `1.2`/`3`/`true` as Double/Int/Boolean, silently dropping trailing zeros
       // (1.20 -> 1.2). Reject with a targeted message instead of the catch-all shape error so
       // authors are told to quote the version rather than being misled about the block shape.
-      case (_: Number) | (_: Boolean) => DecodeResult.invalid(
+      case YamlValue.Num(_) | YamlValue.Bool(_) => DecodeResult.invalid(
           VersionSource.Pinned(""),
           path,
           "version must be a quoted string; wrap numeric or boolean-looking versions in quotes " +
             "(e.g. \"1.20\")"
         )
-      case map: YamlMap @unchecked if map.contains("dynamic") =>
+      case YamlValue.Mapping(map) if map.contains("dynamic") =>
         DecodeResult.accumulate: acc =>
           acc.report(unknownKeyErrors(map, path, Set("dynamic")))
           acc(decodeDynamicVersion(requiredMap(map, "dynamic", s"$path.dynamic"), s"$path.dynamic"))
-      case map: YamlMap @unchecked if map.contains("resolver") =>
+      case YamlValue.Mapping(map) if map.contains("resolver") =>
         DecodeResult.accumulate: acc =>
           acc.report(unknownKeyErrors(map, path, Set("resolver")))
           acc(decodeVersionResolver(
@@ -166,7 +166,7 @@ private[config] object ManifestDecoder:
     val url = acc(requiredString(map, "url", s"$path.url"))
     VersionSource.Resolver(kind, url)
 
-  private def decodePlan(input: DecodeResult[Vector[Any]]): DecodeResult[Vector[PlanEntry]] =
+  private def decodePlan(input: DecodeResult[Vector[YamlValue]]): DecodeResult[Vector[PlanEntry]] =
     DecodeResult.accumulateFrom(input): (list, acc) =>
       list.zipWithIndex.map:
         case (value, index) =>
@@ -344,7 +344,7 @@ private[config] object ManifestDecoder:
     ArchiveExtract(files, directories)
 
   private def decodeExtractMappings(
-      input: DecodeResult[Vector[Any]],
+      input: DecodeResult[Vector[YamlValue]],
       path: String
   ): DecodeResult[Vector[ExtractMapping]] =
     decodeItems(input, path, Set("from", "to")): (item, itemPath, acc) =>
@@ -364,7 +364,7 @@ private[config] object ManifestDecoder:
         )
 
   private def decodeExecutables(
-      input: DecodeResult[Vector[Any]],
+      input: DecodeResult[Vector[YamlValue]],
       specPath: String
   ): DecodeResult[Vector[ExecutableSpec]] =
     decodeItems(input, s"$specPath.executables", Set("path", "mode")): (item, itemPath, acc) =>
@@ -373,7 +373,7 @@ private[config] object ManifestDecoder:
       ExecutableSpec(file, mode)
 
   private def decodeSymlinks(
-      input: DecodeResult[Vector[Any]],
+      input: DecodeResult[Vector[YamlValue]],
       specPath: String
   ): DecodeResult[Vector[SymlinkSpec]] =
     decodeItems(input, s"$specPath.symlinks", Set("path", "target", "sudo")):
@@ -386,8 +386,8 @@ private[config] object ManifestDecoder:
 
   private def optionalMode(map: YamlMap, path: String): DecodeResult[Option[ExecutableMode]] =
     map.get("mode") match
-      case None                => DecodeResult.valid(None)
-      case Some(value: String) => ExecutableMode.fromString(value) match
+      case None                       => DecodeResult.valid(None)
+      case Some(YamlValue.Str(value)) => ExecutableMode.fromString(value) match
           case Right(mode)   => DecodeResult.valid(Some(mode))
           case Left(message) => DecodeResult.invalid(None, path, message)
       // Unquoted `0755` is the number 755 in YAML, so the leading zero is already gone here.
@@ -399,9 +399,9 @@ private[config] object ManifestDecoder:
       key: String,
       path: String
   ): DecodeResult[Option[PolicyOverride]] = map.get(key) match
-    case None                 => DecodeResult.valid(None)
-    case Some(value: Boolean) => DecodeResult.valid(Some(PolicyOverride.fromBoolean(value)))
-    case Some(_)              => DecodeResult.invalid(None, path, "value must be a boolean")
+    case None                        => DecodeResult.valid(None)
+    case Some(YamlValue.Bool(value)) => DecodeResult.valid(Some(PolicyOverride.fromBoolean(value)))
+    case Some(_)                     => DecodeResult.invalid(None, path, "value must be a boolean")
 
   /**
    * Decode an optional nested block, rejecting unknown keys inside it.
@@ -432,7 +432,7 @@ private[config] object ManifestDecoder:
    * the path in the error message is off.
    */
   private def decodeItems[A](
-      input: DecodeResult[Vector[Any]],
+      input: DecodeResult[Vector[YamlValue]],
       path: String,
       allowed: Set[String]
   )(decodeItem: (YamlMap, String, DecodeResult.Accumulator) => A): DecodeResult[Vector[A]] =

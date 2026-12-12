@@ -87,13 +87,15 @@ final class DirectBinaryInstaller(
       eventContext: InstallerEventContext,
       applyParallelism: ApplyParallelism = ApplyParallelism.default,
       forceInstalled: ForceInstalled = ForceInstalled.Disabled,
-      stateFilePath: Option[String] = None
+      stateFilePath: Option[String] = None,
+      onVerifiedSkip: ResolvedTool => Unit = _ => ()
   ): InstallerResult = preflight(plan) match
     case Some(error) =>
       InstallerResult(Vector(ApplyPreflightError.render(error)), InstallerRunStatus.Failed)
     case None =>
       val (alreadyInstalled, toInstall) = partitionPreDownloadSkips(plan.tools, forceInstalled)
-      val preSkippedLines               = emitPreDownloadSkips(
+      alreadyInstalled.foreach(onVerifiedSkip)
+      val preSkippedLines = emitPreDownloadSkips(
         alreadyInstalled,
         plan.redactions,
         stateFilePath,
@@ -111,7 +113,8 @@ final class DirectBinaryInstaller(
         eventContext,
         applyParallelism,
         forceInstalled,
-        stateFilePath
+        stateFilePath,
+        onVerifiedSkip
       )
       val lines = preSkippedLines ++ observed.lines ++
         observed.persistenceError.map(message => s"state write failed: $message").toVector
@@ -174,7 +177,8 @@ final class DirectBinaryInstaller(
       eventContext: InstallerEventContext,
       applyParallelism: ApplyParallelism,
       forceInstalled: ForceInstalled,
-      stateFilePath: Option[String]
+      stateFilePath: Option[String],
+      onVerifiedSkip: ResolvedTool => Unit
   ): ObservedInstallResults =
     if tools.isEmpty then ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
     else
@@ -203,7 +207,8 @@ final class DirectBinaryInstaller(
             redactions,
             terminalObserver,
             serializedEvents,
-            stateFilePath
+            stateFilePath,
+            onVerifiedSkip
           )
       finally
         // Supervision has joined every preparation task before cleanup, including cancellation
@@ -247,12 +252,13 @@ final class DirectBinaryInstaller(
   )
 
   private def toolResultEvent(
-      result: TerminalToolResult
+      result: TerminalToolResult,
+      redactions: SensitiveValueRedactions
   )(elapsedTime: Duration): InstallerEvent = result match
     case TerminalToolResult.Completed(toolName, installDir, _) => InstallerEvent.ToolResult(
         toolName,
         ToolResultStatus.Completed,
-        Some(installDir),
+        Some(RenderSafety.display(installDir, redactions)),
         None,
         elapsedTime
       )
@@ -384,12 +390,22 @@ final class DirectBinaryInstaller(
       eventContext: InstallerEventContext,
       ownStage: StagedInstall => Unit
   ): Either[ToolInstallError, StagedInstall] =
-    for
-      staged <- withPhase(tool, InstallerPhase.Staging, eventContext)(stage(tool, artifact.path))
-      _ = ownStage(staged)
-      _ <- prepareStagedInstall(tool, staged, eventContext)
-      _ <- writeMetadata(tool, staged, artifact.sha256)
-    yield staged
+    withPhase(tool, InstallerPhase.Staging, eventContext)(stage(tool, artifact.path)).flatMap:
+      staged =>
+        ownStage(staged)
+        var prepared = false
+        try
+          val result =
+            for
+              _ <- prepareStagedInstall(tool, staged, eventContext)
+              _ <- writeMetadata(tool, staged, artifact.sha256)
+            yield staged
+          prepared = result.isRight
+          result
+        finally
+          // Covers both Left results and abrupt/cancellation exits during executable verification,
+          // mode application, or metadata hashing/writing (including on the synchronous path).
+          if !prepared then discardOwnedStage(staged)
 
   private def writeMetadata(
       tool: ResolvedTool,
@@ -399,30 +415,21 @@ final class DirectBinaryInstaller(
     .writeInstalledMetadata(stagedInstall, ResolvedVersion.render(tool.version), artifactSha256)
     .map(_ => ())
     .left
-    .map: error =>
-      discardOwnedStage(stagedInstall)
-      ToolInstallError.StagingFailed(tool.name, error.message)
+    .map(error => ToolInstallError.StagingFailed(tool.name, error.message))
 
   private def prepareStagedInstall(
       tool: ResolvedTool,
       stagedInstall: StagedInstall,
       eventContext: InstallerEventContext
   ): Either[ToolInstallError, Unit] =
-    var prepared = false
-    try
-      val result =
-        for
-          _ <- withPhase(tool, InstallerPhase.VerifyingExecutables, eventContext)(
-            verifyExecutablesUnder(tool, stagedInstall.stagingDir)
-          )
-          _ <- withPhase(tool, InstallerPhase.ApplyingModes, eventContext)(
-            applyModes(tool, stagedInstall)
-          )
-        yield ()
-      prepared = result.isRight
-      result
-    finally
-      if !prepared then discardOwnedStage(stagedInstall)
+    for
+      _ <- withPhase(tool, InstallerPhase.VerifyingExecutables, eventContext)(
+        verifyExecutablesUnder(tool, stagedInstall.stagingDir)
+      )
+      _ <- withPhase(tool, InstallerPhase.ApplyingModes, eventContext)(
+        applyModes(tool, stagedInstall)
+      )
+    yield ()
 
   private def finalizePreparedResults(
       policy: ResolvedPolicy,
@@ -430,7 +437,8 @@ final class DirectBinaryInstaller(
       redactions: SensitiveValueRedactions,
       terminalObserver: TerminalToolResult => Either[String, Unit],
       eventContext: InstallerEventContext,
-      stateFilePath: Option[String]
+      stateFilePath: Option[String],
+      onVerifiedSkip: ResolvedTool => Unit
   ): ObservedInstallResults =
     val initial = ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
     preparedResults.foldLeft(initial): (observed, prepared) =>
@@ -442,6 +450,7 @@ final class DirectBinaryInstaller(
       else
         prepared match
           case PreparedToolResult.Skipped(tool, reason, verbose) =>
+            onVerifiedSkip(tool)
             val transition = VersionTransition.skipped(tool, fileSystem, redactions)
             eventContext.emit(InstallerEvent.ToolSkipped(tool.name, reason, stateFilePath, _))
             val skippedLine = RenderSafety.display(s"skipped ${tool.name}: $reason", redactions)
@@ -528,7 +537,7 @@ final class DirectBinaryInstaller(
       eventContext: InstallerEventContext
   ): ObservedInstallResults =
     val terminal = terminalResult(finalized.outcome, redactions)
-    eventContext.emit(toolResultEvent(terminal))
+    eventContext.emit(toolResultEvent(terminal, redactions))
     val terminalLines = Vector(TerminalToolResult.line(terminal, redactions))
     terminalObserver(terminal) match
       case Left(message) => observed.copy(

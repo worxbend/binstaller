@@ -3,8 +3,10 @@ package binstaller.core
 import binstaller.config.BinaryDistributionProfile
 import binstaller.config.ConfigLoadError
 import binstaller.config.ConfigModule
+import binstaller.config.Diagnostics
 
 import java.nio.file.Path
+import scala.util.Try
 
 /**
  * Boundary that turns a configured manifest location into a typed profile.
@@ -21,7 +23,11 @@ trait ProfileSource:
 
   /** Load and validate the profile identified by `configPath`. */
   def load(configPath: String): Either[ConfigLoadError, BinaryDistributionProfile] =
-    load(ProfileInput.File(Path.of(configPath)))
+    Try(Path.of(configPath)).toEither
+      .left.map(error =>
+        ConfigLoadError.ParseFailed(s"invalid config path: ${Diagnostics.describe(error)}")
+      )
+      .flatMap(path => load(ProfileInput.File(path)))
 
   /** Load a typed profile input. */
   def load(input: ProfileInput): Either[ConfigLoadError, BinaryDistributionProfile]
@@ -31,7 +37,7 @@ object ProfileSource:
 
   /** Production source: reads and validates YAML from the filesystem or from memory. */
   def yamlFile: ProfileSource =
-    case ProfileInput.File(path) => ConfigModule.load(path.toString)
+    case ProfileInput.File(path) => ConfigModule.load(path)
     case ProfileInput.Yaml(text) => ConfigModule.loadString(text)
 
   /** In-memory source: file inputs parse fixed YAML text, ignoring the path. */

@@ -817,6 +817,25 @@ object ConfigModuleTest extends TestSuite:
       assert(errors.exists(errorAt("spec.plan[0].spec.download.filename")))
       assert(errors.count(_.message.contains("must not be empty")) >= 2)
 
+    test(
+      "YAML conversion preserves the first error and short-circuits before later non-string keys"
+    ):
+      val nested = ("[" * 105) + ("]" * 105)
+      val yaml   = s"deep: $nested\n123: trailing-non-string-key"
+      ConfigModule.loadString(yaml) match
+        case Left(ConfigLoadError.ParseFailed(message)) =>
+          assert(message.contains("maximum supported depth"))
+          assert(!message.contains("mapping keys must be strings"))
+        case result => abort(s"expected depth parse failure, got $result")
+
+    test("Sha256Digest normalization is locale-independent"):
+      val previous = java.util.Locale.getDefault
+      try
+        java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+        val upper = "ABCDEF0123456789" * 4
+        assert(Sha256Digest.fromString(upper).map(_.value) == Right("abcdef0123456789" * 4))
+      finally java.util.Locale.setDefault(previous)
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

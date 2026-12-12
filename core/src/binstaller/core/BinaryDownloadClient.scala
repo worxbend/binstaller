@@ -12,10 +12,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import scala.jdk.OptionConverters.*
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
-import scala.util.Using
 
 /** Expected failure from a binary download. */
 final case class BinaryDownloadError(
@@ -36,6 +36,7 @@ final case class BinaryDownloadArtifact(
 ):
 
   def discard(): Unit =
+    DownloadArtifactFiles.deregisterExitDeletion(path)
     val _ = Try(Files.deleteIfExists(path))
 
 /** Download progress events emitted by binary download clients. */
@@ -131,39 +132,55 @@ private[core] final class JdkBinaryDownloadClient(
       response: HttpResponse[InputStream],
       progressObserver: BinaryDownloadProgressObserver
   ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
-    val totalBytes = response.headers().firstValueAsLong("Content-Length") match
-      case value if value.isPresent && value.getAsLong >= 0L => Some(value.getAsLong)
-      case _                                                 => None
+    val totalBytes = response.headers().firstValue("Content-Length").toScala
+      .flatMap(_.trim.toLongOption)
+      .filter(_ >= 0L)
 
-    val timeoutError = BinaryDownloadError(
-      provenance.initialUrl,
-      s"download body timed out after ${limits.bodyTimeout.toSeconds}s",
-      Some(provenance)
-    )
-    var temporaryPath: Option[Path] = None
-    var ownershipTransferred        = false
-    try
-      val result = Try:
-        RuntimeHttpBody.readWithDeadline(response.body(), limits.bodyTimeout, timeoutError):
-          input =>
-            val tempPath = artifactFiles.create()
-            temporaryPath = Some(tempPath)
-            writeBodyToTemporaryFile(tempPath, provenance, input, totalBytes, progressObserver)
-      match
-        case Success(result) => result
-        case Failure(error)  => Left(BinaryDownloadError(
-            provenance.initialUrl,
-            Diagnostics.describe(error),
-            Some(provenance)
-          ))
-      ownershipTransferred = result.isRight
-      result
-    finally
-      // The deadline joins its reader before returning, so this also owns files from a reader
-      // cancelled after its last write, or from a response/output close that failed.
-      if !ownershipTransferred then
-        temporaryPath.foreach: path =>
-          val _ = Try(Files.deleteIfExists(path))
+    totalBytes match
+      case Some(length) if length > limits.maxBytes =>
+        RuntimeHttpBody.closeAfterFailure(response.body())
+        Left(BinaryDownloadError(
+          provenance.initialUrl,
+          BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes),
+          Some(provenance)
+        ))
+      case _ =>
+        val timeoutError = BinaryDownloadError(
+          provenance.initialUrl,
+          s"download body timed out after ${limits.bodyTimeout.toSeconds}s",
+          Some(provenance)
+        )
+        var temporaryPath: Option[Path] = None
+        var ownershipTransferred        = false
+        try
+          val result = Try:
+            RuntimeHttpBody.readWithDeadline(response.body(), limits.bodyTimeout, timeoutError):
+              input =>
+                val tempPath = artifactFiles.create()
+                temporaryPath = Some(tempPath)
+                writeBodyToTemporaryFile(
+                  tempPath,
+                  provenance,
+                  input,
+                  totalBytes,
+                  progressObserver
+                )
+          match
+            case Success(result) => result
+            case Failure(error)  => Left(BinaryDownloadError(
+                provenance.initialUrl,
+                Diagnostics.describe(error),
+                Some(provenance)
+              ))
+          ownershipTransferred = result.isRight
+          result
+        finally
+          // The deadline joins its reader before returning, so this also owns files from a reader
+          // cancelled after its last write, or from a response/output close that failed.
+          if !ownershipTransferred then
+            temporaryPath.foreach: path =>
+              DownloadArtifactFiles.deregisterExitDeletion(path)
+              val _ = Try(Files.deleteIfExists(path))
 
   private def writeBodyToTemporaryFile(
       tempPath: Path,
@@ -177,16 +194,23 @@ private[core] final class JdkBinaryDownloadClient(
       StandardOpenOption.TRUNCATE_EXISTING,
       StandardOpenOption.WRITE
     )
-    Using.resource(outputStream): output =>
-      BoundedBinaryBodyReader.write(
+    var outcome: Option[Either[BinaryDownloadError, BinaryDownloadArtifact]] = None
+    try
+      val result = BoundedBinaryBodyReader.write(
         provenance.finalUrl,
         input,
-        output,
+        outputStream,
         totalBytes,
         limits,
         progressObserver
       ).map((digest, size) => BinaryDownloadArtifact(tempPath, provenance, digest, size))
         .left.map(_.copy(url = provenance.initialUrl, provenance = Some(provenance)))
+      outcome = Some(result)
+      result
+    finally
+      outcome match
+        case Some(Right(_)) => outputStream.close()
+        case _              => val _ = Try(outputStream.close())
 
 private[core] object BoundedBinaryBodyReader:
 
@@ -227,5 +251,6 @@ private[core] object BoundedBinaryBodyReader:
         case Failure(error)  => Left(BinaryDownloadError(url, Diagnostics.describe(error)))
 
   private def rejectAfterDeadline(now: Long, deadline: Long, timeout: Duration): Unit =
-    if now > deadline then
+    // Subtraction is wrap-safe across System.nanoTime() rollover from Long.MaxValue to Long.MinValue.
+    if now - deadline > 0L then
       throw IllegalArgumentException(s"download body timed out after ${timeout.toSeconds}s")

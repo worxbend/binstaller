@@ -117,6 +117,38 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(store.loadCalls == 0)
       assert(store.saved.isEmpty)
 
+    test("malformed legacy config path fails with typed results instead of throwing"):
+      val service = installer(
+        ThrowingHttpTextClient(),
+        profileSource = ProfileSource.yamlFile
+      )
+      val options = legacyOptions().copy(configPath = "bad\u0000config")
+
+      assert(service.plan(options).status == InstallerRunStatus.Failed)
+      assert(service.apply(options).status == InstallerRunStatus.Failed)
+      assert(service.versions(options).status == InstallerRunStatus.Failed)
+      assert(
+        service.lock(options, LockOptions(LockOptions.defaultOutputPath)).status ==
+          InstallerRunStatus.Failed
+      )
+      assert(ProfileSource.yamlFile.load("bad\u0000config").isLeft)
+
+    test("SensitiveValueRedactions ignores empty strings and hides secrets in toString"):
+      val secret     = "ghp_superSecretTokenValue"
+      val redactions = SensitiveValueRedactions(Vector("", secret, secret))
+
+      assert(redactions.values == Vector(secret))
+      assert(redactions.redact("ok") == "ok")
+      assert(redactions.redact(s"token=$secret") == "token=<redacted>")
+      assert(!redactions.toString.contains(secret))
+
+      val options = ResolutionOptions(
+        Map("GH_TOKEN" -> secret, "HOME" -> "/home/dev"),
+        HostPlatform("linux", "x86_64")
+      )
+      assert(!options.toString.contains(secret))
+      assert(options.toString.contains("/home/dev"))
+
     test("useDefault returns callback values and propagates callback failures"):
       assert(BinaryInstaller.useDefault(_ => "alive") == "alive")
       val failure =

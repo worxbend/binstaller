@@ -13,7 +13,6 @@ import java.time.Duration
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
-import scala.util.Using
 import ox.timeoutEither
 
 private[core] object RuntimeHttpClient:
@@ -58,7 +57,13 @@ private[core] object RuntimeHttpClient:
       Try(follow(client, url, hostGuard, initialUri, Vector.empty, maxRedirects)) match
         case Success(Right(result))
             if result.response.statusCode() >= 200 && result.response.statusCode() < 300 =>
-          read(result)
+          var returned = false
+          try
+            val outcome = read(result)
+            returned = true
+            outcome
+          finally
+            if !returned then RuntimeHttpBody.closeAfterFailure(result.response.body())
         case Success(Right(result)) =>
           RuntimeHttpBody.closeAfterFailure(result.response.body())
           Left(error(s"HTTP ${result.response.statusCode()}", Some(result.provenance)))
@@ -95,7 +100,7 @@ private[core] object RuntimeHttpClient:
           case Left(message) => failClosing(response, message)
           case Right(uri)    =>
             val hop = UrlRedirectHop(current.toString, uri.toString, response.statusCode())
-            response.body().close()
+            RuntimeHttpBody.closeAfterFailure(response.body())
             follow(client, initialUrl, hostGuard, uri, redirects :+ hop, remaining - 1)
 
   // Deliberately leaves `response` open on every path, success and failure alike: the body belongs
@@ -128,8 +133,19 @@ private[core] object RuntimeHttpBody:
       body: InputStream,
       timeout: Duration,
       timeoutFailure: E
-  )(read: InputStream => Either[E, A]): Either[E, A] = Using.resource(body): input =>
-    timeoutEither(timeout.toNanos.nanos, timeoutFailure)(read(input))
+  )(read: InputStream => Either[E, A]): Either[E, A] =
+    var outcome: Option[Either[E, A]] = None
+    try
+      val result = timeoutEither(timeout.toNanos.nanos, timeoutFailure)(read(body))
+      outcome = Some(result)
+      result
+    finally
+      // On a completed Right transfer, propagate close() errors so truncated/corrupt streams
+      // fail loudly. On a Left failure or thrown/interrupted exit, close best-effort so a
+      // secondary close IOException never masks the primary error or cancellation.
+      outcome match
+        case Some(Right(_)) => body.close()
+        case _              => closeAfterFailure(body)
 
 private[core] object RuntimeUrl:
 

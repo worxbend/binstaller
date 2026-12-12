@@ -379,3 +379,53 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(rendered.contains("<redacted>"))
       assert(!rendered.contains(password))
       assert(!commandExecutor.commands.exists(_.argv.contains(password)))
+
+    test("local and sudo symlink creation refuse existing directories at link path"):
+      val tempRoot   = tempDirectory("core-symlink-existing-dir")
+      val installDir = Files.createDirectory(tempRoot.resolve("alpha"))
+      val binDir     = Files.createDirectory(installDir.resolve("bin"))
+      val _          = Files.writeString(binDir.resolve("alpha"), "bin")
+      val localDir   = Files.createDirectory(binDir.resolve("existing-dir"))
+
+      val localTool = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink("bin/existing-dir", "bin/alpha", SymlinkPrivilege.User))
+      )
+      val localRes = createSymlinks(localTool, RecordingCommandExecutor())
+      assert(localRes.left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("existing directory")
+        case _                                            => false)
+      assert(Files.isDirectory(localDir, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+
+      val sudoDir  = Files.createDirectory(tempRoot.resolve("sudo-existing-dir"))
+      val executor = RecordingCommandExecutor()
+      val sudoTool = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink(sudoDir.toString, "bin/alpha", SymlinkPrivilege.Sudo))
+      )
+      val sudoRes = createSymlinks(sudoTool, executor)
+      assert(sudoRes.left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("existing directory")
+        case _                                            => false)
+      assert(executor.commands.isEmpty)
+
+    test("sudo symlink does not prompt for password when sudo -n true fails to spawn or times out"):
+      val tempRoot    = tempDirectory("core-sudo-spawn-fail")
+      val installDir  = Files.createDirectory(tempRoot.resolve("alpha"))
+      val executor    = RecordingCommandExecutor(Left("Cannot run program \"sudo\": ENOENT"))
+      val credentials = RecordingSudoCredentialProvider(Right(SudoPassword.fromString("unused")))
+      val tool        = sudoSymlinkTool(installDir)
+
+      val result = SymlinkInstaller.create(
+        ResolvedPolicy.restricted(installDir.toString)
+          .copy(allowSudoSymlinks = PolicyOverride.Enabled),
+        tool,
+        executor,
+        credentials
+      )
+
+      assert(result.left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("ENOENT")
+        case _                                            => false)
+      assert(credentials.requests.isEmpty)
+      assert(executor.commands.size == 1)

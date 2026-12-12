@@ -95,6 +95,6 @@ private[core] object StrictPolicyValidator:
   )
 
   private def usesLatestEndpoint(url: String): Boolean =
-    val lower = url.toLowerCase
+    val lower = url.toLowerCase(java.util.Locale.ROOT)
     lower.endsWith("/latest") || lower.contains("/latest/") ||
     lower.contains("/latest?") || lower.contains("/latest#")

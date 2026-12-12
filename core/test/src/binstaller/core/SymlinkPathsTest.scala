@@ -57,3 +57,13 @@ object SymlinkPathsTest extends TestSuite:
     test("plan text keeps a relative installDir as the manifest wrote it"):
       assert(SymlinkPaths.planText("apps/alpha", "bin/a") == "apps/alpha/bin/a")
       assert(SymlinkPaths.planText("apps/alpha/", "bin/a") == "apps/alpha/bin/a")
+
+    test("sudo link path rejects filesystem root, trailing slash, and unsafe syntax"):
+      assert(SymlinkPaths.linkPath(installDir, "/", SymlinkPrivilege.Sudo).isLeft)
+      assert(SymlinkPaths.linkPath(installDir, "/usr/local/bin/", SymlinkPrivilege.Sudo).isLeft)
+      assert(
+        SymlinkPaths.linkPath(installDir, "/usr/local/../bin/a", SymlinkPrivilege.Sudo).isLeft
+      )
+      assert(
+        SymlinkPaths.linkPath(installDir, "/usr/local/bin/a\u001b", SymlinkPrivilege.Sudo).isLeft
+      )

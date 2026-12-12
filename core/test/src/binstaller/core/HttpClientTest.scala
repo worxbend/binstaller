@@ -543,6 +543,162 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(registered == Vector(created))
       assert(created.getParent == directory)
 
+    test("malformed or overflowing Content-Length does not throw and closes body"):
+      Vector("not-a-number", "999999999999999999999999999999").foreach: badHeader =>
+        val body     = CloseTrackingInputStream("alpha".getBytes(StandardCharsets.UTF_8))
+        val response = FakeHttpResponse[InputStream](
+          responseUri = "https://example.invalid/alpha",
+          responseStatusCode = 200,
+          responseBody = body,
+          responseHeaders = Map("Content-Length" -> Vector(badHeader))
+        )
+        val client = JdkBinaryDownloadClient(
+          StaticHttpClient(response),
+          hostGuard = _ => Right(()),
+          artifactFiles = ScopedArtifacts("core-http-bad-cl").files
+        )
+
+        val result = client.downloadWithProvenance("https://example.invalid/alpha")
+
+        assert(result.exists(res => String(res.bytes, StandardCharsets.UTF_8) == "alpha"))
+        assert(body.isClosed)
+
+    test("oversized Content-Length rejects without allocating a temp file and closes body"):
+      val body     = CloseTrackingInputStream("alpha".getBytes(StandardCharsets.UTF_8))
+      val response = FakeHttpResponse[InputStream](
+        responseUri = "https://example.invalid/alpha",
+        responseStatusCode = 200,
+        responseBody = body,
+        responseHeaders = Map("Content-Length" -> Vector("100"))
+      )
+      var created = 0
+      val files   = DownloadArtifactFiles(
+        tempDirectory("core-http-oversized-cl"),
+        _ => created += 1,
+        () => Instant.now()
+      )
+      val client = JdkBinaryDownloadClient(
+        StaticHttpClient(response),
+        limits = BinaryDownloadLimits(maxBytes = 10L, bodyTimeout = Duration.ofSeconds(5)),
+        hostGuard = _ => Right(()),
+        artifactFiles = files
+      )
+
+      val result = client.downloadArtifactWithProvenance("https://example.invalid/alpha")
+
+      assert(result.left.exists(_.message.contains("exceeds max allowed 10 bytes")))
+      assert(created == 0)
+      assert(body.isClosed)
+
+    test("bounded body writer deadline check is wrap-safe across Long.MaxValue nanoTime rollover"):
+      var tick = Long.MaxValue - 5L
+      val ok   = BoundedBinaryBodyReader.write(
+        "https://example.invalid/alpha",
+        ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8)),
+        ByteArrayOutputStream(),
+        None,
+        BinaryDownloadLimits(maxBytes = 1024L, bodyTimeout = Duration.ofNanos(20)),
+        BinaryDownloadProgressObserver.none,
+        nowNanos = () =>
+          val current = tick
+          tick = tick + 4L
+          current
+      )
+      assert(ok.isRight)
+
+      var slowTick = Long.MaxValue - 5L
+      val timedOut = BoundedBinaryBodyReader.write(
+        "https://example.invalid/alpha",
+        ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8)),
+        ByteArrayOutputStream(),
+        None,
+        BinaryDownloadLimits(maxBytes = 1024L, bodyTimeout = Duration.ofNanos(10)),
+        BinaryDownloadProgressObserver.none,
+        nowNanos = () =>
+          val current = slowTick
+          slowTick = slowTick + 15L
+          current
+      )
+      assert(timedOut.left.exists(_.message.contains("download body timed out")))
+
+    test("throwing body.close does not mask timeout, size-cap failure, or valid redirect"):
+      val artifacts   = ScopedArtifacts("core-http-close-mask")
+      val stalledBody = new InterruptibleStalledInputStream:
+        override def close(): Unit =
+          super.close()
+          throw java.io.IOException("close failed after timeout")
+      val timeoutClient = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          responseUri = "https://example.invalid/alpha",
+          responseStatusCode = 200,
+          responseBody = stalledBody
+        )),
+        limits = BinaryDownloadLimits(1024L, Duration.ofMillis(50)),
+        hostGuard = _ => Right(()),
+        artifactFiles = artifacts.files
+      )
+      assert(timeoutClient.downloadArtifactWithProvenance("https://example.invalid/alpha")
+        .left.exists(_.message.contains("download body timed out")))
+      assert(stalledBody.isClosed)
+
+      val oversizedBody =
+        new ByteArrayInputStream("0123456789abcdef".getBytes(StandardCharsets.UTF_8)):
+          override def close(): Unit = throw java.io.IOException("close failed after oversize")
+      val sizeClient = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          responseUri = "https://example.invalid/alpha",
+          responseStatusCode = 200,
+          responseBody = oversizedBody
+        )),
+        limits = BinaryDownloadLimits(4L, Duration.ofSeconds(5)),
+        hostGuard = _ => Right(()),
+        artifactFiles = ScopedArtifacts("core-http-close-size").files
+      )
+      assert(sizeClient.downloadArtifactWithProvenance("https://example.invalid/alpha")
+        .left.exists(_.message.contains("exceeds max allowed 4 bytes")))
+
+      val redirectHop = FakeHttpResponse[InputStream](
+        responseUri = "https://example.invalid/start",
+        responseStatusCode = 302,
+        responseBody = new ByteArrayInputStream(Array.emptyByteArray):
+          override def close(): Unit = throw java.io.IOException("redirect hop close failed")
+        ,
+        responseHeaders = Map("Location" -> Vector("https://cdn.example.invalid/final"))
+      )
+      val finalOk = FakeHttpResponse[InputStream](
+        responseUri = "https://cdn.example.invalid/final",
+        responseStatusCode = 200,
+        responseBody = ByteArrayInputStream("ok".getBytes(StandardCharsets.UTF_8))
+      )
+      val textClient = JdkHttpTextClient(RoutingHttpClient(redirectHop, finalOk), _ => Right(()))
+      assert(textClient.getText("https://example.invalid/start") == Right("ok"))
+
+    test(
+      "DownloadArtifactFiles cleans up temp file when deleteAtExit throws and deregisters on discard"
+    ):
+      val dir   = tempDirectory("core-download-shutdown-race")
+      val files = DownloadArtifactFiles(
+        dir,
+        _ => throw IllegalStateException("Shutdown in progress"),
+        () => Instant.now()
+      )
+      val threw = scala.util.Try(files.create()).failed.toOption
+      assert(threw.exists(_.isInstanceOf[IllegalStateException]))
+      assert(Files.list(dir).iterator().asScala.isEmpty)
+
+      val before   = DownloadArtifactFiles.registeredExitDeletionCount
+      val realFile = Files.createTempFile(dir, "binstaller-download-", ".artifact")
+      DownloadArtifactFiles.exitDeletion(realFile)
+      assert(DownloadArtifactFiles.registeredExitDeletionCount == before + 1)
+      BinaryDownloadArtifact(
+        realFile,
+        UrlProvenance.direct("https://example.invalid/alpha"),
+        Sha256Digest.trusted("a" * 64),
+        0L
+      ).discard()
+      assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
+      assert(!Files.exists(realFile))
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()
@@ -568,7 +724,7 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
     BinaryDownloadProgressObserver.none
   ).left.map(_.message)
 
-private final class InterruptibleStalledInputStream extends InputStream:
+private class InterruptibleStalledInputStream extends InputStream:
   private val closed  = AtomicBoolean(false)
   private val reading = CountDownLatch(1)
 

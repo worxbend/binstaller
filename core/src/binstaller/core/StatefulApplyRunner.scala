@@ -23,12 +23,13 @@ private[core] object StatefulApplyRunner:
         stateFilePath = None
       )
     case Some(path) =>
+      val safePath = RenderSafety.display(path, prepared.plan.redactions)
       eventContext.emit(InstallerEvent.LogLine(
         None,
         RenderSafety.display(s"state file: $path", prepared.plan.redactions),
         _
       ))
-      eventContext.emit(InstallerEvent.StateLoading(path, _))
+      eventContext.emit(InstallerEvent.StateLoading(safePath, _))
       loadInitialState(path, options.resetState, prepared, stateStore) match
         case Left(error) => InstallerResult(
             Vector(RenderSafety.display(
@@ -106,21 +107,38 @@ private[core] object StatefulApplyRunner:
           .filter(tool => completedAndPresent(state, tool, fileSystem))
           .map(_.name)
           .toSet
-    val pendingTools = prepared.plan.tools.filterNot(tool => completed(tool.name))
-    val skippedTools = prepared.plan.tools.filter(tool => completed(tool.name))
+    val pendingTools  = prepared.plan.tools.filterNot(tool => completed(tool.name))
+    val skippedTools  = prepared.plan.tools.filter(tool => completed(tool.name))
+    val safeStatePath = RenderSafety.display(path.toString, prepared.plan.redactions)
     skippedTools.foreach: tool =>
       eventContext.emit(InstallerEvent.ToolSkipped(
         tool.name,
         "already completed in state",
-        Some(path.toString),
+        Some(safeStatePath),
         _
       ))
-    val skippedLines = skippedTools.map(tool => s"skipped ${tool.name}: already completed in state")
+    val skippedLines = skippedTools.map: tool =>
+      RenderSafety.display(
+        s"skipped ${tool.name}: already completed in state",
+        prepared.plan.redactions
+      )
     val skippedTransitions = skippedTools.map(
       VersionTransition.skipped(_, fileSystem, prepared.plan.redactions)
     )
-    val pendingPlan  = prepared.plan.copy(tools = pendingTools)
-    var currentState = state
+    val pendingPlan                              = prepared.plan.copy(tools = pendingTools)
+    var currentState                             = state
+    var stateDirty                               = options.resetState == ResetState.Enabled
+    val recordVerifiedSkip: ResolvedTool => Unit = tool =>
+      val alreadyCompleted = currentState.tools.find(_.name == tool.name).exists: saved =>
+        saved.status == ApplyStateToolStatus.Completed &&
+          saved.installDir.contains(tool.installDir)
+      if !alreadyCompleted then
+        val existingDownload = currentState.tools.find(_.name == tool.name).flatMap(_.download)
+        currentState = updateState(
+          currentState,
+          TerminalToolResult.Completed(tool.name, tool.installDir, existingDownload)
+        )
+        stateDirty = true
     val terminalObserver: TerminalToolResult => Either[String, Unit] = terminal =>
       eventContext.emit(InstallerEvent.ToolPhaseChanged(
         toolName(terminal),
@@ -128,6 +146,7 @@ private[core] object StatefulApplyRunner:
         _
       ))
       currentState = updateState(currentState, terminal)
+      stateDirty = false
       stateStore.save(path, currentState).left.map(error =>
         RenderSafety.display(ApplyStateError.render(error), prepared.plan.redactions)
       )
@@ -138,11 +157,23 @@ private[core] object StatefulApplyRunner:
       eventContext,
       options.applyParallelism,
       options.forceInstalled,
-      stateFilePath = Some(path.toString)
+      stateFilePath = Some(safeStatePath),
+      onVerifiedSkip = recordVerifiedSkip
     )
 
+    // Persist state when --reset-state was requested or when on-disk skips verified tools as
+    // already installed and no subsequent terminalObserver call saved the updated state.
+    val flushError =
+      if stateDirty && result.status == InstallerRunStatus.Succeeded then
+        stateStore.save(path, currentState).left.toOption.map: error =>
+          s"state write failed: ${RenderSafety.display(ApplyStateError.render(error), prepared.plan.redactions)}"
+      else None
+
+    val finalStatus = if flushError.isDefined then InstallerRunStatus.Failed else result.status
+
     result.copy(
-      lines = skippedLines ++ result.lines,
+      lines = skippedLines ++ result.lines ++ flushError.toVector,
+      status = finalStatus,
       skippedTools = skippedLines.size + result.skippedTools,
       versionTransitions = VersionTransition.orderByManifest(
         prepared.plan.tools,

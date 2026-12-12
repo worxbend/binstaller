@@ -13,14 +13,16 @@ final case class SensitiveValueRedactions private (values: Vector[String]):
   def redact(value: String): String = values.foldLeft(value): (current, secret) =>
     current.replace(secret, "<redacted>")
 
+  override def toString: String = s"SensitiveValueRedactions(${values.size} redacted)"
+
 /** Redaction policy constructors. */
 object SensitiveValueRedactions:
   /** Redaction policy that does not hide any values. */
   val empty: SensitiveValueRedactions = SensitiveValueRedactions(Vector.empty)
 
-  /** Build a redaction policy, sorting values longest-first for overlap safety. */
+  /** Build a redaction policy, filtering empties and sorting longest-first for overlap safety. */
   def apply(values: Vector[String]): SensitiveValueRedactions =
-    new SensitiveValueRedactions(values.sortBy(value => -value.length))
+    new SensitiveValueRedactions(values.filter(_.nonEmpty).distinct.sortBy(value => -value.length))
 
   /**
    * Derive sensitive values from environment-like variables by inspecting variable names.
@@ -36,7 +38,7 @@ object SensitiveValueRedactions:
       case (name, value) if isSensitiveName(name) && value.length >= 4 => value
     SensitiveValueRedactions(redactedValues.distinct)
 
-  private def isSensitiveName(name: String): Boolean =
+  private[core] def isSensitiveName(name: String): Boolean =
     val upper = name.toUpperCase(java.util.Locale.ROOT)
     Vector(
       "TOKEN",

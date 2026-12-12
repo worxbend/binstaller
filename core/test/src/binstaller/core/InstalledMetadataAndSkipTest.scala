@@ -563,3 +563,75 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(reinstallAfterSumSymlink.skippedTools == 0)
       assert(!Files.isSymbolicLink(liveSum))
       assert(Files.isRegularFile(liveSum, LinkOption.NOFOLLOW_LINKS))
+
+    test("streaming checksum reader round-trips checksum files larger than 1 MiB"):
+      val tempRoot   = tempDirectory("meta-large-checksum")
+      val installDir = Files.createDirectory(tempRoot.resolve("zig"))
+      val artifact   = Sha256Digest.trusted("a" * 64)
+      val entryHash  = Sha256Digest.trusted("b" * 64)
+      // 12,000 entries * ~100 bytes each ≈ 1.2 MiB (> previous 1 MiB cap)
+      val entries = (0 until 12_000).map: idx =>
+        InstalledFileChecksum(f"lib/std/module/submodule/file_$idx%06d.zig", entryHash)
+      .toVector
+      val rendered = InstalledMetadata.renderChecksumFile(artifact, entries)
+      assert(rendered.getBytes(StandardCharsets.UTF_8).length > 1024 * 1024)
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.versionFileName),
+        InstalledMetadata.renderVersionFile("0.15.2")
+      )
+      Files.writeString(installDir.resolve(InstalledMetadata.checksumFileName), rendered)
+
+      val loaded = InstalledMetadata.read(installDir).getOrElse(abort("expected >1 MiB metadata"))
+      assert(loaded.version == "0.15.2")
+      assert(loaded.artifactSha256 == artifact)
+      assert(loaded.fileChecksums.size == 12_000)
+
+    test(
+      "installed verification rejects symlinked installDir, symlinked executables, and uncovered executables"
+    ):
+      val tempRoot  = tempDirectory("meta-symlink-coverage")
+      val realDir   = Files.createDirectory(tempRoot.resolve("real-alpha"))
+      val binDir    = Files.createDirectory(realDir.resolve("bin"))
+      val execFile  = Files.writeString(binDir.resolve("alpha"), "real-binary")
+      val extraFile = Files.writeString(binDir.resolve("extra"), "extra-file")
+      val artifact  = Sha256Digest.trusted("a" * 64)
+      assert(InstalledMetadata.writeToStagingDir(realDir, "1.0.0", artifact).isRight)
+
+      // 1) Symlinked installDir itself is refused by InstalledMetadata.read/readVersion/verifyChecksums.
+      val symDir = tempRoot.resolve("sym-alpha")
+      Files.createSymbolicLink(symDir, realDir)
+      assert(InstalledMetadata.readVersion(symDir).isEmpty)
+      assert(InstalledMetadata.read(symDir).isEmpty)
+      val realMeta = InstalledMetadata.read(realDir).getOrElse(abort("expected real metadata"))
+      assert(!InstalledMetadata.verifyChecksums(symDir, realMeta))
+
+      // 2) Symlinked executable is rejected by InstallFileSystem.isRegularFile & verifyExecutablesUnder.
+      val outsideBin = Files.writeString(tempRoot.resolve("outside-bin"), "outside")
+      Files.delete(execFile)
+      Files.createSymbolicLink(execFile, outsideBin)
+      assert(!InstallFileSystem.nio.isRegularFile(execFile))
+      val tool = directTool(realDir)
+      assert(InstalledToolProbe.verifyExecutablesUnder(tool, realDir, InstallFileSystem.nio).isLeft)
+
+      // 3) Restoring real executable but omitting it from .binstaller-checksum fails pre-download skip.
+      Files.delete(execFile)
+      Files.writeString(execFile, "real-binary")
+      val onlyExtraChecksum = InstalledMetadata.renderChecksumFile(
+        artifact,
+        Vector(InstalledFileChecksum(
+          "bin/extra",
+          Sha256Digest.trusted(sha256(Files.readAllBytes(extraFile)))
+        ))
+      )
+      Files.writeString(realDir.resolve(InstalledMetadata.checksumFileName), onlyExtraChecksum)
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
+
+    test("Sha256.digestStream supports custom limit-exceeded messages"):
+      val res = Sha256.digestStream(
+        java.io.ByteArrayInputStream("12345".getBytes(StandardCharsets.UTF_8)),
+        maxBytes = 4L,
+        onLimitExceeded =
+          (actual, limit) => s"installed file size $actual exceeds max allowed $limit bytes"
+      )
+      assert(res == Left("installed file size 5 exceeds max allowed 4 bytes"))
