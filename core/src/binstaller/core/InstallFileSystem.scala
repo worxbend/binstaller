@@ -2,6 +2,7 @@ package binstaller.core
 
 import binstaller.config.Diagnostics
 import binstaller.config.ExecutableMode
+import binstaller.config.Sha256Digest
 
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
@@ -134,6 +135,32 @@ trait InstallFileSystem:
    * may safely invoke this more than once during failure and cancellation cleanup.
    */
   def discardStaged(stagedInstall: StagedInstall): Unit
+
+  /** Write `.binstaller-version` and `.binstaller-checksum` into a staged install tree. */
+  def writeInstalledMetadata(
+      stagedInstall: StagedInstall,
+      version: String,
+      artifactSha256: Sha256Digest
+  ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] = InstalledMetadata
+    .writeToStagingDir(stagedInstall.stagingDir, version, artifactSha256)
+    .left
+    .map(InstallFileSystemError.StagingFailed.apply)
+
+  /** Read installed version and checksum metadata from `installDir`, if valid. */
+  def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+    InstalledMetadata.read(installDir)
+
+  /** Read the installed version marker from `installDir`, if valid. */
+  def readInstalledVersion(installDir: Path): Option[String] =
+    InstalledMetadata.readVersion(installDir)
+
+  /** Verify every file recorded in `metadata` under `installDir` matches its SHA-256 digest. */
+  def verifyInstalledChecksums(installDir: Path, metadata: InstalledMetadata): Boolean =
+    InstalledMetadata.verifyChecksums(installDir, metadata)
+
+  /** Whether either metadata filename exists (including as a symlink) under `installDir`. */
+  def hasInstalledMetadata(installDir: Path): Boolean =
+    InstalledMetadata.hasAnyMetadataFile(installDir)
 
 /** Filesystem boundary constructors. */
 object InstallFileSystem:

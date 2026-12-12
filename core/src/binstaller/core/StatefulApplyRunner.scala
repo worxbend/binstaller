@@ -18,7 +18,9 @@ private[core] object StatefulApplyRunner:
         options.verboseOutput,
         _ => Right(()),
         eventContext,
-        options.applyParallelism
+        options.applyParallelism,
+        options.forceInstalled,
+        stateFilePath = None
       )
     case Some(path) =>
       eventContext.emit(InstallerEvent.LogLine(
@@ -98,9 +100,12 @@ private[core] object StatefulApplyRunner:
     // The installer already owns the filesystem it installs through; taking a second one as a
     // parameter meant two names for the same collaborator with nothing keeping them in agreement.
     val fileSystem = installer.fileSystem
-    val completed = prepared.plan.tools.filter(tool => completedAndPresent(state, tool, fileSystem))
-      .map(_.name)
-      .toSet
+    val completed  = options.forceInstalled match
+      case ForceInstalled.Enabled  => Set.empty[ToolName]
+      case ForceInstalled.Disabled => prepared.plan.tools
+          .filter(tool => completedAndPresent(state, tool, fileSystem))
+          .map(_.name)
+          .toSet
     val pendingTools = prepared.plan.tools.filterNot(tool => completed(tool.name))
     val skippedTools = prepared.plan.tools.filter(tool => completed(tool.name))
     skippedTools.foreach: tool =>
@@ -128,10 +133,15 @@ private[core] object StatefulApplyRunner:
       options.verboseOutput,
       terminalObserver,
       eventContext,
-      options.applyParallelism
+      options.applyParallelism,
+      options.forceInstalled,
+      stateFilePath = Some(path.toString)
     )
 
-    result.copy(lines = skippedLines ++ result.lines, skippedTools = skippedLines.size)
+    result.copy(
+      lines = skippedLines ++ result.lines,
+      skippedTools = skippedLines.size + result.skippedTools
+    )
 
   /**
    * Whether a tool recorded as completed is still actually installed.
@@ -153,38 +163,9 @@ private[core] object StatefulApplyRunner:
         // The manifest fingerprint does not move when a version resolver starts returning a new
         // release, but the resolved URL does. A row without a recorded download keeps skipping.
         saved.download.forall(_.initialUrl == tool.download.url) &&
-        tool.executables.forall(executable =>
-          installedFileExists(tool, executable.path, fileSystem)
-        ) &&
-        tool.symlinks.forall(symlink => installedSymlinkMatches(tool, symlink, fileSystem))
-
-  private def installedFileExists(
-      tool: ResolvedTool,
-      relative: String,
-      fileSystem: InstallFileSystem
-  ): Boolean =
-    SafePaths.resolveInside(Path.of(tool.installDir), relative).exists(fileSystem.isRegularFile)
-
-  private def installedSymlinkMatches(
-      tool: ResolvedTool,
-      symlink: ResolvedSymlink,
-      fileSystem: InstallFileSystem
-  ): Boolean =
-    val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
-    // A link that apply would refuse to create cannot be in place, so a `Left` never matches.
-    val expectedEnds =
-      for
-        path   <- SymlinkPaths.linkPath(installRoot, symlink.path, symlink.privilege)
-        target <- SymlinkPaths.target(installRoot, symlink.target)
-      yield path -> target
-    expectedEnds.exists: (path, expected) =>
-      // A path that is not a symlink and one whose target cannot be read both yield None, which is
-      // the same "does not match" answer the explicit guard plus Try(...).getOrElse(false) gave.
-      fileSystem.symlinkTarget(path).exists: actualRaw =>
-        val actual =
-          if actualRaw.isAbsolute then actualRaw.normalize()
-          else Option(path.getParent).getOrElse(installRoot).resolve(actualRaw).normalize()
-        actual == expected
+        InstalledToolProbe.executablesPresent(tool, fileSystem) &&
+        InstalledToolProbe.symlinksMatch(tool, fileSystem) &&
+        InstalledToolProbe.metadataConsistentIfPresent(tool, fileSystem)
 
   private def updateState(state: ApplyState, result: TerminalToolResult): ApplyState =
     val updatedTool = result match

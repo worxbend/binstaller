@@ -18,6 +18,15 @@ object VerboseOutput:
   /** Convert a boolean CLI flag into [[VerboseOutput]]. */
   def fromFlag(value: Boolean): VerboseOutput = if value then Enabled else Disabled
 
+/** Whether apply should bypass already-installed skip checks and reinstall every selected tool. */
+enum ForceInstalled:
+  case Enabled, Disabled
+
+/** Helpers for converting CLI flags into force-installed policy. */
+object ForceInstalled:
+  /** Convert a boolean CLI flag into [[ForceInstalled]]. */
+  def fromFlag(value: Boolean): ForceInstalled = if value then Enabled else Disabled
+
 /** Runtime options specific to the `lock` command. */
 final case class LockOptions(outputPath: String)
 
@@ -40,7 +49,8 @@ final case class InstallerOptions(
     selection: ToolSelection = ToolSelection.all,
     lockPath: String = LockOptions.defaultOutputPath,
     lockedApply: LockedApplyMode = LockedApplyMode.Disabled,
-    applyParallelism: ApplyParallelism = ApplyParallelism.default
+    applyParallelism: ApplyParallelism = ApplyParallelism.default,
+    forceInstalled: ForceInstalled = ForceInstalled.Disabled
 )
 
 /**

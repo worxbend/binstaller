@@ -18,8 +18,13 @@ import scala.jdk.CollectionConverters.*
 private[core] final case class ObservedInstallResults(
     lines: Vector[String],
     results: Vector[TerminalToolResult],
+    skippedTools: Int,
     persistenceError: Option[String]
 )
+
+private[core] enum PreparedArtifact:
+  case Staged(stagedInstall: StagedInstall, provenance: UrlProvenance)
+  case Skipped(reason: String)
 
 private[core] enum PreparedToolResult:
 
@@ -27,6 +32,12 @@ private[core] enum PreparedToolResult:
       tool: ResolvedTool,
       stagedInstall: StagedInstall,
       download: UrlProvenance,
+      verboseLines: Vector[String]
+  )
+
+  case Skipped(
+      tool: ResolvedTool,
+      reason: String,
       verboseLines: Vector[String]
   )
 
@@ -68,21 +79,32 @@ final class DirectBinaryInstaller(
       verboseOutput: VerboseOutput,
       terminalObserver: TerminalToolResult => Either[String, Unit],
       eventContext: InstallerEventContext,
-      applyParallelism: ApplyParallelism = ApplyParallelism.default
+      applyParallelism: ApplyParallelism = ApplyParallelism.default,
+      forceInstalled: ForceInstalled = ForceInstalled.Disabled,
+      stateFilePath: Option[String] = None
   ): InstallerResult = preflight(plan) match
     case Some(error) =>
       InstallerResult(Vector(ApplyPreflightError.render(error)), InstallerRunStatus.Failed)
     case None =>
+      val (alreadyInstalled, toInstall) = partitionPreDownloadSkips(plan.tools, forceInstalled)
+      val preSkippedLines               = emitPreDownloadSkips(
+        alreadyInstalled,
+        plan.redactions,
+        stateFilePath,
+        eventContext
+      )
       val observed = installTools(
         plan.policy,
-        plan.tools,
+        toInstall,
         plan.redactions,
         verboseOutput,
         terminalObserver,
         eventContext,
-        applyParallelism
+        applyParallelism,
+        forceInstalled,
+        stateFilePath
       )
-      val lines = observed.lines ++
+      val lines = preSkippedLines ++ observed.lines ++
         observed.persistenceError.map(message => s"state write failed: $message").toVector
       val status =
         if observed.results.exists(_.isInstanceOf[TerminalToolResult.Failed]) ||
@@ -94,11 +116,33 @@ final class DirectBinaryInstaller(
         lines,
         status,
         terminalResults = observed.results,
+        skippedTools = alreadyInstalled.size + observed.skippedTools,
         // Rendered with the same redactions used to build `lines`, so these texts are the very
         // strings that appear there -- a renderer can match on them rather than parse them.
         renderedTerminalLines =
           observed.results.map(TerminalToolResult.renderedLine(_, plan.redactions))
       )
+
+  private def partitionPreDownloadSkips(
+      tools: Vector[ResolvedTool],
+      forceInstalled: ForceInstalled
+  ): (Vector[ResolvedTool], Vector[ResolvedTool]) = forceInstalled match
+    case ForceInstalled.Enabled  => (Vector.empty, tools)
+    case ForceInstalled.Disabled =>
+      tools.partition(tool => InstalledToolProbe.isPreDownloadUpToDate(tool, fileSystem))
+
+  private def emitPreDownloadSkips(
+      skipped: Vector[ResolvedTool],
+      redactions: SensitiveValueRedactions,
+      stateFilePath: Option[String],
+      eventContext: InstallerEventContext
+  ): Vector[String] = skipped.map: tool =>
+    val reason = RenderSafety.display(alreadyInstalledReason(tool), redactions)
+    eventContext.emit(InstallerEvent.ToolSkipped(tool.name, reason, stateFilePath, _))
+    RenderSafety.display(s"skipped ${tool.name}: $reason", redactions)
+
+  private def alreadyInstalledReason(tool: ResolvedTool): String =
+    s"already installed (${ResolvedVersion.render(tool.version)}, checksum unchanged)"
 
   private def preflight(plan: ResolvedPlan): Option[ApplyPreflightError] = plan.tools
     .find(_.symlinks.exists(_.privilege == SymlinkPrivilege.Sudo))
@@ -114,9 +158,11 @@ final class DirectBinaryInstaller(
       verboseOutput: VerboseOutput,
       terminalObserver: TerminalToolResult => Either[String, Unit],
       eventContext: InstallerEventContext,
-      applyParallelism: ApplyParallelism
+      applyParallelism: ApplyParallelism,
+      forceInstalled: ForceInstalled,
+      stateFilePath: Option[String]
   ): ObservedInstallResults =
-    if tools.isEmpty then ObservedInstallResults(Vector.empty, Vector.empty, None)
+    if tools.isEmpty then ObservedInstallResults(Vector.empty, Vector.empty, 0, None)
     else
       val ownedStages = ConcurrentLinkedQueue[StagedInstall]()
       try supervised:
@@ -130,6 +176,7 @@ final class DirectBinaryInstaller(
                 redactions,
                 verboseOutput,
                 serializedEvents,
+                forceInstalled,
                 staged => {
                   val _ = ownedStages.add(staged)
                 }
@@ -141,7 +188,8 @@ final class DirectBinaryInstaller(
             preparedResults,
             redactions,
             terminalObserver,
-            serializedEvents
+            serializedEvents,
+            stateFilePath
           )
       finally
         // Supervision has joined every preparation task before cleanup, including cancellation
@@ -229,7 +277,9 @@ final class DirectBinaryInstaller(
       eventContext: InstallerEventContext,
       redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, TerminalToolResult.Completed] =
-    prepareDownloadedBinaryOrArchive(tool, eventContext, redactions).flatMap:
+    downloadAndVerify(tool, eventContext, redactions): artifact =>
+      stageAndPrepare(tool, artifact, eventContext, _ => ()).map(_ -> artifact.provenance)
+    .flatMap:
       case (staged, provenance) =>
         try completePreparedTool(policy, tool, staged, provenance, eventContext)
         finally discardOwnedStage(staged)
@@ -239,6 +289,7 @@ final class DirectBinaryInstaller(
       redactions: SensitiveValueRedactions,
       verboseOutput: VerboseOutput,
       eventContext: InstallerEventContext,
+      forceInstalled: ForceInstalled,
       ownStage: StagedInstall => Unit
   ): PreparedToolResult =
     val verbose = verboseLines(tool, verboseOutput, redactions)
@@ -249,9 +300,17 @@ final class DirectBinaryInstaller(
         eventContext.emit(InstallerEvent.LogLine(Some(tool.name), line, _))
       )
       eventContext.emit(InstallerEvent.ToolStarted(tool.name, InstallerPhase.Downloading, _))
-      prepareDownloadedBinaryOrArchive(tool, eventContext, redactions, ownStage) match
-        case Right((stagedInstall, provenance)) =>
+      prepareDownloadedBinaryOrArchive(
+        tool,
+        eventContext,
+        redactions,
+        forceInstalled,
+        ownStage
+      ) match
+        case Right(PreparedArtifact.Staged(stagedInstall, provenance)) =>
           PreparedToolResult.Ready(tool, stagedInstall, provenance, verbose)
+        case Right(PreparedArtifact.Skipped(reason)) =>
+          PreparedToolResult.Skipped(tool, reason, verbose)
         case Left(error) => PreparedToolResult.Failed(tool.name, error, verbose)
     catch
       case scala.util.control.NonFatal(error) =>
@@ -266,28 +325,69 @@ final class DirectBinaryInstaller(
       tool: ResolvedTool,
       eventContext: InstallerEventContext,
       redactions: SensitiveValueRedactions,
-      ownStage: StagedInstall => Unit = _ => ()
-  ): Either[ToolInstallError, (StagedInstall, UrlProvenance)] = download(
-    tool,
-    eventContext,
-    redactions
-  ).flatMap: artifact =>
+      forceInstalled: ForceInstalled,
+      ownStage: StagedInstall => Unit
+  ): Either[ToolInstallError, PreparedArtifact] = downloadAndVerify(tool, eventContext, redactions):
+    artifact =>
+      if shouldSkipPostDownload(tool, artifact.sha256, forceInstalled) then
+        Right(PreparedArtifact.Skipped(
+          RenderSafety.display(alreadyInstalledReason(tool), redactions)
+        ))
+      else
+        stageAndPrepare(tool, artifact, eventContext, ownStage)
+          .map(staged => PreparedArtifact.Staged(staged, artifact.provenance))
+
+  private def downloadAndVerify[A](
+      tool: ResolvedTool,
+      eventContext: InstallerEventContext,
+      redactions: SensitiveValueRedactions
+  )(onVerified: BinaryDownloadArtifact => Either[ToolInstallError, A])
+      : Either[ToolInstallError, A] = download(tool, eventContext, redactions).flatMap: artifact =>
     // The downloaded temp file must be deleted on every exit, including a throw out of staging or
     // out of an event observer. prepareTool deliberately catches NonFatal and turns such a throw
     // into a Failed result, so without `finally` the throw would skip the discard and silently
     // leave behind a file of up to the download size cap.
     try
-      for
-        // Integrity is checked before staging/replacement so a bad artifact cannot overwrite a
-        // previously working install.
-        _ <- withPhase(tool, InstallerPhase.VerifyingChecksum, eventContext)(
-          verifyChecksum(tool, artifact.sha256)
-        )
-        staged <- withPhase(tool, InstallerPhase.Staging, eventContext)(stage(tool, artifact.path))
-        _ = ownStage(staged)
-        _ <- prepareStagedInstall(tool, staged, eventContext)
-      yield staged -> artifact.provenance
+      // Integrity is checked before staging/replacement so a bad artifact cannot overwrite a
+      // previously working install.
+      withPhase(tool, InstallerPhase.VerifyingChecksum, eventContext)(
+        verifyChecksum(tool, artifact.sha256)
+      ).flatMap(_ => onVerified(artifact))
     finally artifact.discard()
+
+  private def shouldSkipPostDownload(
+      tool: ResolvedTool,
+      artifactSha256: Sha256Digest,
+      forceInstalled: ForceInstalled
+  ): Boolean = forceInstalled == ForceInstalled.Disabled &&
+    tool.version.isInstanceOf[ResolvedVersion.DynamicLatestUrl] &&
+    tool.download.checksum.isEmpty &&
+    InstalledToolProbe.isPostDownloadUpToDate(tool, artifactSha256, fileSystem)
+
+  private def stageAndPrepare(
+      tool: ResolvedTool,
+      artifact: BinaryDownloadArtifact,
+      eventContext: InstallerEventContext,
+      ownStage: StagedInstall => Unit
+  ): Either[ToolInstallError, StagedInstall] =
+    for
+      staged <- withPhase(tool, InstallerPhase.Staging, eventContext)(stage(tool, artifact.path))
+      _ = ownStage(staged)
+      _ <- prepareStagedInstall(tool, staged, eventContext)
+      _ <- writeMetadata(tool, staged, artifact.sha256)
+    yield staged
+
+  private def writeMetadata(
+      tool: ResolvedTool,
+      stagedInstall: StagedInstall,
+      artifactSha256: Sha256Digest
+  ): Either[ToolInstallError, Unit] = fileSystem
+    .writeInstalledMetadata(stagedInstall, ResolvedVersion.render(tool.version), artifactSha256)
+    .map(_ => ())
+    .left
+    .map: error =>
+      discardOwnedStage(stagedInstall)
+      ToolInstallError.StagingFailed(tool.name, error.message)
 
   private def prepareStagedInstall(
       tool: ResolvedTool,
@@ -315,9 +415,10 @@ final class DirectBinaryInstaller(
       preparedResults: Vector[PreparedToolResult],
       redactions: SensitiveValueRedactions,
       terminalObserver: TerminalToolResult => Either[String, Unit],
-      eventContext: InstallerEventContext
+      eventContext: InstallerEventContext,
+      stateFilePath: Option[String]
   ): ObservedInstallResults =
-    val initial = ObservedInstallResults(Vector.empty, Vector.empty, None)
+    val initial = ObservedInstallResults(Vector.empty, Vector.empty, 0, None)
     preparedResults.foldLeft(initial): (observed, prepared) =>
       if observed.persistenceError.nonEmpty ||
         stoppedAfterFailure(policy, observed.results)
@@ -325,13 +426,29 @@ final class DirectBinaryInstaller(
         discardPrepared(prepared)
         observed
       else
-        appendFinalizedResult(
-          observed,
-          finalizePrepared(policy, prepared, eventContext),
-          redactions,
-          terminalObserver,
-          eventContext
-        )
+        prepared match
+          case PreparedToolResult.Skipped(tool, reason, verbose) =>
+            eventContext.emit(InstallerEvent.ToolSkipped(tool.name, reason, stateFilePath, _))
+            val skippedLine = RenderSafety.display(s"skipped ${tool.name}: $reason", redactions)
+            observed.copy(
+              lines = observed.lines ++ verbose :+ skippedLine,
+              skippedTools = observed.skippedTools + 1
+            )
+          case PreparedToolResult.Failed(_, error, verbose) => appendFinalizedResult(
+              observed,
+              verbose -> Left(error),
+              redactions,
+              terminalObserver,
+              eventContext
+            )
+          case PreparedToolResult.Ready(tool, stagedInstall, download, verbose) =>
+            appendFinalizedResult(
+              observed,
+              verbose -> completePreparedTool(policy, tool, stagedInstall, download, eventContext),
+              redactions,
+              terminalObserver,
+              eventContext
+            )
 
   private def stoppedAfterFailure(
       policy: ResolvedPolicy,
@@ -341,16 +458,8 @@ final class DirectBinaryInstaller(
 
   private def discardPrepared(prepared: PreparedToolResult): Unit = prepared match
     case PreparedToolResult.Ready(_, stagedInstall, _, _) => discardOwnedStage(stagedInstall)
+    case PreparedToolResult.Skipped(_, _, _)              => ()
     case PreparedToolResult.Failed(_, _, _)               => ()
-
-  private def finalizePrepared(
-      policy: ResolvedPolicy,
-      prepared: PreparedToolResult,
-      eventContext: InstallerEventContext
-  ): (Vector[String], Either[ToolInstallError, TerminalToolResult.Completed]) = prepared match
-    case PreparedToolResult.Failed(_, error, verbose)                     => verbose -> Left(error)
-    case PreparedToolResult.Ready(tool, stagedInstall, download, verbose) => verbose ->
-        completePreparedTool(policy, tool, stagedInstall, download, eventContext)
 
   private def completePreparedTool(
       policy: ResolvedPolicy,
@@ -501,30 +610,11 @@ final class DirectBinaryInstaller(
   ): Either[ToolInstallError, Unit] = fileSystem.replaceInstall(stagedInstall).left.map: error =>
     ToolInstallError.ReplacementFailed(tool.name, error.message)
 
-  /**
-   * Fails on the first declared executable that is not a regular file under `root`.
-   *
-   * One rule, two roots: the staging tree before the install is swapped in, and the final install
-   * directory afterwards. Previously each root had its own copy of the rule plus its own path
-   * resolver, so a change to what counts as a valid executable had to be made in four places.
-   *
-   * `.iterator` keeps the scan lazy, so it stops at the first failure rather than stat-ing every
-   * remaining path.
-   */
   private def verifyExecutablesUnder(
       tool: ResolvedTool,
       root: Path
-  ): Either[ToolInstallError, Unit] = tool.executables.iterator
-    .map: executable =>
-      SafePaths
-        .resolveInside(root, executable.path)
-        .left.map(message => ToolInstallError.StagingFailed(tool.name, message))
-        .flatMap: path =>
-          if fileSystem.isRegularFile(path) then Right(())
-          else Left(ToolInstallError.MissingExecutable(tool.name, executable.path))
-    .collectFirst:
-      case Left(error) => error
-    .toLeft(())
+  ): Either[ToolInstallError, Unit] =
+    InstalledToolProbe.verifyExecutablesUnder(tool, root, fileSystem)
 
 object DirectBinaryInstaller:
 
