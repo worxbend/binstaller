@@ -28,8 +28,9 @@ private[core] object SymlinkInstaller:
       fileSystem: InstallPathProbe & LocalSymlinkPort,
       redactions: SensitiveValueRedactions
   ):
-    private val installRoot: Path = Path.of(tool.installDir).toAbsolutePath.normalize()
-    private val seenLinkPaths     = mutable.HashSet.empty[Path]
+    private val installRoot: Path   = Path.of(tool.installDir).toAbsolutePath.normalize()
+    private val seenLinkPaths       = mutable.HashSet.empty[Path]
+    private val seenStrictAncestors = mutable.HashSet.empty[Path]
 
     private val collisionIndex = SymlinkPaths.collisionIndex(
       installRoot,
@@ -96,10 +97,32 @@ private[core] object SymlinkInstaller:
             target.toString,
             s"duplicate symlink path '$path'"
           ))
-        case None => collisionIndex
+        case None if hasNestedSymlinkConflict(normalizedPath) =>
+          Left(ToolInstallError.SymlinkFailed(
+            tool.name,
+            path.toString,
+            target.toString,
+            s"symlink path '$path' collides with another declared symlink path"
+          ))
+        case None =>
+          recordStrictAncestors(normalizedPath)
+          collisionIndex
             .installCollision(normalizedPath)
             .map(ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, _))
             .toLeft(())
+
+    private def hasNestedSymlinkConflict(normalizedPath: Path): Boolean =
+      seenStrictAncestors.contains(normalizedPath) ||
+        Iterator
+          .iterate(normalizedPath.getParent)(_.getParent)
+          .takeWhile(_ != null)
+          .exists(seenLinkPaths.contains)
+
+    private def recordStrictAncestors(normalizedPath: Path): Unit =
+      var ancestor = normalizedPath.getParent
+      while ancestor != null do
+        val _ = seenStrictAncestors.add(ancestor)
+        ancestor = ancestor.getParent
 
     private def rejectExistingDirectory(path: Path, target: Path): Either[ToolInstallError, Unit] =
       if fileSystem.isDirectory(path) then

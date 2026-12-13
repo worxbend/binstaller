@@ -1007,6 +1007,82 @@ object ConfigModuleTest extends TestSuite:
       assert(errors.exists(_.path == "spec.plan[0].when.os.family"))
       assert(errors.exists(_.path == "spec.plan[0].when.architecture"))
 
+    test(
+      "BinaryDistributionProfile.validated rejects null fields, collections, and blank required strings"
+    ):
+      val base = exampleProfile
+      // Top-level null apiVersion/kind/metadata/spec never throw NPE or return Right.
+      val nullTop = BinaryDistributionProfile.validated(null, null, null, null)
+      assert(nullTop.left.exists(errs =>
+        Vector("apiVersion", "kind", "metadata", "spec").forall(p => errs.exists(_.path == p))
+      ))
+
+      val nullApiAndKind = BinaryDistributionProfile.validated(null, null, base.metadata, base.spec)
+      assert(nullApiAndKind.left.exists(errs =>
+        errs.exists(_.path == "apiVersion") && errs.exists(_.path == "kind")
+      ))
+
+      // Null nested collections and blocks.
+      val badMeta = base.metadata.copy(labels = null, annotations = null)
+      val badSpec = base.spec.copy(
+        policy = null,
+        vars = null,
+        versions = null,
+        plan = null
+      )
+      val nullNested = BinaryDistributionProfile.validated(
+        base.apiVersion,
+        base.kind,
+        badMeta,
+        badSpec
+      )
+      assert(nullNested.left.exists(errs =>
+        Vector(
+          "metadata.labels",
+          "metadata.annotations",
+          "spec.policy",
+          "spec.vars",
+          "spec.versions",
+          "spec.plan"
+        ).forall(p => errs.exists(_.path == p))
+      ))
+
+      // Blank required strings and null elements inside plan entries.
+      val firstEntry = base.spec.plan.head
+      val blankEntry = firstEntry.copy(
+        spec = firstEntry.spec.copy(
+          versionRef = "  ",
+          installDir = "",
+          createDirectories = Vector(null),
+          download = firstEntry.spec.download.copy(url = " ", filename = ""),
+          executables = Vector(ExecutableSpec("  ", None)),
+          symlinks = Vector(SymlinkSpec("", " ", null))
+        )
+      )
+      val blankResult = BinaryDistributionProfile.validated(
+        base.apiVersion,
+        base.kind,
+        base.metadata,
+        base.spec.copy(
+          policy = base.spec.policy.copy(appsDir = "   "),
+          plan = Vector(blankEntry)
+        )
+      )
+      assert(blankResult.left.exists(errs =>
+        Vector(
+          "spec.policy.appsDir",
+          "spec.plan[0].spec.versionRef",
+          "spec.plan[0].spec.installDir",
+          "spec.plan[0].spec.createDirectories[0]",
+          "spec.plan[0].spec.download.url",
+          "spec.plan[0].spec.download.filename",
+          "spec.plan[0].spec.executables[0].path",
+          "spec.plan[0].spec.symlinks[0].path",
+          "spec.plan[0].spec.symlinks[0].target",
+          "spec.plan[0].spec.symlinks[0].sudo"
+        ).forall(p => errs.exists(_.path == p))
+      ))
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

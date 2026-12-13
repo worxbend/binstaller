@@ -7,6 +7,7 @@ import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.net.http.HttpClient
 import java.time.Duration
+import java.util.Objects
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -46,9 +47,10 @@ object HttpTextClient:
     JdkHttpTextClient.lazyClient(() => client)
 
   /** Use a JDK text client backed by an owned `HttpClient` closed after `use`. */
-  def useJdk[A](use: HttpTextClient => A): A = Using.resource(LazyManagedHttpClient()):
-    managedClient =>
-      use(JdkHttpTextClient.lazyClient(() => managedClient.acquire()))
+  def useJdk[A](use: HttpTextClient => A): A =
+    val validUse = Objects.requireNonNull(use, "use must not be null")
+    Using.resource(LazyManagedHttpClient()): managedClient =>
+      validUse(JdkHttpTextClient.lazyClient(() => managedClient.acquire()))
 
 private[core] final class JdkHttpTextClient private (
     clientProvider: () => HttpClient,
@@ -62,44 +64,40 @@ private[core] final class JdkHttpTextClient private (
 
   def getTextWithProvenance(
       url: String
-  ): Either[HttpTextError, HttpTextResponse] = RuntimeHttpClient.withSuccessfulStream(
-    clientProvider,
-    url,
-    hostGuard,
-    (message, provenance) => HttpTextError(url, message, provenance)
-  ): result =>
+  ): Either[HttpTextError, HttpTextResponse] =
     if bodyTimeout == null then
-      RuntimeHttpBody.closeAfterFailure(result.response.body())
-      Left(HttpTextError(
-        url,
-        "text response body timeout must not be null",
-        Some(result.provenance)
-      ))
+      Left(HttpTextError(url, "text response body timeout must not be null", None))
     else
-      RuntimeHttpBody.readBoundedWithDeadline(
-        result.response,
-        maxResponseBytes,
-        bodyTimeout,
-        onOversized = _ =>
-          HttpTextError(
+      RuntimeHttpClient.withSuccessfulStream(
+        clientProvider,
+        url,
+        hostGuard,
+        (message, provenance) => HttpTextError(url, message, provenance)
+      ): result =>
+        RuntimeHttpBody.readBoundedWithDeadline(
+          result.response,
+          maxResponseBytes,
+          bodyTimeout,
+          onOversized = _ =>
+            HttpTextError(
+              url,
+              s"text response exceeds max allowed $maxResponseBytes bytes",
+              Some(result.provenance)
+            ),
+          onTimeout = HttpTextError(
             url,
-            s"text response exceeds max allowed $maxResponseBytes bytes",
+            s"text response body timed out after ${RuntimeHttpBody.formatTimeout(bodyTimeout)}",
             Some(result.provenance)
           ),
-        onTimeout = HttpTextError(
-          url,
-          s"text response body timed out after ${RuntimeHttpBody.formatTimeout(bodyTimeout)}",
-          Some(result.provenance)
-        ),
-        onFailure = error =>
-          HttpTextError(url, Diagnostics.describe(error), Some(result.provenance))
-      ): (input, declaredLength) =>
-        val initialCapacity = declaredLength
-          .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
-          .getOrElse(defaultInitialBufBytes)
-        readBounded(input, maxResponseBytes, initialCapacity)
-          .map(text => HttpTextResponse(text, result.provenance))
-          .left.map(message => HttpTextError(url, message, Some(result.provenance)))
+          onFailure = error =>
+            HttpTextError(url, Diagnostics.describe(error), Some(result.provenance))
+        ): (input, declaredLength) =>
+          val initialCapacity = declaredLength
+            .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
+            .getOrElse(defaultInitialBufBytes)
+          readBounded(input, maxResponseBytes, initialCapacity)
+            .map(text => HttpTextResponse(text, result.provenance))
+            .left.map(message => HttpTextError(url, message, Some(result.provenance)))
 
   private def readBounded(
       input: InputStream,
@@ -109,8 +107,12 @@ private[core] final class JdkHttpTextClient private (
     val output = ByteArrayOutputStream(initialCapacity)
     val buffer = Array.ofDim[Byte](8192)
     var total  = 0L
-    var count  = input.read(buffer)
+    if Thread.currentThread().isInterrupted then
+      throw new InterruptedException("text response read interrupted")
+    var count = input.read(buffer)
     while count != -1 do
+      if Thread.currentThread().isInterrupted then
+        throw new InterruptedException("text response read interrupted")
       total += count
       if total > maxBytes then
         throw IllegalArgumentException(s"text response exceeds max allowed $maxBytes bytes")

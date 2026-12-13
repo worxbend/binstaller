@@ -20,14 +20,17 @@ object HttpsUrl:
    * Parse and validate an HTTPS URL, rejecting non-HTTPS schemes, empty hosts, userinfo, and
    * private, local, link-local, multicast, or metadata targets.
    */
-  def fromString(value: String): Either[String, HttpsUrl] = Try(URI.create(value)).toEither
-    .left.map(error => s"invalid URL: ${Diagnostics.describe(error)}")
-    .flatMap:
-      case uri if !Option(uri.getScheme).exists(_.equalsIgnoreCase("https")) =>
-        Left("URL must use https")
-      case uri if Option(uri.getHost).forall(_.isEmpty) => Left("URL must include a host")
-      case uri if uri.getUserInfo != null => Left("URL must not include user information")
-      case uri => NetworkTargetGuard.validate(uri.getHost).map(_ => HttpsUrl(value, uri))
+  def fromString(value: String): Either[String, HttpsUrl] =
+    if value == null then Left("URL must not be null")
+    else
+      Try(URI.create(value)).toEither
+        .left.map(error => s"invalid URL: ${Diagnostics.describe(error)}")
+        .flatMap:
+          case uri if !Option(uri.getScheme).exists(_.equalsIgnoreCase("https")) =>
+            Left("URL must use https")
+          case uri if Option(uri.getHost).forall(_.isEmpty) => Left("URL must include a host")
+          case uri if uri.getUserInfo != null => Left("URL must not include user information")
+          case uri => NetworkTargetGuard.validate(uri.getHost).map(_ => HttpsUrl(value, uri))
 
 private[core] object NetworkTargetGuard:
 

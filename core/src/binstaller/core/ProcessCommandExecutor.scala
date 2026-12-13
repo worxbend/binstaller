@@ -128,9 +128,9 @@ private[core] final class ProcessCommandExecutor(
             val output  = collectOutput(outcome, pipes, abort)
             outcomeToResult(outcome, output)
           finally
-            // Always signal pipe readers, kill the process tree, and close pipes BEFORE
-            // `unsupervised` exits and joins stdout/stderr forks.
-            val _ = drainDeadlineNanos.compareAndSet(None, Some(System.nanoTime()))
+            // Always collapse any active post-exit drain deadline, kill the process tree, and close
+            // pipes BEFORE `unsupervised` exits and joins stdout/stderr forks.
+            drainDeadlineNanos.set(Some(System.nanoTime()))
             destroyProcessTree(process)
             closeStreamsQuietly(process)
       finally
@@ -222,6 +222,8 @@ private[core] final class ProcessCommandExecutor(
     s"command timed out after ${RuntimeHttpBody.formatTimeout(timeout)}"
 
   private def runWithPositiveTimeout(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+    if Thread.currentThread().isInterrupted then
+      throw new InterruptedException("command execution interrupted")
     val startNanos   = System.nanoTime()
     val timeoutNanos = RuntimeHttpBody.clampPositiveNanos(timeout)
     val process      = startProcess(spec)
@@ -246,13 +248,16 @@ private[core] final class ProcessCommandExecutor(
     val descendants = Try:
       Using.resource(handle.descendants())(_.iterator().asScala.toVector)
     .getOrElse(Vector.empty)
-    descendants.reverseIterator.foreach: descendant =>
-      val _ = Try(descendant.destroyForcibly())
-    val _ = Try(handle.destroyForcibly())
-    if process.isAlive then
-      try
-        val _ = process.waitFor(reapTimeoutMillis, TimeUnit.MILLISECONDS)
-      catch case _: InterruptedException => Thread.currentThread().interrupt()
+    if process.isAlive || descendants.nonEmpty then
+      descendants.reverseIterator.foreach: descendant =>
+        val _ = Try(descendant.destroyForcibly())
+      val _ = Try(handle.destroyForcibly())
+      if process.isAlive then
+        val wasInterrupted = Thread.interrupted()
+        try
+          val _ = process.waitFor(reapTimeoutMillis, TimeUnit.MILLISECONDS)
+        catch case _: InterruptedException => Thread.currentThread().interrupt()
+        finally if wasInterrupted then Thread.currentThread().interrupt()
 
   private def closeStreamsQuietly(process: Process): Unit =
     val _ = Try(process.getOutputStream.close())

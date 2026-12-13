@@ -193,9 +193,10 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       createDirectories: Vector[String],
       archiveDirectoryPaths: Vector[String]
   ): ResolvedValue[Vector[ResolvedSymlink]] =
-    val seenLinkPaths  = mutable.HashSet.empty[Path]
-    val installRoot    = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
-    val collisionIndex = installRoot.map(
+    val seenLinkPaths       = mutable.HashMap.empty[Path, String]
+    val seenStrictAncestors = mutable.HashMap.empty[Path, String]
+    val installRoot         = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
+    val collisionIndex      = installRoot.map(
       SymlinkPaths.collisionIndex(
         _,
         executablePaths,
@@ -237,11 +238,24 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
         val resolvedSymlink =
           ResolvedSymlink(interpolatedPath.value, interpolatedTarget.value, symlink.privilege)
         linkResult.foreach: normalizedLink =>
-          if !seenLinkPaths.add(normalizedLink) then
+          val nestedConflict = findNestedSymlinkConflict(
+            normalizedLink,
+            seenLinkPaths,
+            seenStrictAncestors
+          )
+          if seenLinkPaths.contains(normalizedLink) then
             acc.recordErrors(Vector(ValidationError(
               pathPath,
               s"duplicate symlink path '${resolvedSymlink.path}'"
             )))
+          else
+            nestedConflict.foreach: existingRaw =>
+              acc.recordErrors(Vector(ValidationError(
+                pathPath,
+                s"symlink path '${resolvedSymlink.path}' must not collide with symlink path '$existingRaw'"
+              )))
+            val _ = seenLinkPaths.put(normalizedLink, resolvedSymlink.path)
+            recordStrictAncestors(normalizedLink, resolvedSymlink.path, seenStrictAncestors)
           // Comparing the ends means anything only once each end resolved on its own.
           val distinctErrors = targetResult.fold(
             _ => Vector.empty,
@@ -255,6 +269,27 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
               .foreach(message => acc.recordErrors(Vector(ValidationError(pathPath, message))))
         acc.result(resolvedSymlink)
     ResolvedValue.sequence(resolved)
+
+  private def findNestedSymlinkConflict(
+      normalizedLink: Path,
+      seenLinkPaths: mutable.HashMap[Path, String],
+      seenStrictAncestors: mutable.HashMap[Path, String]
+  ): Option[String] =
+    val parentConflict = Iterator
+      .iterate(normalizedLink.getParent)(_.getParent)
+      .takeWhile(_ != null)
+      .collectFirst(Function.unlift(seenLinkPaths.get))
+    parentConflict.orElse(seenStrictAncestors.get(normalizedLink))
+
+  private def recordStrictAncestors(
+      normalizedLink: Path,
+      rawPath: String,
+      seenStrictAncestors: mutable.HashMap[Path, String]
+  ): Unit =
+    var ancestor = normalizedLink.getParent
+    while ancestor != null do
+      val _ = seenStrictAncestors.getOrElseUpdate(ancestor, rawPath)
+      ancestor = ancestor.getParent
 
   private def resolveStringVector(
       values: Vector[String],

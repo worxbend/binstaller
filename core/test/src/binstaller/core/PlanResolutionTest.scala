@@ -1088,3 +1088,173 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
         e.path == "spec.plan[0].spec.symlinks[2].path" &&
           e.message.contains("must not overwrite declared executable")
       ))
+
+    test(
+      "RemoteArtifactResolver isolates NonFatal HttpTextClient throws and memoizes failures across tools"
+    ):
+      val versionUrl     = "https://example.invalid/version.txt"
+      val checksumUrl    = "https://example.invalid/SHA256SUMS"
+      val calls          = scala.collection.mutable.HashMap.empty[String, Int]
+      val throwingClient = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          val _ = calls.updateWith(url)(prev => Some(prev.getOrElse(0) + 1))
+          throw new java.io.IOException(s"connection reset for $url")
+
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: throwing-http
+                    |spec:
+                    |  policy:
+                    |    appsDir: /home/test/.apps
+                    |  vars: {}
+                    |  versions:
+                    |    v:
+                    |      resolver:
+                    |        type: http-text
+                    |        url: $versionUrl
+                    |  plan:
+                    |    - name: alpha
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: v
+                    |        installDir: /home/test/.apps/alpha
+                    |        download:
+                    |          url: https://example.invalid/alpha-$${version}
+                    |          filename: alpha.bin
+                    |          checksum:
+                    |            algorithm: sha256
+                    |            discover:
+                    |              type: sha256sum
+                    |              url: $checksumUrl
+                    |        executables:
+                    |          - path: bin/alpha
+                    |    - name: beta
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: v
+                    |        installDir: /home/test/.apps/beta
+                    |        download:
+                    |          url: https://example.invalid/beta-$${version}
+                    |          filename: beta.bin
+                    |          checksum:
+                    |            algorithm: sha256
+                    |            discover:
+                    |              type: sha256sum
+                    |              url: $checksumUrl
+                    |        executables:
+                    |          - path: bin/beta
+                    |""".stripMargin
+      val profile = ConfigModule.loadString(yaml) match
+        case Right(p) => p
+        case Left(e)  => abort(s"unexpected config error: $e")
+      val result = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+        throwingClient
+      )
+      result match
+        case Left(ResolvePlanError.ValidationFailed(errors)) =>
+          assert(errors.exists(e =>
+            e.path == "spec.versions.v.resolver.url" && e.message.contains("connection reset")
+          ))
+          assert(errors.exists(e =>
+            e.path == "spec.plan[0].spec.download.checksum.discover.url" &&
+              e.message.contains("connection reset")
+          ))
+          assert(errors.exists(e =>
+            e.path == "spec.plan[1].spec.download.checksum.discover.url" &&
+              e.message.contains("connection reset")
+          ))
+          assert(calls.get(versionUrl) == Some(1))
+          assert(calls.get(checksumUrl) == Some(1))
+        case other => abort(s"expected ValidationFailed, got $other")
+
+    test(
+      "PlanResolver rejects cross-tool symlink overwrite of sibling/bystander installDirs and duplicate or nested symlinks"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: cross-tool-symlinks
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowSudoSymlinks: true
+                   |    allowMissingChecksums: true
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |    beta: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/alpha
+                   |          filename: alpha
+                   |        executables:
+                   |          - path: bin/alpha
+                   |        symlinks:
+                   |          - path: /home/test/.apps/beta/bin/beta
+                   |            target: bin/alpha
+                   |            sudo: true
+                   |          - path: /usr/local/bin/shared
+                   |            target: bin/alpha
+                   |            sudo: true
+                   |          - path: alias
+                   |            target: bin/alpha
+                   |          - path: alias/sub
+                   |            target: bin/alpha
+                   |    - name: beta
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: beta
+                   |        installDir: /home/test/.apps/beta
+                   |        download:
+                   |          url: https://example.invalid/beta
+                   |          filename: beta
+                   |        executables:
+                   |          - path: bin/beta
+                   |        symlinks:
+                   |          - path: /usr/local/bin/shared
+                   |            target: bin/beta
+                   |            sudo: true
+                   |          - path: /usr/local/bin/shared/nested
+                   |            target: bin/beta
+                   |            sudo: true
+                   |""".stripMargin
+      val errors = resolveErrors(yaml)
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[0].path" &&
+          e.message.contains("must not target tool 'beta' installDir")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[3].path" &&
+          e.message.contains("must not collide with symlink path 'alias'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[1].spec.symlinks[0].path" &&
+          e.message.contains("collides with symlink from tool 'alpha'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[1].spec.symlinks[1].path" &&
+          e.message.contains("collides with symlink from tool 'alpha'")
+      ))
+
+      // Bystander protection: even with --only alpha, targeting deselected beta's installDir is rejected.
+      val profile   = ConfigModule.loadString(yaml).toOption.get
+      val onlyAlpha = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+        FakeHttpTextClient(""),
+        ToolSelection(only = Vector("alpha"), skip = Vector.empty)
+      )
+      assert(onlyAlpha match
+        case Left(ResolvePlanError.ValidationFailed(errs)) => errs.exists(e =>
+            e.path == "spec.plan[0].spec.symlinks[0].path" &&
+              e.message.contains("must not target tool 'beta' installDir")
+          )
+        case other => abort(s"expected bystander conflict, got $other"))

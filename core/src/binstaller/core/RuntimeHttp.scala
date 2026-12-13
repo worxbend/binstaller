@@ -28,7 +28,8 @@ import scala.util.control.NonFatal
  * retained installer cannot silently leak a post-scope client.
  */
 private[core] final class LazyManagedHttpClient(
-    create: () => HttpClient = () => RuntimeHttpClient.create()
+    create: () => HttpClient = () => RuntimeHttpClient.create(),
+    closeGraceTimeout: Duration = LazyManagedHttpClient.defaultCloseGraceTimeout
 ) extends AutoCloseable:
 
   private enum State:
@@ -60,7 +61,22 @@ private[core] final class LazyManagedHttpClient(
         case State.Uninitialized | State.Closed => None
       state = State.Closed
       existing
-    toClose.foreach(_.close())
+    toClose.foreach(closeBounded)
+
+  // JDK 21 HttpClient.close() loops awaitTermination(Duration.ofDays(1)) indefinitely; bound
+  // graceful teardown and force shutdownNow() if a remote peer stalls or the thread is interrupted.
+  private def closeBounded(client: HttpClient): Unit =
+    client.shutdown()
+    val terminated =
+      try client.awaitTermination(closeGraceTimeout)
+      catch
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          false
+    if !terminated then client.shutdownNow()
+
+private[core] object LazyManagedHttpClient:
+  val defaultCloseGraceTimeout: Duration = Duration.ofSeconds(5)
 
 private[core] object RuntimeHttpClient:
   val requestTimeout: Duration = Duration.ofSeconds(30)
@@ -183,9 +199,10 @@ private[core] object RuntimeHttpClient:
       val leftNanos  = remainingNanos()
       if leftNanos <= 0L then Left(timeoutMessage -> provenance)
       else
-        val responseOrError = hostGuard(current.getHost).flatMap(_ =>
-          sendRequest(client(), current, Duration.ofNanos(leftNanos))
-        )
+        val responseOrError = hostGuard(current.getHost).flatMap: _ =>
+          val postGuardNanos = remainingNanos()
+          if postGuardNanos <= 0L then Left(timeoutMessage)
+          else sendRequest(client(), current, Duration.ofNanos(postGuardNanos))
         responseOrError match
           case Left(message)   => Left(message -> provenance)
           case Right(response) =>

@@ -106,14 +106,26 @@ final case class CommandSpec(
 ):
 
   override def toString: String =
-    val safeArgv = argv.map(RenderSafety.terminalLine(_)).mkString("Vector(", ", ", ")")
-    val safeCwd  = RenderSafety.terminalLine(cwd.toString)
-    val safeEnv  = env.toVector
-      .sortBy((name, _) => name)
-      .map((name, value) =>
-        s"${RenderSafety.terminalLine(name)} -> ${RenderSafety.envValue(name, value)}"
-      )
-      .mkString("Map(", ", ", ")")
+    val effectiveInput                = if input == null then CommandInput.Empty else input
+    def redact(value: String): String =
+      if value == null then "<null>"
+      else RenderSafety.terminalLine(effectiveInput.redact(value))
+    val safeArgv =
+      if argv == null then "null"
+      else argv.map(redact).mkString("Vector(", ", ", ")")
+    val safeCwd = if cwd == null then "null" else redact(cwd.toString)
+    val safeEnv =
+      if env == null then "null"
+      else
+        env.toVector
+          .sortBy((name, _) => Option(name).getOrElse(""))
+          .map: (name, value) =>
+            val safeName = redact(name)
+            val safeVal  =
+              if name == null then "<redacted>"
+              else RenderSafety.envValue(name, effectiveInput.redact(value))
+            s"$safeName -> $safeVal"
+          .mkString("Map(", ", ", ")")
     s"CommandSpec(argv=$safeArgv, cwd=$safeCwd, env=$safeEnv, input=$input)"
 
 /** Captured stdout and stderr from a bounded process execution. */
@@ -135,11 +147,17 @@ final case class CommandExecutionError(
 ):
 
   override def toString: String =
-    val safeMessage = RenderSafety.terminalLine(spec.input.redact(message))
-    val safeStdout  = RenderSafety.terminalLine(spec.input.redact(output.stdout))
-    val safeStderr  = RenderSafety.terminalLine(spec.input.redact(output.stderr))
+    val effectiveInput =
+      if spec == null || spec.input == null then CommandInput.Empty else spec.input
+    val safeMessage = RenderSafety.terminalLine(effectiveInput.redact(message))
+    val safeOutput  =
+      if output == null then "null"
+      else
+        val safeStdout = RenderSafety.terminalLine(effectiveInput.redact(output.stdout))
+        val safeStderr = RenderSafety.terminalLine(effectiveInput.redact(output.stderr))
+        s"CommandOutput(stdout=$safeStdout, stderr=$safeStderr)"
     s"CommandExecutionError(spec=$spec, message=$safeMessage, exitCode=$exitCode, " +
-      s"output=CommandOutput(stdout=$safeStdout, stderr=$safeStderr))"
+      s"output=$safeOutput)"
 
 /** Boundary for process executions used to create sudo symlinks. */
 trait CommandExecutor:

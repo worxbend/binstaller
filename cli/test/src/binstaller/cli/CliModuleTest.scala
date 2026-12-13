@@ -1024,6 +1024,21 @@ object CliModuleTest extends TestSuite:
       assert(joinedPlain.contains("    • d: 1.0.0 -> 1.0.0 (skipped)"))
       assert(joinedPlain.contains("    • e: 1.0.0?[31m -> 2.0.0 next (failed)"))
 
+    test("CliModule.commandLine and CliModule.run fail fast on null arguments"):
+      val out = java.io.PrintWriter(java.io.StringWriter())
+      val err = java.io.PrintWriter(java.io.StringWriter())
+      val svc = RecordingInstallerService()
+      def assertNpeContains(fragment: String)(thunk: => Any): Unit =
+        val ex = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(ex.getMessage).exists(_.contains(fragment)))
+      assertNpeContains("service")(CliModule.commandLine(null, out, err))
+      assertNpeContains("out")(CliModule.commandLine(svc, null, err))
+      assertNpeContains("err")(CliModule.commandLine(svc, out, null))
+      assertNpeContains("args")(CliModule.run(null))
+      assertNpeContains("args")(CliModule.run(null, out, err))
+      assertNpeContains("out")(CliModule.run(Vector.empty, null, err))
+      assertNpeContains("err")(CliModule.run(Vector.empty, out, null))
+
     test("apply writes an in-place progress row with terminal auto-wrap off"):
       // A row wider than the terminal would otherwise wrap, and `\r` only returns to the start of
       // the last physical line, so every update would leave a stale line behind.

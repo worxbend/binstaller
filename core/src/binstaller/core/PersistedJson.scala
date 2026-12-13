@@ -21,6 +21,7 @@ import scala.util.Success
 import scala.util.Try
 import scala.util.Using
 import scala.util.control.NonFatal
+import upickle.default.ReadWriter
 import upickle.default.Reader
 import upickle.default.read
 
@@ -60,8 +61,11 @@ private[core] object PersistedJson:
             .newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
-          val text = decoder.decode(ByteBuffer.wrap(bytes)).toString
-          Right(Some(read[A](text)))
+          val text    = decoder.decode(ByteBuffer.wrap(bytes)).toString
+          val decoded = read[A](text)
+          if decoded == null then
+            Left(PersistedJsonReadError.DecodeFailed("expected JSON object, found null"))
+          else Right(Some(decoded))
     match
       case Success(result)                 => result
       case Failure(_: NoSuchFileException) => Right(None)
@@ -92,6 +96,34 @@ private[core] object PersistedJson:
       finally
         ownedTemp.foreach: p =>
           val _ = Try(Files.deleteIfExists(p))
+
+  /**
+   * Wrap a uPickle `ReadWriter` so JSON `null` aborts decoding instead of bypassing `bimap` or
+   * producing `null` for required domain values, and run `validate` on every non-null decoded value
+   * to reject `null` in required non-`Option` fields or collection elements.
+   *
+   * uPickle's `OptionReader` intercepts `visitNull` to return `None` before delegating to the inner
+   * `Reader`, so optional fields keep their existing JSON `null` compatibility.
+   */
+  def strictReadWriter[A](base: ReadWriter[A], label: String)(
+      validate: A => Unit
+  ): ReadWriter[A] =
+    val validatedReader: Reader[A] = base.map: value =>
+      if value == null then throw upickle.core.Abort(s"expected $label, found null")
+      validate(value)
+      value
+    val nonNullReader: Reader[A] = new Reader.Delegate[Any, A](validatedReader):
+      override def visitNull(index: Int): A =
+        throw upickle.core.Abort(s"expected $label, found null")
+    ReadWriter.join(using nonNullReader, base)
+
+  def requireField(value: AnyRef, fieldName: String): Unit =
+    if value == null then throw upickle.core.Abort(s"field '$fieldName' must not be null")
+
+  def requireVectorElements[A <: AnyRef](values: Vector[A], fieldName: String): Unit =
+    requireField(values, fieldName)
+    if values.exists(_ == null) then
+      throw upickle.core.Abort(s"field '$fieldName' must not contain null elements")
 
   private def uniqueTemporaryPath(parent: Path, target: Path): Path =
     val fileName = Option(target.getFileName).fold("file")(_.toString)

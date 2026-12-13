@@ -1525,3 +1525,172 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(!errText.contains("\u001b"))
       assert(!errText.contains("\u202e"))
       assert(!errText.contains("\n"))
+
+    test(
+      "ApplyStateStore rejects JSON null for root document, required fields, value types, and array elements"
+    ):
+      val tempRoot = tempDirectory("core-state-json-nulls")
+      val store    = ApplyStateStore.nio(tempRoot)
+
+      val malformedPayloads = Vector(
+        "null",
+        """{"schemaVersion":1,"profileName":null,"manifestFingerprint":"fp","tools":[]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":null,"tools":[]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":null}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[null]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":null,"status":"completed","installDir":null,"message":null}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":null,"installDir":null,"message":null}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":null,"message":null,"download":{"initialUrl":null,"finalUrl":"https://a","redirects":[]}}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":null,"message":null,"download":{"initialUrl":"https://a","finalUrl":"https://a","redirects":null}}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":null,"message":null,"download":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[null]}}]}"""
+      )
+      malformedPayloads.zipWithIndex.foreach: (json, idx) =>
+        val path = tempRoot.resolve(s"bad-$idx.state.json")
+        Files.writeString(path, json)
+        assert(store.load(path) match
+          case Left(_: ApplyStateError.DecodeFailed) => true
+          case other => abort(s"expected DecodeFailed for payload $idx ($json), got $other"))
+
+      // Optional fields with explicit JSON null still decode cleanly to None.
+      val validOptionalNulls = tempRoot.resolve("valid-opt-nulls.state.json")
+      Files.writeString(
+        validOptionalNulls,
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":null,"message":null,"download":null}]}"""
+      )
+      assert(store.load(validOptionalNulls) == Right(Some(ApplyState(
+        schemaVersion = 1,
+        profileName = "p",
+        manifestFingerprint = "fp",
+        tools = Vector(ApplyStateTool(
+          name = toolName("alpha"),
+          status = ApplyStateToolStatus.Completed,
+          installDir = None,
+          message = None,
+          download = None
+        ))
+      ))))
+
+    test(
+      "InstallerEventContext.emit isolates observer failures without swallowing event construction bugs"
+    ):
+      val observerCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+      val ctx           = InstallerEventContext.start: _ =>
+        val _ = observerCalls.incrementAndGet()
+      val thrown = assertThrows[IllegalStateException]:
+        ctx.emit(_ => throw new IllegalStateException("core event builder defect"))
+      assert(thrown.getMessage == "core event builder defect")
+      assert(observerCalls.get() == 0)
+
+    test(
+      "fail-fast parallel cancellation emits onDownloadCancelled only for genuinely in-flight sibling downloads"
+    ):
+      val tempRoot        = tempDirectory("core-cancelled-downloads-exact")
+      val betaFinishedDl  = java.util.concurrent.CountDownLatch(1)
+      val gammaInFlight   = java.util.concurrent.CountDownLatch(1)
+      val deltaStarted    = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val cancelledTools  = java.util.concurrent.ConcurrentLinkedQueue[binstaller.config.ToolName]()
+      val failedDownloads = java.util.concurrent.ConcurrentLinkedQueue[binstaller.config.ToolName]()
+      val finishedDownloads =
+        java.util.concurrent.ConcurrentLinkedQueue[binstaller.config.ToolName]()
+
+      def mkArtifact(url: String, bytes: Array[Byte]): BinaryDownloadArtifact =
+        val file = Files.createTempFile(tempRoot, "dl-", ".bin")
+        Files.write(file, bytes)
+        BinaryDownloadArtifact(
+          file,
+          UrlProvenance.direct(url),
+          binstaller.config.Sha256Digest.trusted(sha256(bytes)),
+          bytes.length.toLong
+        )
+
+      def mkTool(name: String): ResolvedTool = directTool(tempRoot.resolve(s"apps/$name")).copy(
+        name = toolName(name),
+        download = ResolvedDownload(s"https://example.invalid/$name", name, None, None),
+        executables = Vector(ResolvedExecutable(s"bin/$name", None))
+      )
+
+      val alpha = mkTool("alpha")
+      val beta  = mkTool("beta")
+      val gamma = mkTool("gamma")
+      val delta = mkTool("delta")
+
+      val downloadClient = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          if url.endsWith("/alpha") then
+            // Wait until beta finished downloading and gamma is actively downloading before failing.
+            assert(betaFinishedDl.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assert(gammaInFlight.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            Left(BinaryDownloadError(url, "alpha download failed"))
+          else if url.endsWith("/beta") then
+            val bytes = "beta-bin".getBytes(StandardCharsets.UTF_8)
+            progressObserver.onProgress(BinaryDownloadProgress.Started(
+              url,
+              Some(bytes.length.toLong)
+            ))
+            progressObserver.onProgress(BinaryDownloadProgress.Finished(
+              url,
+              bytes.length.toLong,
+              Some(bytes.length.toLong)
+            ))
+            val artifact = mkArtifact(url, bytes)
+            betaFinishedDl.countDown()
+            Right(artifact)
+          else if url.endsWith("/gamma") then
+            progressObserver.onProgress(BinaryDownloadProgress.Started(url, None))
+            gammaInFlight.countDown()
+            Thread.sleep(30_000L)
+            Right(mkArtifact(url, "gamma-bin".getBytes(StandardCharsets.UTF_8)))
+          else
+            deltaStarted.set(true)
+            Right(mkArtifact(url, "delta-bin".getBytes(StandardCharsets.UTF_8)))
+
+      val observer = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit = event match
+          case InstallerEvent.DownloadProgress(
+                name,
+                _,
+                _,
+                _,
+                DownloadProgressStatus.Finished,
+                _,
+                _
+              ) => val _ = finishedDownloads.add(name)
+          case _ => ()
+        override def onDownloadFailed(
+            name: binstaller.config.ToolName,
+            url: String,
+            reason: String
+        ): Unit =
+          val _ = failedDownloads.add(name)
+        override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+          val _ = cancelledTools.add(name)
+
+      val policy = ResolvedPolicy(
+        appsDir = tempRoot.resolve("apps").toString,
+        stateFile = None,
+        allowSudoSymlinks = binstaller.config.PolicyOverride.Disabled,
+        continueOnError = binstaller.config.PolicyOverride.Disabled,
+        mode = binstaller.config.PolicyMode.Developer,
+        allowDynamicLatestUrls = PolicyAllowance.Allowed,
+        allowMissingChecksums = PolicyAllowance.Allowed
+      )
+      val installer = DirectBinaryInstaller(downloadClient, InstallFileSystem.nio)
+      val plan      = ResolvedPlan(policy, Vector(alpha, beta, gamma, delta))
+      val result    = installer.installPlanWithContext(
+        plan,
+        ApplyRunContext(
+          policy = policy,
+          redactions = plan.redactions,
+          eventContext = InstallerEventContext.start(observer),
+          applyParallelism = parallelism(3)
+        )
+      )
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(!deltaStarted.get())
+      assert(failedDownloads.asScala.toVector == Vector(toolName("alpha")))
+      assert(finishedDownloads.asScala.toVector == Vector(toolName("beta")))
+      // Only gamma was genuinely in-flight; alpha failed, beta finished, delta never started.
+      assert(cancelledTools.asScala.toVector == Vector(toolName("gamma")))

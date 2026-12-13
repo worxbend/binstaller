@@ -9,22 +9,28 @@ import binstaller.core.LockOptions
 import picocli.CommandLine
 
 import java.io.PrintWriter
+import java.util.Objects
 import java.util.concurrent.Callable
 
 /** Picocli-backed command boundary for the `binstaller` process. */
 object CliModule:
 
   /** Run the CLI with process stdout/stderr. */
-  def run(args: Vector[String]): Int = run(
-    args,
-    PrintWriter(System.out, true),
-    PrintWriter(System.err, true),
-    CliOutputStyle.forProcessOutput
-  )
+  def run(args: Vector[String]): Int =
+    val validArgs = Objects.requireNonNull(args, "args must not be null")
+    run(
+      validArgs,
+      PrintWriter(System.out, true),
+      PrintWriter(System.err, true),
+      CliOutputStyle.forProcessOutput
+    )
 
   /** Run the CLI with injectable writers for tests or alternate launchers. */
   def run(args: Vector[String], out: PrintWriter, err: PrintWriter): Int =
-    run(args, out, err, CliOutputStyle.Plain)
+    val validArgs = Objects.requireNonNull(args, "args must not be null")
+    val validOut  = Objects.requireNonNull(out, "out must not be null")
+    val validErr  = Objects.requireNonNull(err, "err must not be null")
+    run(validArgs, validOut, validErr, CliOutputStyle.Plain)
 
   private[cli] def run(
       args: Vector[String],
@@ -67,23 +73,34 @@ object CliModule:
       err: PrintWriter,
       outputStyle: CliOutputStyle
   ): CommandLine =
-    val root        = BinstallerCommand(out)
-    val commandLine = newCommandLine(root, out, err)
+    val validService = Objects.requireNonNull(service, "service must not be null")
+    val validOut     = Objects.requireNonNull(out, "out must not be null")
+    val validErr     = Objects.requireNonNull(err, "err must not be null")
+    val root         = BinstallerCommand(validOut)
+    val commandLine  = newCommandLine(root, validOut, validErr)
     commandLine.addSubcommand(
       "plan",
-      newCommandLine(PlanCommand(root, service, out, err), out, err)
+      newCommandLine(PlanCommand(root, validService, validOut, validErr), validOut, validErr)
     )
     commandLine.addSubcommand(
       "apply",
-      newCommandLine(ApplyCommand(root, service, out, err, outputStyle), out, err)
+      newCommandLine(
+        ApplyCommand(root, validService, validOut, validErr, outputStyle),
+        validOut,
+        validErr
+      )
     )
     commandLine.addSubcommand(
       "versions",
-      newCommandLine(VersionsCommand(root, service, out, err, outputStyle), out, err)
+      newCommandLine(
+        VersionsCommand(root, validService, validOut, validErr, outputStyle),
+        validOut,
+        validErr
+      )
     )
     commandLine.addSubcommand(
       "lock",
-      newCommandLine(LockCommand(root, service, out, err), out, err)
+      newCommandLine(LockCommand(root, validService, validOut, validErr), validOut, validErr)
     )
     RootHelpLogo.install(commandLine, outputStyle)
     // Left alone, picocli styles help and usage errors by its own terminal detection, which

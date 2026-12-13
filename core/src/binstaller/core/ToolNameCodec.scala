@@ -16,11 +16,14 @@ import upickle.default.*
  */
 private[core] object ToolNameCodec:
 
-  given ReadWriter[ToolName] = readwriter[String].bimap[ToolName](
-    _.value,
-    value =>
-      ToolName.fromString(value).fold(
-        message => throw upickle.core.Abort(s"invalid tool name '$value': $message"),
-        identity
-      )
-  )
+  given ReadWriter[ToolName] = PersistedJson.strictReadWriter(
+    readwriter[String].bimap[ToolName](
+      _.value,
+      value =>
+        ToolName.fromString(value).fold(
+          message => throw upickle.core.Abort(s"invalid tool name '$value': $message"),
+          identity
+        )
+    ),
+    "tool name"
+  )(_ => ())

@@ -936,3 +936,38 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
           scala.util.Try(Files.readString(pidFile).trim.toLong).toOption.foreach: pid =>
             ProcessHandle.of(pid).ifPresent: handle =>
               val _ = handle.destroyForcibly()
+
+    test(
+      "ProcessCommandExecutor refuses spawning when already interrupted and collapses drain deadline on abnormal exit"
+    ):
+      val tempRoot   = tempDirectory("core-proc-interrupted-pre-spawn")
+      val markerFile = tempRoot.resolve("spawned.marker")
+      val executor   = CommandExecutor.processWithTimeout(java.time.Duration.ofSeconds(10))
+
+      // 1) Pre-interrupted thread must throw InterruptedException without spawning child.
+      Thread.currentThread().interrupt()
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = executor.run(CommandSpec(
+            Vector("/bin/sh", "-c", s"touch '${markerFile.toAbsolutePath}'"),
+            tempRoot,
+            CommandEnvironment.baseline
+          ))
+      finally
+        val _ = Thread.interrupted()
+      assert(!Files.exists(markerFile))
+
+      // 2) Destroyed secret triggers abnormal exit during joinRedactedOutput; inner finally must
+      // collapse the 2s post-exit drain deadline immediately rather than waiting 2s.
+      val destroyedSecret = SecretText.fromString("ephemeral-secret")
+      destroyedSecret.destroy()
+      val start = System.nanoTime()
+      val res   = executor.run(CommandSpec(
+        Vector("/bin/sh", "-c", "sleep 0.01"),
+        tempRoot,
+        CommandEnvironment.baseline,
+        CommandInput.SecretLine(destroyedSecret)
+      ))
+      val elapsedMillis = java.time.Duration.ofNanos(System.nanoTime() - start).toMillis
+      assert(res.isLeft)
+      assert(elapsedMillis < 1500L)

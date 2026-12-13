@@ -27,12 +27,12 @@ private[core] object SymlinkPaths:
       installDir: Path,
       path: String,
       privilege: SymlinkPrivilege
-  ): Either[String, Path] = privilege match
-    case SymlinkPrivilege.User => SafePaths.resolveInside(installDir, path)
-    case SymlinkPrivilege.Sudo => PathSyntaxRules.validate(path).left.map(_.message).flatMap: _ =>
-        if path.endsWith("/") then Left("must not end with '/'")
-        else
-          Try(Path.of(path)).toEither
+  ): Either[String, Path] = PathSyntaxRules.validate(path).left.map(_.message).flatMap: _ =>
+    if path.endsWith("/") then Left("must not end with '/'")
+    else
+      privilege match
+        case SymlinkPrivilege.User => SafePaths.resolveInside(installDir, path)
+        case SymlinkPrivilege.Sudo => Try(Path.of(path)).toEither
             .left.map(error => s"is invalid: ${Diagnostics.describe(error)}")
             .flatMap: destination =>
               // A privileged write must name its destination outright. A relative one would depend

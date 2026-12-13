@@ -130,10 +130,11 @@ private[core] object InstalledToolProbe:
       fileSystem: InstallPathProbe & InstalledMetadataPort,
       metadataVerification: MetadataVerification
   ): Boolean =
-    val metadataOk = metadataVerification match
-      case MetadataVerification.Required  => metadataConsistent(tool, fileSystem)
-      case MetadataVerification.IfPresent => metadataConsistentIfPresent(tool, fileSystem)
-    artifactsAndLinksPresent(tool, fileSystem) && metadataOk
+    val requirePresent = metadataVerification match
+      case MetadataVerification.Required  => true
+      case MetadataVerification.IfPresent => false
+    artifactsAndLinksPresent(tool, fileSystem) &&
+    verifyMetadata(tool, fileSystem, requirePresent = requirePresent)
 
   /**
    * Whether on-disk metadata exists and agrees with `tool` under a non-symlink `installDir`.
@@ -144,13 +145,7 @@ private[core] object InstalledToolProbe:
   def metadataConsistent(
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort
-  ): Boolean =
-    val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
-    !fileSystem.isSymbolicLink(installDir) &&
-    fileSystem.hasInstalledMetadata(installDir) &&
-    metadataMatches(tool, installDir, ResolvedVersion.render(tool.version), fileSystem)(
-      configuredChecksumMatches(tool, _)
-    )
+  ): Boolean = verifyMetadata(tool, fileSystem, requirePresent = true)
 
   /**
    * Whether on-disk metadata agrees with `tool` when any metadata file is present.
@@ -163,10 +158,16 @@ private[core] object InstalledToolProbe:
   def metadataConsistentIfPresent(
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort
+  ): Boolean = verifyMetadata(tool, fileSystem, requirePresent = false)
+
+  private def verifyMetadata(
+      tool: ResolvedTool,
+      fileSystem: InstallPathProbe & InstalledMetadataPort,
+      requirePresent: Boolean
   ): Boolean =
     val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
     if fileSystem.isSymbolicLink(installDir) then false
-    else if !fileSystem.hasInstalledMetadata(installDir) then true
+    else if !fileSystem.hasInstalledMetadata(installDir) then !requirePresent
     else
       metadataMatches(tool, installDir, ResolvedVersion.render(tool.version), fileSystem)(
         configuredChecksumMatches(tool, _)

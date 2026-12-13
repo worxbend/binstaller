@@ -7,6 +7,7 @@ import binstaller.config.ValidationError
 import binstaller.config.VersionResolverKind
 import binstaller.config.VersionSource
 
+import java.util.Objects
 import scala.collection.immutable.VectorMap
 
 /** Resolver for converting typed manifests into executable plans. */
@@ -17,10 +18,17 @@ object PlanResolver:
       profile: BinaryDistributionProfile,
       options: ResolutionOptions,
       httpTextClient: HttpTextClient
-  ): Either[ResolvePlanError.ValidationFailed, ResolvedPlan] = validated(
-    ResolutionBuilder(profile, options, httpTextClient)
-      .resolve(ToolSelector.hostEntries(profile.spec.plan, options.hostPlatform), Vector.empty)
-  )
+  ): Either[ResolvePlanError.ValidationFailed, ResolvedPlan] =
+    val validProfile    = Objects.requireNonNull(profile, "profile must not be null")
+    val validOptions    = Objects.requireNonNull(options, "options must not be null")
+    val validHttpClient = Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
+    validated(
+      ResolutionBuilder(validProfile, validOptions, validHttpClient)
+        .resolve(
+          ToolSelector.hostEntries(validProfile.spec.plan, validOptions.hostPlatform),
+          Vector.empty
+        )
+    )
 
   /**
    * Resolve only the tools `selection` keeps.
@@ -35,11 +43,21 @@ object PlanResolver:
       httpTextClient: HttpTextClient,
       selection: ToolSelection
   ): Either[ResolvePlanError, ResolvedPlan] =
-    ToolSelector.select(profile.spec.plan, options.hostPlatform, selection).flatMap: selected =>
-      val selectedIndexes = selected.map(_._2).toSet
-      val bystanders      = ToolSelector.hostEntries(profile.spec.plan, options.hostPlatform)
-        .filterNot((_, index) => selectedIndexes(index))
-      validated(ResolutionBuilder(profile, options, httpTextClient).resolve(selected, bystanders))
+    val validProfile    = Objects.requireNonNull(profile, "profile must not be null")
+    val validOptions    = Objects.requireNonNull(options, "options must not be null")
+    val validHttpClient = Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
+    val validSelection  = Objects.requireNonNull(selection, "selection must not be null")
+    ToolSelector.select(validProfile.spec.plan, validOptions.hostPlatform, validSelection).flatMap:
+      selected =>
+        val selectedIndexes = selected.map(_._2).toSet
+        val bystanders      = ToolSelector.hostEntries(
+          validProfile.spec.plan,
+          validOptions.hostPlatform
+        ).filterNot((_, index) => selectedIndexes(index))
+        validated(
+          ResolutionBuilder(validProfile, validOptions, validHttpClient)
+            .resolve(selected, bystanders)
+        )
 
   private def validated(
       resolved: ResolvedValue[ResolvedPlan]
@@ -122,6 +140,7 @@ private[core] final class ResolutionBuilder(
     val indexedTools     = tools.zip(activeEntries.map(_._2))
     val bystanderRawDirs = resolveBystanderInstallDirs(bystanders, baseVars)
     acc.recordErrors(InstallDirectoryValidator.validate(policy, indexedTools, bystanderRawDirs))
+    acc.recordErrors(SymlinkOwnershipValidator.validate(indexedTools, bystanderRawDirs))
     acc.recordErrors(
       StrictPolicyValidator.validate(profile, policy, indexedTools, activeVersionRefs)
     )

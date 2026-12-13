@@ -4,6 +4,7 @@ import binstaller.config.ToolName
 
 import java.nio.file.Path
 import java.nio.file.InvalidPathException
+import java.util.Objects
 import upickle.default.*
 
 import binstaller.core.ToolNameCodec.given
@@ -74,13 +75,16 @@ object ApplyStateToolStatus:
     case Failed.value    => Some(Failed)
     case _               => None
 
-  given ReadWriter[ApplyStateToolStatus] = readwriter[String].bimap[ApplyStateToolStatus](
-    _.value,
-    value =>
-      fromString(value).getOrElse(
-        throw upickle.core.Abort(s"unknown apply state tool status: $value")
-      )
-  )
+  given ReadWriter[ApplyStateToolStatus] = PersistedJson.strictReadWriter(
+    readwriter[String].bimap[ApplyStateToolStatus](
+      _.value,
+      value =>
+        fromString(value).getOrElse(
+          throw upickle.core.Abort(s"unknown apply state tool status: $value")
+        )
+    ),
+    "apply state tool status"
+  )(_ => ())
 
 /** Serialized status for a single tool in the apply state file. */
 final case class ApplyStateTool(
@@ -97,10 +101,20 @@ object ApplyState:
   val schemaVersion: Int = 1
 
   /** JSON codec for individual tool state rows. */
-  given ReadWriter[ApplyStateTool] = macroRW
+  given ReadWriter[ApplyStateTool] =
+    PersistedJson.strictReadWriter(macroRW[ApplyStateTool], "apply state tool"): tool =>
+      PersistedJson.requireField(tool.name, "name")
+      PersistedJson.requireField(tool.status, "status")
+      PersistedJson.requireField(tool.installDir, "installDir")
+      PersistedJson.requireField(tool.message, "message")
+      PersistedJson.requireField(tool.download, "download")
 
   /** JSON codec for the complete apply state. */
-  given ReadWriter[ApplyState] = macroRW
+  given ReadWriter[ApplyState] =
+    PersistedJson.strictReadWriter(macroRW[ApplyState], "apply state"): state =>
+      PersistedJson.requireField(state.profileName, "profileName")
+      PersistedJson.requireField(state.manifestFingerprint, "manifestFingerprint")
+      PersistedJson.requireVectorElements(state.tools, "tools")
 
   /** Create an empty state file for a compatible profile and manifest fingerprint. */
   def empty(profileName: String, manifestFingerprint: String): ApplyState = ApplyState(
@@ -128,7 +142,8 @@ object ApplyStateStore:
 
   /** NIO-backed state store rooted in an explicit directory. */
   def nio(directory: Path): ApplyStateStore =
-    NioApplyStateStore(directory.toAbsolutePath.normalize())
+    val validDirectory = Objects.requireNonNull(directory, "state directory must not be null")
+    NioApplyStateStore(validDirectory.toAbsolutePath.normalize())
 
 private[core] object StatePathResolver:
 
@@ -175,11 +190,17 @@ private[core] object StatePathResolver:
 private[core] final class NioApplyStateStore(val cwd: Path) extends ApplyStateStore:
 
   def load(path: Path): Either[ApplyStateError, Option[ApplyState]] =
-    PersistedJson.load[ApplyState](path, followLinks = false).left.map:
-      case PersistedJsonReadError.DecodeFailed(message) =>
-        ApplyStateError.DecodeFailed(path, message)
-      case PersistedJsonReadError.ReadFailed(message) => ApplyStateError.ReadFailed(path, message)
+    if path == null then Left(ApplyStateError.ReadFailed(null, "state path must not be null"))
+    else
+      PersistedJson.load[ApplyState](path, followLinks = false).left.map:
+        case PersistedJsonReadError.DecodeFailed(message) =>
+          ApplyStateError.DecodeFailed(path, message)
+        case PersistedJsonReadError.ReadFailed(message) => ApplyStateError.ReadFailed(path, message)
 
   def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
-    PersistedJson.writeAtomically(path, write(state, indent = 2))
-      .left.map(message => ApplyStateError.WriteFailed(path, message))
+    if path == null then Left(ApplyStateError.WriteFailed(null, "state path must not be null"))
+    else if state == null then
+      Left(ApplyStateError.WriteFailed(path, "apply state must not be null"))
+    else
+      PersistedJson.writeAtomically(path, write(state, indent = 2))
+        .left.map(message => ApplyStateError.WriteFailed(path, message))

@@ -224,7 +224,8 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
         )
       )
       .flatMap: executablePath =>
-        if SafePaths.hasSymlinkSegment(normalizedStaging, executablePath) ||
+        if !Files.isDirectory(normalizedStaging, LinkOption.NOFOLLOW_LINKS) ||
+          SafePaths.hasSymlinkSegment(normalizedStaging, executablePath) ||
           !Files.isRegularFile(executablePath, LinkOption.NOFOLLOW_LINKS)
         then
           Left(InstallFileSystemError.ModeApplicationFailed(

@@ -1710,3 +1710,103 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           line.contains("final url: https://cdn.example.invalid/objects/alpha.bin") &&
           !line.contains("sig=secret-query")
       ))
+
+    test(
+      "LockFileStore rejects JSON null for root document, required fields, value types, and array elements"
+    ):
+      val tempRoot = tempDirectory("core-lock-json-nulls")
+      val store    = LockFileStore.nio
+
+      val malformedPayloads = Vector(
+        "null",
+        """{"schemaVersion":1,"profileName":null,"manifestFingerprint":"fp","tools":[]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":null,"tools":[]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":null}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[null]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":null,"resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":null,"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":null,"sizeBytes":null,"checksum":null,"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":{"algorithm":null,"value":"a","source":{"$type":"configured"}},"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":{"algorithm":"sha256","value":"a","source":null},"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":{"algorithm":"sha256","value":"a","source":{"$type":"discovered","url":null,"file":"f","provenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]}}},"dynamicSource":false}]}"""
+      )
+      malformedPayloads.zipWithIndex.foreach: (json, idx) =>
+        val path = tempRoot.resolve(s"bad-$idx.lock.json")
+        Files.writeString(path, json)
+        assert(store.load(path) match
+          case Left(_: LockFileError.DecodeFailed) => true
+          case other => abort(s"expected DecodeFailed for payload $idx ($json), got $other"))
+
+      // Optional fields with explicit JSON null still decode cleanly to None.
+      val validOptionalNulls = tempRoot.resolve("valid-opt-nulls.lock.json")
+      Files.writeString(
+        validOptionalNulls,
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":null,"dynamicSource":false}]}"""
+      )
+      assert(store.load(validOptionalNulls) == Right(LockFile(
+        schemaVersion = 1,
+        profileName = "p",
+        manifestFingerprint = "fp",
+        tools = Vector(LockFileTool(
+          name = toolName("alpha"),
+          resolvedVersion = None,
+          versionProvenance = None,
+          downloadProvenance = UrlProvenance.direct("https://a"),
+          sizeBytes = None,
+          checksum = None,
+          dynamicSource = false
+        ))
+      )))
+
+    test(
+      "plan and apply with --locked reject invalid or null lockPath before issuing http-text version fetches"
+    ):
+      val tempRoot  = tempDirectory("core-locked-early-path-check")
+      val appsDir   = tempRoot.resolve("apps")
+      val httpCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+      val yaml      = s"""apiVersion: binstaller.io/v1alpha1
+                         |kind: BinaryDistributionProfile
+                         |metadata:
+                         |  name: locked-early
+                         |spec:
+                         |  policy:
+                         |    appsDir: "$appsDir"
+                         |    allowMissingChecksums: true
+                         |  vars: {}
+                         |  versions:
+                         |    alpha:
+                         |      resolver:
+                         |        type: http-text
+                         |        url: https://example.invalid/version.txt
+                         |  plan:
+                         |    - name: alpha
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: alpha
+                         |        installDir: "$appsDir/alpha"
+                         |        download:
+                         |          url: https://example.invalid/alpha-$${version}
+                         |          filename: alpha.bin
+                         |        executables:
+                         |          - path: bin/alpha
+                         |""".stripMargin
+      val configPath = writeConfig(tempRoot, yaml)
+      val service    = testResolvingService(
+        httpTextClient = new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            val _ = httpCalls.incrementAndGet()
+            Right(HttpTextResponse("1.0.0", UrlProvenance.direct(url)))
+        ,
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("must not download"),
+          InstallFileSystem.nio
+        ),
+        stateStore = ApplyStateStore.nio(tempRoot)
+      )
+      Vector(null, "bad\u0000.lock.json").foreach: badLockPath =>
+        val opts = applyOptions(configPath).copy(
+          lockedApply = LockedApplyMode.Enabled,
+          lockPath = badLockPath
+        )
+        assert(service.plan(opts).status == InstallerRunStatus.Failed)
+        assert(service.apply(opts).status == InstallerRunStatus.Failed)
+      assert(httpCalls.get() == 0)

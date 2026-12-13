@@ -17,6 +17,8 @@ object SymlinkPathsTest extends TestSuite with CoreTestSupport:
         Right(Path.of("/apps/alpha/bin/a")))
       assert(SymlinkPaths.linkPath(installDir, "/usr/local/bin/a", SymlinkPrivilege.User) ==
         Left("must be relative"))
+      assert(SymlinkPaths.linkPath(installDir, "bin/alias/", SymlinkPrivilege.User) ==
+        Left("must not end with '/'"))
 
     test("a sudo link path must be absolute and is used as written"):
       assert(SymlinkPaths.linkPath(installDir, "/usr/local/bin/a", SymlinkPrivilege.Sudo) ==

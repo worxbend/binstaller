@@ -3,9 +3,11 @@ package binstaller.core
 import binstaller.config.ChecksumDiscoveryKind
 import binstaller.config.ChecksumDiscoverySpec
 import binstaller.config.ChecksumSpec
+import binstaller.config.Diagnostics
 import binstaller.config.ValidationError
 
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient):
   // Per-resolution HTTP response and parsed checksum-index caches: multiple tools sharing one
@@ -98,7 +100,11 @@ private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient)
               )
 
   private def fetchText(url: String): Either[HttpTextError, HttpTextResponse] =
-    textCache.getOrElseUpdate(url, httpTextClient.getTextWithProvenance(url))
+    textCache.getOrElseUpdate(
+      url,
+      try httpTextClient.getTextWithProvenance(url)
+      catch case NonFatal(error) => Left(HttpTextError(url, Diagnostics.describe(error)))
+    )
 
   private def nonEmptyDiscoveryFile(value: String, path: String): Vector[ValidationError] =
     if value.trim.nonEmpty then Vector.empty

@@ -5,6 +5,7 @@ import binstaller.config.Sha256Digest
 import java.net.http.HttpClient
 import java.nio.file.Path
 import java.time.Duration
+import java.util.Objects
 import scala.util.Try
 import scala.util.Using
 
@@ -101,8 +102,9 @@ object BinaryDownloadClient:
 
   /** Use a JDK binary download client with explicit limits and deterministic `HttpClient` close. */
   def useJdk[A](limits: BinaryDownloadLimits)(use: BinaryDownloadClient => A): A =
+    val validUse = Objects.requireNonNull(use, "use must not be null")
     Using.resource(LazyManagedHttpClient()): managedClient =>
-      use(JdkBinaryDownloadClient.lazyClient(() => managedClient.acquire(), limits = limits))
+      validUse(JdkBinaryDownloadClient.lazyClient(() => managedClient.acquire(), limits = limits))
 
 /** Runtime limits applied while reading downloaded artifact bodies. */
 final case class BinaryDownloadLimits(maxBytes: Long, bodyTimeout: Duration)

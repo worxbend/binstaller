@@ -57,7 +57,7 @@ final case class LockFileTool(
  * free string alongside three nullable siblings, and `summary` counted the states by comparing
  * string literals — a typo there silently reports zero of a category rather than failing.
  */
-enum LockedChecksumSource derives upickle.default.ReadWriter:
+enum LockedChecksumSource:
 
   /** Pinned by the manifest author. */
   @upickle.implicits.key("configured")
@@ -70,6 +70,20 @@ enum LockedChecksumSource derives upickle.default.ReadWriter:
   /** Observed by downloading the artifact while writing the lock file. */
   @upickle.implicits.key("inspected")
   case Inspected
+
+/** JSON codec for [[LockedChecksumSource]]. */
+object LockedChecksumSource:
+
+  private val baseReadWriter: ReadWriter[LockedChecksumSource] =
+    ReadWriter.derived[LockedChecksumSource]
+
+  given ReadWriter[LockedChecksumSource] =
+    PersistedJson.strictReadWriter(baseReadWriter, "checksum source"):
+      case LockedChecksumSource.Discovered(url, file, provenance) =>
+        PersistedJson.requireField(url, "url")
+        PersistedJson.requireField(file, "file")
+        PersistedJson.requireField(provenance, "provenance")
+      case LockedChecksumSource.Configured | LockedChecksumSource.Inspected => ()
 
 /** Serialized checksum metadata copied from the manifest or a typed discovery source. */
 final case class LockFileChecksum(
@@ -126,13 +140,28 @@ object LockFile:
   val schemaVersion: Int = 1
 
   /** JSON codec for checksum metadata. */
-  given ReadWriter[LockFileChecksum] = macroRW
+  given ReadWriter[LockFileChecksum] =
+    PersistedJson.strictReadWriter(macroRW[LockFileChecksum], "lock checksum"): checksum =>
+      PersistedJson.requireField(checksum.algorithm, "algorithm")
+      PersistedJson.requireField(checksum.value, "value")
+      PersistedJson.requireField(checksum.source, "source")
 
   /** JSON codec for tool lock entries. */
-  given ReadWriter[LockFileTool] = macroRW
+  given ReadWriter[LockFileTool] =
+    PersistedJson.strictReadWriter(macroRW[LockFileTool], "lock tool"): tool =>
+      PersistedJson.requireField(tool.name, "name")
+      PersistedJson.requireField(tool.resolvedVersion, "resolvedVersion")
+      PersistedJson.requireField(tool.versionProvenance, "versionProvenance")
+      PersistedJson.requireField(tool.downloadProvenance, "downloadProvenance")
+      PersistedJson.requireField(tool.sizeBytes, "sizeBytes")
+      PersistedJson.requireField(tool.checksum, "checksum")
 
   /** JSON codec for complete lock files. */
-  given ReadWriter[LockFile] = macroRW
+  given ReadWriter[LockFile] =
+    PersistedJson.strictReadWriter(macroRW[LockFile], "lock file"): lockFile =>
+      PersistedJson.requireField(lockFile.profileName, "profileName")
+      PersistedJson.requireField(lockFile.manifestFingerprint, "manifestFingerprint")
+      PersistedJson.requireVectorElements(lockFile.tools, "tools")
 
 /**
  * Boundary for loading and atomically saving lock files.
@@ -156,16 +185,23 @@ object LockFileStore:
 private[core] object NioLockFileStore extends LockFileStore:
 
   def load(path: Path): Either[LockFileError, LockFile] =
-    val normalized = path.toAbsolutePath.normalize()
-    PersistedJson.load[LockFile](normalized) match
-      case Left(PersistedJsonReadError.DecodeFailed(message)) =>
-        Left(LockFileError.DecodeFailed(normalized, message))
-      case Left(PersistedJsonReadError.ReadFailed(message)) =>
-        Left(LockFileError.ReadFailed(normalized, message))
-      case Right(Some(lockFile)) => Right(lockFile)
-      case Right(None)           => Left(LockFileError.Missing(normalized))
+    if path == null then Left(LockFileError.ReadFailed(null, "lock path must not be null"))
+    else
+      val normalized = path.toAbsolutePath.normalize()
+      PersistedJson.load[LockFile](normalized) match
+        case Left(PersistedJsonReadError.DecodeFailed(message)) =>
+          Left(LockFileError.DecodeFailed(normalized, message))
+        case Left(PersistedJsonReadError.ReadFailed(message)) =>
+          Left(LockFileError.ReadFailed(normalized, message))
+        case Right(Some(lockFile)) => Right(lockFile)
+        case Right(None)           => Left(LockFileError.Missing(normalized))
 
   def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
-    val normalized = path.toAbsolutePath.normalize()
-    PersistedJson.writeAtomically(normalized, write(lockFile, indent = 2))
-      .left.map(message => LockFileError.WriteFailed(normalized, message))
+    if path == null then Left(LockFileError.WriteFailed(null, "lock path must not be null"))
+    else
+      val normalized = path.toAbsolutePath.normalize()
+      if lockFile == null then
+        Left(LockFileError.WriteFailed(normalized, "lock file must not be null"))
+      else
+        PersistedJson.writeAtomically(normalized, write(lockFile, indent = 2))
+          .left.map(message => LockFileError.WriteFailed(normalized, message))

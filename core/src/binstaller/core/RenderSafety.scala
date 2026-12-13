@@ -12,8 +12,11 @@ package binstaller.core
 final class SensitiveValueRedactions private (val values: Vector[String]):
 
   /** Replace every configured sensitive value with `<redacted>`. */
-  def redact(value: String): String = values.foldLeft(value): (current, secret) =>
-    current.replace(secret, "<redacted>")
+  def redact(value: String): String =
+    if value == null || values.isEmpty then value
+    else
+      values.foldLeft(value): (current, secret) =>
+        current.replace(secret, "<redacted>")
 
   override def equals(other: Any): Boolean = other match
     case that: SensitiveValueRedactions => values == that.values
@@ -72,8 +75,10 @@ object SensitiveValueRedactions:
   )
 
   private[core] def isSensitiveName(name: String): Boolean =
-    val upper = name.toUpperCase(java.util.Locale.ROOT)
-    sensitiveNameFragments.exists(upper.contains)
+    if name == null then false
+    else
+      val upper = name.toUpperCase(java.util.Locale.ROOT)
+      sensitiveNameFragments.exists(upper.contains)
 
 /** Display-safety helpers for terminal text, diagnostics, and env rendering. */
 object RenderSafety:
@@ -82,13 +87,20 @@ object RenderSafety:
   def display(
       value: String,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): String = scrubControls(redactions.redact(value))
+  ): String =
+    if value == null then ""
+    else
+      val effectiveRedactions =
+        if redactions == null then SensitiveValueRedactions.empty else redactions
+      scrubControls(effectiveRedactions.redact(value))
 
   /** Apply [[display]] to each line. */
   def displayLines(
       lines: Vector[String],
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): Vector[String] = lines.map(display(_, redactions))
+  ): Vector[String] =
+    if lines == null then Vector.empty
+    else lines.map(display(_, redactions))
 
   /** Render a single terminal row by removing embedded line breaks and tabs. */
   def terminalLine(
@@ -123,7 +135,7 @@ object RenderSafety:
 
   /** Render an environment value for diagnostics without exposing likely secrets. */
   def envValue(name: String, value: String): String =
-    if safeEnvNames(name) then terminalLine(value)
+    if name != null && safeEnvNames(name) then terminalLine(value)
     else "<redacted>"
 
   private def scrubControls(value: String): String = value.map:

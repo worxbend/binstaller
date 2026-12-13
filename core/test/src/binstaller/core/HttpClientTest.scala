@@ -755,15 +755,18 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(BinaryDownloadLimits.validated(10L, Duration.ofSeconds(Long.MaxValue)).isLeft)
       assert(BinaryDownloadLimits.validated(10L, Duration.ofSeconds(1)).isRight)
 
-      // Null bodyTimeout returns typed Left without NPE and closes body.
-      val nullBody   = CloseTrackingInputStream("ok".getBytes(StandardCharsets.UTF_8))
+      // Null bodyTimeout returns typed Left without NPE, client allocation, or sending a request.
+      val nullBody = CloseTrackingInputStream("ok".getBytes(StandardCharsets.UTF_8))
+      val nullHttp =
+        StaticHttpClient(FakeHttpResponse[InputStream]("https://example.invalid/a", 200, nullBody))
       val nullClient = JdkBinaryDownloadClient(
-        StaticHttpClient(FakeHttpResponse[InputStream]("https://example.invalid/a", 200, nullBody)),
+        nullHttp,
         limits = BinaryDownloadLimits(1024L, null),
         hostGuard = _ => Right(())
       )
       assert(nullClient.downloadArtifactWithProvenance("https://example.invalid/a").isLeft)
-      assert(nullBody.isClosed)
+      assert(nullHttp.requestCount == 0)
+      assert(!nullBody.isClosed)
 
       // Zero and negative timeouts fail fast, close body, and allocate zero temp files.
       Vector(Duration.ZERO, Duration.ofMillis(-10)).foreach: badTimeout =>
@@ -1293,6 +1296,198 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       clock = Instant.parse("2026-01-01T13:00:00Z")
       val _ = files.create()
       assert(!Files.exists(secondStale))
+
+    test(
+      "HTTP clients validate limits and timeouts before instantiating HttpClient or invoking hostGuard"
+    ):
+      val allocations                                 = java.util.concurrent.atomic.AtomicInteger(0)
+      val hostChecks                                  = java.util.concurrent.atomic.AtomicInteger(0)
+      val neverClient: () => java.net.http.HttpClient = () =>
+        val _ = allocations.incrementAndGet()
+        throw new java.lang.AssertionError("HttpClient must not be allocated on invalid limits")
+      val neverHostGuard: String => Either[String, Unit] = _ =>
+        val _ = hostChecks.incrementAndGet()
+        throw new java.lang.AssertionError("hostGuard must not be called on invalid limits")
+
+      Vector(null, BinaryDownloadLimits(0L, Duration.ofSeconds(1)), BinaryDownloadLimits(10L, null))
+        .foreach: badLimits =>
+          val dl = JdkBinaryDownloadClient.lazyClient(
+            neverClient,
+            limits = badLimits,
+            hostGuard = neverHostGuard
+          )
+          assert(dl.downloadArtifactWithProvenance("https://example.invalid/a").isLeft)
+          val meta = JdkBinaryMetadataClient.lazyClient(
+            neverClient,
+            hostGuard = neverHostGuard,
+            limits = badLimits
+          )
+          assert(meta.metadata("https://example.invalid/a").isLeft)
+
+      val text = JdkHttpTextClient.lazyClient(
+        neverClient,
+        hostGuard = neverHostGuard,
+        bodyTimeout = null
+      )
+      assert(text.getTextWithProvenance("https://example.invalid/a") ==
+        Left(HttpTextError(
+          "https://example.invalid/a",
+          "text response body timeout must not be null",
+          None
+        )))
+      assert(allocations.get() == 0)
+      assert(hostChecks.get() == 0)
+
+    test(
+      "RedirectSession.follow fails fast without sending HTTP request when hostGuard DNS exhausts deadline"
+    ):
+      var nowNanos    = 1_000_000_000L
+      val clientCalls = java.util.concurrent.atomic.AtomicInteger(0)
+      val result      = RuntimeHttpClient.withSuccessfulStream[String, String](
+        clientProvider = () =>
+          val _ = clientCalls.incrementAndGet()
+          throw new java.lang.AssertionError(
+            "clientProvider must not run after DNS exhausts deadline"
+          )
+        ,
+        url = "https://example.invalid/slow-dns",
+        hostGuard = _ =>
+          // Simulate DNS resolution consuming 2 seconds against a 500ms cumulative budget.
+          nowNanos += Duration.ofSeconds(2).toNanos
+          Right(())
+        ,
+        error = (message, _) => message,
+        timeout = Duration.ofMillis(500),
+        nanoTime = () => nowNanos
+      )(_ => Right("unexpected"))
+      assert(result.left.exists(_.contains("timed out")))
+      assert(clientCalls.get() == 0)
+
+    test(
+      "LazyManagedHttpClient.close bounds graceful shutdown and falls back to shutdownNow on stall or interrupt"
+    ):
+      class StallingHttpClient(awaitBehavior: Duration => Boolean) extends java.net.http.HttpClient:
+        val shutdownCalls    = java.util.concurrent.atomic.AtomicInteger(0)
+        val shutdownNowCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val awaitTimeoutSeen = new java.util.concurrent.atomic.AtomicReference[Duration](null)
+
+        override def shutdown(): Unit =
+          val _ = shutdownCalls.incrementAndGet()
+
+        override def shutdownNow(): Unit =
+          val _ = shutdownNowCalls.incrementAndGet()
+
+        override def awaitTermination(duration: Duration): Boolean =
+          awaitTimeoutSeen.set(duration)
+          awaitBehavior(duration)
+
+        override def cookieHandler(): java.util.Optional[java.net.CookieHandler] =
+          java.util.Optional.empty()
+        override def connectTimeout(): java.util.Optional[Duration] = java.util.Optional.empty()
+        override def followRedirects(): java.net.http.HttpClient.Redirect =
+          java.net.http.HttpClient.Redirect.NEVER
+        override def proxy(): java.util.Optional[java.net.ProxySelector] =
+          java.util.Optional.empty()
+        override def sslContext(): javax.net.ssl.SSLContext = javax.net.ssl.SSLContext.getDefault
+        override def sslParameters(): javax.net.ssl.SSLParameters = javax.net.ssl.SSLParameters()
+        override def authenticator(): java.util.Optional[java.net.Authenticator] =
+          java.util.Optional.empty()
+        override def version(): java.net.http.HttpClient.Version =
+          java.net.http.HttpClient.Version.HTTP_1_1
+        override def executor(): java.util.Optional[java.util.concurrent.Executor] =
+          java.util.Optional.empty()
+        override def send[A](
+            request: java.net.http.HttpRequest,
+            handler: java.net.http.HttpResponse.BodyHandler[A]
+        ): java.net.http.HttpResponse[A] = throw new UnsupportedOperationException()
+        override def sendAsync[A](
+            request: java.net.http.HttpRequest,
+            handler: java.net.http.HttpResponse.BodyHandler[A]
+        ): java.util.concurrent.CompletableFuture[java.net.http.HttpResponse[A]] =
+          throw new UnsupportedOperationException()
+        override def sendAsync[A](
+            request: java.net.http.HttpRequest,
+            handler: java.net.http.HttpResponse.BodyHandler[A],
+            push: java.net.http.HttpResponse.PushPromiseHandler[A]
+        ): java.util.concurrent.CompletableFuture[java.net.http.HttpResponse[A]] =
+          throw new UnsupportedOperationException()
+
+      // 1) Stalled peer (awaitTermination returns false) falls back to shutdownNow().
+      val stalled = StallingHttpClient(_ => false)
+      val grace   = Duration.ofMillis(15)
+      val managed = LazyManagedHttpClient(() => stalled, closeGraceTimeout = grace)
+      val _       = managed.acquire()
+      managed.close()
+      assert(stalled.shutdownCalls.get() == 1)
+      assert(stalled.awaitTimeoutSeen.get() == grace)
+      assert(stalled.shutdownNowCalls.get() == 1)
+
+      // 2) InterruptedException during awaitTermination restores interrupt status and calls shutdownNow().
+      val interruptedClient = StallingHttpClient(_ => throw new InterruptedException("closing"))
+      val managedInt = LazyManagedHttpClient(() => interruptedClient, closeGraceTimeout = grace)
+      val _          = managedInt.acquire()
+      try
+        managedInt.close()
+        assert(Thread.currentThread().isInterrupted)
+        assert(interruptedClient.shutdownNowCalls.get() == 1)
+      finally
+        val _ = Thread.interrupted()
+
+    test(
+      "binary and text HTTP body read loops stop promptly on thread interruption even for non-closing streams"
+    ):
+      // A stream that ignores close() and produces endless bytes (simulating buffered HTTP/2 frames).
+      class NonClosingInfiniteStream extends InputStream:
+        override def read(): Int                                   = 'a'.toInt
+        override def read(b: Array[Byte], off: Int, len: Int): Int =
+          val count = len.min(1024)
+          java.util.Arrays.fill(b, off, off + count, 'a'.toByte)
+          Thread.sleep(5L)
+          count
+        override def close(): Unit = ()
+
+      val dlArtifacts = ScopedArtifacts("core-http-nonclosing-dl")
+      val dlClient    = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/infinite-bin",
+          200,
+          NonClosingInfiniteStream()
+        )),
+        limits = BinaryDownloadLimits(512L * 1024L * 1024L, Duration.ofMillis(50)),
+        hostGuard = _ => Right(()),
+        artifactFiles = dlArtifacts.files
+      )
+      val dlStart = System.nanoTime()
+      val dlRes   = dlClient.downloadArtifactWithProvenance("https://example.invalid/infinite-bin")
+      val dlMs    = Duration.ofNanos(System.nanoTime() - dlStart).toMillis
+      assert(dlRes.left.exists(_.message.contains("timed out")))
+      assert(dlMs < 5000L)
+      assert(dlArtifacts.allDiscarded)
+
+      val textClient = JdkHttpTextClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/infinite-text",
+          200,
+          NonClosingInfiniteStream()
+        )),
+        hostGuard = _ => Right(()),
+        bodyTimeout = Duration.ofMillis(50)
+      )
+      val textStart = System.nanoTime()
+      val textRes   = textClient.getTextWithProvenance("https://example.invalid/infinite-text")
+      val textMs    = Duration.ofNanos(System.nanoTime() - textStart).toMillis
+      assert(textRes.left.exists(_.message.contains("timed out")))
+      assert(textMs < 5000L)
+
+    test("DownloadArtifactFiles.discard deletes the file and deregisters exit-deletion cleanup"):
+      val files    = DownloadArtifactFiles.systemTemp
+      val before   = DownloadArtifactFiles.registeredExitDeletionCount
+      val artifact = files.create()
+      assert(Files.exists(artifact))
+      assert(DownloadArtifactFiles.registeredExitDeletionCount >= before + 1)
+      DownloadArtifactFiles.discard(artifact)
+      assert(!Files.exists(artifact))
+      assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
 
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):

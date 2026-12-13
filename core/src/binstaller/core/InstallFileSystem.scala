@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
+import java.util.Objects
 import scala.util.Try
 
 /** POSIX executable mode parsed from a validated four-digit octal string. */
@@ -249,6 +250,7 @@ trait InstallFileSystem extends InstallPathProbe with LocalSymlinkPort with Inst
  */
 abstract class DelegatingInstallFileSystem(protected val delegate: InstallFileSystem)
     extends InstallFileSystem:
+  val _ = Objects.requireNonNull(delegate, "delegate must not be null")
 
   override def stageDirectBinaryFromFile(
       installDir: Path,
@@ -328,4 +330,5 @@ object InstallFileSystem:
    * Non-fatal exceptions thrown by `onWarning` are swallowed so warning delivery never aborts an
    * install or rollback.
    */
-  def nio(onWarning: String => Unit): InstallFileSystem = NioInstallFileSystemImpl(onWarning)
+  def nio(onWarning: String => Unit): InstallFileSystem =
+    NioInstallFileSystemImpl(Objects.requireNonNull(onWarning, "onWarning must not be null"))

@@ -5,6 +5,7 @@ import binstaller.config.Sha256Digest
 
 import java.io.InputStream
 import java.net.http.HttpClient
+import java.util.Objects
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -62,8 +63,9 @@ object BinaryMetadataClient:
 
   /** Use a JDK metadata client with explicit limits and deterministic `HttpClient` close. */
   def useJdk[A](limits: BinaryDownloadLimits)(use: BinaryMetadataClient => A): A =
+    val validUse = Objects.requireNonNull(use, "use must not be null")
     Using.resource(LazyManagedHttpClient()): managedClient =>
-      use(JdkBinaryMetadataClient.lazyClient(() => managedClient.acquire(), limits = limits))
+      validUse(JdkBinaryMetadataClient.lazyClient(() => managedClient.acquire(), limits = limits))
 
   // Lazy per-call managed client used as the default for BinaryInstallerService.resolving so
   // callers who do not run `lock` or `--locked` never allocate or leak an HttpClient.
@@ -77,17 +79,15 @@ private[core] final class JdkBinaryMetadataClient private (
 ) extends BinaryMetadataClient:
 
   def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
-    RuntimeHttpClient.withSuccessfulStream(
-      clientProvider,
-      url,
-      hostGuard,
-      (message, provenance) => BinaryMetadataError(url, message, provenance)
-    ): result =>
-      BinaryDownloadLimits.invalidLimitsMessage(limits) match
-        case Some(message) =>
-          RuntimeHttpBody.closeAfterFailure(result.response.body())
-          Left(BinaryMetadataError(url, message, Some(result.provenance)))
-        case None => RuntimeHttpBody.readBoundedWithDeadline(
+    BinaryDownloadLimits.invalidLimitsMessage(limits) match
+      case Some(message) => Left(BinaryMetadataError(url, message, None))
+      case None          => RuntimeHttpClient.withSuccessfulStream(
+          clientProvider,
+          url,
+          hostGuard,
+          (message, provenance) => BinaryMetadataError(url, message, provenance)
+        ): result =>
+          RuntimeHttpBody.readBoundedWithDeadline(
             result.response,
             limits.maxBytes,
             limits.bodyTimeout,

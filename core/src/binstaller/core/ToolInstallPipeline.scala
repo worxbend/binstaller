@@ -3,6 +3,7 @@ package binstaller.core
 import binstaller.config.ChecksumAlgorithm
 import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
+import binstaller.config.ToolName
 
 import java.nio.file.Path
 
@@ -10,7 +11,8 @@ private[core] final case class ToolPrepareOptions(
     verboseOutput: VerboseOutput,
     redactions: SensitiveValueRedactions,
     eventContext: InstallerEventContext,
-    forceInstalled: ForceInstalled
+    forceInstalled: ForceInstalled,
+    activeDownloads: Option[java.util.Set[ToolName]] = None
 )
 
 private[core] enum PreparedToolResult:
@@ -128,19 +130,26 @@ private[core] final class ToolInstallPipeline(
       options: ToolPrepareOptions,
       ownStage: StagedInstall => Unit
   ): Either[ToolInstallError, PreparedArtifact] =
-    downloadAndVerify(tool, options.eventContext, options.redactions): artifact =>
-      if shouldSkipPostDownload(tool, artifact.sha256, options.forceInstalled) then
-        Right(PreparedArtifact.Skipped(ApplyEventAdapter.alreadyInstalledReason(tool)))
-      else
-        stageAndPrepare(tool, artifact, options.eventContext, ownStage)
-          .map(staged => PreparedArtifact.Staged(staged, artifact.provenance))
+    downloadAndVerify(tool, options.eventContext, options.redactions, options.activeDownloads):
+      artifact =>
+        if shouldSkipPostDownload(tool, artifact.sha256, options.forceInstalled) then
+          Right(PreparedArtifact.Skipped(ApplyEventAdapter.alreadyInstalledReason(tool)))
+        else
+          stageAndPrepare(tool, artifact, options.eventContext, ownStage)
+            .map(staged => PreparedArtifact.Staged(staged, artifact.provenance))
 
   private def downloadAndVerify[A](
       tool: ResolvedTool,
       eventContext: InstallerEventContext,
-      redactions: SensitiveValueRedactions
+      redactions: SensitiveValueRedactions,
+      activeDownloads: Option[java.util.Set[ToolName]] = None
   )(onVerified: BinaryDownloadArtifact => Either[ToolInstallError, A])
-      : Either[ToolInstallError, A] = download(tool, eventContext, redactions).flatMap: artifact =>
+      : Either[ToolInstallError, A] = download(
+    tool,
+    eventContext,
+    redactions,
+    activeDownloads
+  ).flatMap: artifact =>
     // The downloaded temp file must be deleted on every exit, including a throw out of staging or
     // out of an event observer. prepareTool deliberately catches NonFatal and turns such a throw
     // into a Failed result, so without `finally` the throw would skip the discard and silently
@@ -212,16 +221,19 @@ private[core] final class ToolInstallPipeline(
   private def download(
       tool: ResolvedTool,
       eventContext: InstallerEventContext,
-      redactions: SensitiveValueRedactions
+      redactions: SensitiveValueRedactions,
+      activeDownloads: Option[java.util.Set[ToolName]]
   ): Either[ToolInstallError, BinaryDownloadArtifact] =
     val progressObserver =
       ApplyEventAdapter.downloadProgressObserver(tool, eventContext, redactions)
+    activeDownloads.foreach: active =>
+      val _ = active.add(tool.name)
     val result =
       try downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver)
       catch
         case scala.util.control.NonFatal(error) =>
           Left(BinaryDownloadError(tool.download.url, Diagnostics.describe(error)))
-    result.left.map: error =>
+    val outcome = result.left.map: error =>
       val safeUrl     = RenderSafety.display(error.url, redactions)
       val safeMessage = RenderSafety.display(error.message, redactions)
       eventContext.emitDownloadFailed(tool.name, safeUrl, safeMessage)
@@ -231,6 +243,12 @@ private[core] final class ToolInstallPipeline(
         safeMessage,
         error.provenance
       )
+    // Remove only on normal completion (Right or handled Left). Fatal interruption/cancellation
+    // escapes above so the coordinator emits onDownloadCancelled exclusively for genuinely
+    // in-flight downloads.
+    activeDownloads.foreach: active =>
+      val _ = active.remove(tool.name)
+    outcome
 
   private def withPhase[A](
       tool: ResolvedTool,

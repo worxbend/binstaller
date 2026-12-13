@@ -5,7 +5,6 @@ import binstaller.config.SymlinkPrivilege
 import binstaller.config.ToolName
 
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 import ox.Fork
@@ -15,7 +14,6 @@ import ox.channels.Channel
 import ox.channels.ChannelClosed
 import ox.fork
 import ox.supervised
-import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
 /**
@@ -118,7 +116,7 @@ private[core] object ToolApplyCoordinator:
       ownedStages: java.util.Set[StagedInstall],
       failFast: Boolean,
       firstFailedIndex: AtomicInteger,
-      launchedTools: ConcurrentLinkedQueue[ToolName]
+      activeDownloads: java.util.Set[ToolName]
   )
 
   def preflight(plan: ResolvedPlan): Option[ApplyPreflightError] = plan.tools
@@ -283,16 +281,16 @@ private[core] final class ToolApplyCoordinator(
       ownedStages: java.util.Set[StagedInstall],
       initial: A
   )(onPrepared: (A, Int, PreparedToolResult) => (A, ToolApplyCoordinator.BatchStep)): A =
-    val prep = ToolApplyCoordinator.PreparationContext(
-      prepareOptions = context.prepareOptions,
+    val activeDownloads = ConcurrentHashMap.newKeySet[ToolName]()
+    val prep            = ToolApplyCoordinator.PreparationContext(
+      prepareOptions = context.prepareOptions.copy(activeDownloads = Some(activeDownloads)),
       ownedStages = ownedStages,
       failFast = context.policy.continueOnError == PolicyOverride.Disabled,
       firstFailedIndex = AtomicInteger(Int.MaxValue),
-      launchedTools = ConcurrentLinkedQueue[ToolName]()
+      activeDownloads = activeDownloads
     )
-    val parallelism   = context.applyParallelism.value
-    val finishedTools = mutable.HashSet.empty[ToolName]
-    val result        = supervised:
+    val parallelism = context.applyParallelism.value
+    val result      = supervised:
       val slots    = Semaphore(parallelism)
       val inFlight = Channel.withCapacity[(Int, Fork[Option[PreparedToolResult]])](parallelism)
       val _        = fork(launchPreparations(tools, slots, inFlight, prep))
@@ -304,7 +302,6 @@ private[core] final class ToolApplyCoordinator(
           case ChannelClosed.Error(error)                           => throw error
           case (index: Int, task: Fork[Option[PreparedToolResult]]) =>
             task.join().foreach: prepared =>
-              val _               = finishedTools.add(preparedToolName(prepared))
               val (updated, step) = onPrepared(current, index, prepared)
               current = updated
               if step == ToolApplyCoordinator.BatchStep.Stop then
@@ -312,21 +309,16 @@ private[core] final class ToolApplyCoordinator(
                 stopped = true
             if !stopped then slots.release()
       current
-    emitCancelledDownloads(prep.launchedTools, finishedTools, context)
+    emitCancelledDownloads(tools, prep.activeDownloads, context)
     result
 
-  private def preparedToolName(prepared: PreparedToolResult): ToolName = prepared match
-    case PreparedToolResult.Ready(tool, _, _, _) => tool.name
-    case PreparedToolResult.Skipped(tool, _, _)  => tool.name
-    case PreparedToolResult.Failed(tool, _, _)   => tool.name
-
   private def emitCancelledDownloads(
-      launchedTools: ConcurrentLinkedQueue[ToolName],
-      collectedNames: scala.collection.Set[ToolName],
+      tools: Vector[ResolvedTool],
+      activeDownloads: java.util.Set[ToolName],
       context: ApplyRunContext
-  ): Unit = launchedTools.asScala.foreach: toolName =>
-    if !collectedNames.contains(toolName) then
-      context.eventContext.emitDownloadCancelled(toolName)
+  ): Unit = tools.foreach: tool =>
+    if activeDownloads.contains(tool.name) then
+      context.eventContext.emitDownloadCancelled(tool.name)
 
   private def launchPreparations(
       tools: Vector[ResolvedTool],
@@ -339,7 +331,6 @@ private[core] final class ToolApplyCoordinator(
         slots.acquire()
         if prep.failFast && index > prep.firstFailedIndex.get() then slots.release()
         else
-          val _    = prep.launchedTools.add(tool.name)
           val task = fork(prepareOne(tool, index, prep))
           inFlight.send(index -> task)
       inFlight.done()

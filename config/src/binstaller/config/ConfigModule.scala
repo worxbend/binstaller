@@ -61,7 +61,7 @@ final case class BinaryDistributionProfile private[config] (
 /** Validated construction for profiles supplied without the YAML loader. */
 object BinaryDistributionProfile:
 
-  /** Build a profile only when its cross-field invariants hold. */
+  /** Build a profile only when its structural and cross-field invariants hold. */
   def validated(
       apiVersion: ApiVersion,
       kind: ManifestKind,
@@ -69,7 +69,7 @@ object BinaryDistributionProfile:
       spec: ProfileSpec
   ): Either[Vector[ValidationError], BinaryDistributionProfile] =
     val profile = BinaryDistributionProfile(apiVersion, kind, metadata, spec)
-    val errors  = ProfileValidator.validate(profile)
+    val errors  = ProfileValidator.validateProgrammatic(profile)
     if errors.isEmpty then Right(profile) else Left(errors)
 
 /** Supported manifest API versions. */

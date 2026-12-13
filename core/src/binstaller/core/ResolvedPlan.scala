@@ -30,15 +30,26 @@ final case class ResolutionOptions(
 ):
 
   override def toString: String =
-    val safeVars = runtimeVariables.toVector
-      .sortBy((name, _) => name)
-      .map: (name, value) =>
-        val safeName = RenderSafety.terminalLine(name, redactions)
-        val rendered =
-          if SensitiveValueRedactions.isSensitiveName(name) then "<redacted>"
-          else RenderSafety.terminalLine(value, redactions)
-        s"$safeName -> $rendered"
-    s"ResolutionOptions(runtimeVariables=Map(${safeVars.mkString(", ")}), redactions=$redactions, hostPlatform=$hostPlatform)"
+    val effectiveRedactions =
+      if redactions == null then SensitiveValueRedactions.empty else redactions
+    val safeVars =
+      if runtimeVariables == null then "null"
+      else
+        runtimeVariables.toVector
+          .sortBy((name, _) => Option(name).getOrElse(""))
+          .map: (name, value) =>
+            val safeName =
+              if name == null then "<null>"
+              else RenderSafety.terminalLine(name, effectiveRedactions)
+            val rendered =
+              if SensitiveValueRedactions.isSensitiveName(name) then "<redacted>"
+              else RenderSafety.terminalLine(value, effectiveRedactions)
+            s"$safeName -> $rendered"
+          .mkString("Map(", ", ", ")")
+    val safeHostPlatform =
+      if hostPlatform == null then "null"
+      else RenderSafety.terminalLine(hostPlatform.toString, effectiveRedactions)
+    s"ResolutionOptions(runtimeVariables=$safeVars, redactions=$redactions, hostPlatform=$safeHostPlatform)"
 
 /** Resolution option constructors. */
 object ResolutionOptions:

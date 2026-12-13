@@ -1,6 +1,7 @@
 package binstaller.core
 
 import java.nio.file.Path
+import java.util.Objects
 
 private[core] final case class InstallerRunStatistics(installed: Int, failed: Int, skipped: Int)
 
@@ -13,10 +14,6 @@ private[core] object InstallerRunStatistics:
       case _: TerminalToolResult.Completed => installed += 1
       case _: TerminalToolResult.Failed    => failed += 1
     InstallerRunStatistics(installed = installed, failed = failed, skipped = result.skippedTools)
-
-private[core] enum LegacyLockValidationError:
-  case InvalidPath(error: LockCommandError)
-  case ValidationFailed(error: LockedApplyError)
 
 private[core] final class ResolvingBinaryInstallerService(
     httpTextClient: HttpTextClient,
@@ -36,12 +33,14 @@ private[core] final class ResolvingBinaryInstallerService(
   )
 
   def plan(request: PlanRequest): Either[ResolvePlanError, ResolvedPlan] =
-    resolveSelectedPreparedPlan(request.profile, request.selection).map(_.plan)
+    val validRequest = Objects.requireNonNull(request, "request must not be null")
+    resolveSelectedPreparedPlan(validRequest.profile, validRequest.selection).map(_.plan)
 
   def lock(request: LockRequest): Either[LockCommandError, LockReport] =
+    val validRequest = Objects.requireNonNull(request, "request must not be null")
     for
-      outputPath <- validateLockOutputPath(request.outputPath)
-      prepared   <- resolveSelectedPreparedPlan(request.profile, request.selection)
+      outputPath <- validateLockOutputPath(validRequest.outputPath)
+      prepared   <- resolveSelectedPreparedPlan(validRequest.profile, validRequest.selection)
         .left
         .map(LockCommandError.ResolutionFailed.apply)
       report <- writeLock(prepared, outputPath)
@@ -50,30 +49,39 @@ private[core] final class ResolvingBinaryInstallerService(
   def planWithEvents(
       options: InstallerOptions,
       eventObserver: InstallerEventObserver
-  ): InstallerResult = executeEventedRun(options, eventObserver): (run, _) =>
-    PlanRenderer.render(run.prepared.plan, run.statePath, run.lockedProvenance)
+  ): InstallerResult =
+    val validOptions  = Objects.requireNonNull(options, "options must not be null")
+    val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
+    executeEventedRun(validOptions, validObserver): (run, _) =>
+      PlanRenderer.render(run.prepared.plan, run.statePath, run.lockedProvenance)
 
   def applyWithEvents(
       options: InstallerOptions,
       eventObserver: InstallerEventObserver
-  ): InstallerResult = executeEventedRun(options, eventObserver): (run, eventContext) =>
-    StatefulApplyRunner.run(options, run.prepared, installer, stateStore, eventContext)
+  ): InstallerResult =
+    val validOptions  = Objects.requireNonNull(options, "options must not be null")
+    val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
+    executeEventedRun(validOptions, validObserver): (run, eventContext) =>
+      StatefulApplyRunner.run(validOptions, run.prepared, installer, stateStore, eventContext)
 
   def versions(options: InstallerOptions): InstallerResult =
-    resolveSelectedPreparedPlan(options).fold(
+    val validOptions = Objects.requireNonNull(options, "options must not be null")
+    resolveSelectedPreparedPlan(validOptions).fold(
       renderError,
       VersionsReportRenderer.render(_, httpTextClient)
     )
 
   def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
-    val result =
+    val validOptions     = Objects.requireNonNull(options, "options must not be null")
+    val validLockOptions = Objects.requireNonNull(lockOptions, "lockOptions must not be null")
+    val result           =
       for
         parsedPath <- LegacyPathParser
-          .parse(lockOptions.outputPath)
+          .parse(validLockOptions.outputPath)
           .left
           .map(invalid => LockCommandError.InvalidPath(invalid.path, invalid.message))
         outputPath <- validateLockOutputPath(parsedPath)
-        prepared   <- resolveSelectedPreparedPlan(options)
+        prepared   <- resolveSelectedPreparedPlan(validOptions)
           .left
           .map(LockCommandError.ResolutionFailed.apply)
         report <- writeLock(prepared, outputPath)
@@ -100,18 +108,23 @@ private[core] final class ResolvingBinaryInstallerService(
       eventContext: InstallerEventContext
   ): Either[InstallerResult, PreparedEventedRun] =
     eventContext.emit(InstallerEvent.ResolvingStarted(
-      RenderSafety.display(options.configPath, resolutionOptions.redactions),
+      RenderSafety.display(
+        Option(options.configPath).getOrElse("<null>"),
+        resolutionOptions.redactions
+      ),
       _
     ))
-    // Both plan and apply validate the state path before the lock gate, which downloads every
-    // selected artifact; sharing one pipeline keeps the two commands from drifting apart.
+    // Parse --locked lockPath before manifest resolution (zero network I/O on invalid paths),
+    // and validate state path before the lock gate (which downloads every selected artifact).
     for
+      parsedLockPath <- parseLockPathIfRequested(options)
+        .left.map(error => failed(renderLockCommandError(error), eventContext))
       prepared <- resolveSelectedPreparedPlan(options)
         .left.map(error => failed(renderError(error), eventContext))
       statePath <- validatedStatePath(options, prepared.plan)
         .left.map(error => failed(renderStateError(error), eventContext))
-      validatedLock <- validateLockIfRequested(options, prepared)
-        .left.map(error => failed(renderLegacyLockValidationError(error), eventContext))
+      validatedLock <- validateLockIfRequested(parsedLockPath, prepared)
+        .left.map(error => failed(renderLockedApplyError(error), eventContext))
     yield
       val lockedPrepared = validatedLock.fold(prepared)(_.applyTo(prepared))
       val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
@@ -236,31 +249,24 @@ private[core] final class ResolvingBinaryInstallerService(
     InstallerRunStatus.Failed
   )
 
-  private def validateLockIfRequested(
-      options: InstallerOptions,
-      prepared: PreparedPlan
-  ): Either[LegacyLockValidationError, Option[ValidatedLockApply]] = options.lockedApply match
+  private def parseLockPathIfRequested(
+      options: InstallerOptions
+  ): Either[LockCommandError, Option[Path]] = options.lockedApply match
     case LockedApplyMode.Disabled => Right(None)
     case LockedApplyMode.Enabled  => LegacyPathParser
         .parse(options.lockPath)
         .left
-        .map: invalid =>
-          LegacyLockValidationError.InvalidPath(
-            LockCommandError.InvalidPath(invalid.path, invalid.message)
-          )
-        .flatMap: path =>
-          LockedApplyValidator
-            .validate(prepared, path, lockFileStore, metadataClient)
-            .left
-            .map(LegacyLockValidationError.ValidationFailed.apply)
-            .map(Some(_))
+        .map(invalid => LockCommandError.InvalidPath(invalid.path, invalid.message))
+        .map(Some(_))
 
-  private def renderLegacyLockValidationError(
-      error: LegacyLockValidationError
-  ): InstallerResult = error match
-    case LegacyLockValidationError.InvalidPath(lockError) => renderLockCommandError(lockError)
-    case LegacyLockValidationError.ValidationFailed(lockedApplyError) =>
-      renderLockedApplyError(lockedApplyError)
+  private def validateLockIfRequested(
+      parsedLockPath: Option[Path],
+      prepared: PreparedPlan
+  ): Either[LockedApplyError, Option[ValidatedLockApply]] = parsedLockPath match
+    case None       => Right(None)
+    case Some(path) => LockedApplyValidator
+        .validate(prepared, path, lockFileStore, metadataClient)
+        .map(Some(_))
 
   private def renderLockedApplyError(error: LockedApplyError): InstallerResult = InstallerResult(
     LockedApplyError.renderLines(error, resolutionOptions.redactions),

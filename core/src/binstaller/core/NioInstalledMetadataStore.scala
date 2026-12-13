@@ -228,18 +228,14 @@ private[core] object NioInstalledMetadataStore:
       versionPath,
       InstalledMetadata.renderVersionFile(metadata.version),
       StandardCharsets.UTF_8,
-      StandardOpenOption.CREATE,
-      StandardOpenOption.TRUNCATE_EXISTING,
-      StandardOpenOption.WRITE,
-      LinkOption.NOFOLLOW_LINKS
+      StandardOpenOption.CREATE_NEW,
+      StandardOpenOption.WRITE
     )
     Using.resource(Files.newBufferedWriter(
       checksumPath,
       StandardCharsets.UTF_8,
-      StandardOpenOption.CREATE,
-      StandardOpenOption.TRUNCATE_EXISTING,
-      StandardOpenOption.WRITE,
-      LinkOption.NOFOLLOW_LINKS
+      StandardOpenOption.CREATE_NEW,
+      StandardOpenOption.WRITE
     )): writer =>
       InstalledMetadata.writeChecksumFile(writer, metadata.artifactSha256, metadata.fileChecksums)
     metadata

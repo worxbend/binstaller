@@ -1,5 +1,7 @@
 package binstaller.core
 
+import java.util.Objects
+
 /**
  * The entry point to binstaller's core. Start here.
  *
@@ -76,7 +78,9 @@ object BinaryInstallerService:
    * [[BinaryInstallerConfig]] when deterministic HTTP client cleanup matters.
    */
   def resolving(httpTextClient: HttpTextClient): BinaryInstaller =
-    resolving(httpTextClient, DirectBinaryInstaller.default)
+    val validHttpTextClient =
+      Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
+    resolving(validHttpTextClient, DirectBinaryInstaller.default)
 
   /**
    * Create a resolving service with explicit resolution inputs, primarily for deterministic
@@ -89,11 +93,16 @@ object BinaryInstallerService:
   def resolving(
       httpTextClient: HttpTextClient,
       resolutionOptions: ResolutionOptions
-  ): BinaryInstaller = resolving(
-    httpTextClient,
-    DirectBinaryInstaller.default,
-    resolutionOptions = resolutionOptions
-  )
+  ): BinaryInstaller =
+    val validHttpTextClient =
+      Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
+    val validResolutionOptions =
+      Objects.requireNonNull(resolutionOptions, "resolutionOptions must not be null")
+    resolving(
+      validHttpTextClient,
+      DirectBinaryInstaller.default,
+      resolutionOptions = validResolutionOptions
+    )
 
   /**
    * Create the production resolving service with explicit sudo credential handling.
@@ -105,7 +114,12 @@ object BinaryInstallerService:
   def resolving(
       httpTextClient: HttpTextClient,
       sudoCredentials: SudoCredentialProvider
-  ): BinaryInstaller = resolving(httpTextClient, DirectBinaryInstaller.default(sudoCredentials))
+  ): BinaryInstaller =
+    val validHttpTextClient =
+      Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
+    val validCredentials =
+      Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
+    resolving(validHttpTextClient, DirectBinaryInstaller.default(validCredentials))
 
   /**
    * Create a resolving service with an injected installer and optionally-overridden state, lock
@@ -126,11 +140,11 @@ object BinaryInstallerService:
       resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment(),
       profileSource: ProfileSource = ProfileSource.yamlFile
   ): BinaryInstaller = ResolvingBinaryInstallerService(
-    httpTextClient,
-    resolutionOptions,
-    installer,
-    stateStore,
-    metadataClient,
-    lockFileStore,
-    profileSource
+    Objects.requireNonNull(httpTextClient, "httpTextClient must not be null"),
+    Objects.requireNonNull(resolutionOptions, "resolutionOptions must not be null"),
+    Objects.requireNonNull(installer, "installer must not be null"),
+    Objects.requireNonNull(stateStore, "stateStore must not be null"),
+    Objects.requireNonNull(metadataClient, "metadataClient must not be null"),
+    Objects.requireNonNull(lockFileStore, "lockFileStore must not be null"),
+    Objects.requireNonNull(profileSource, "profileSource must not be null")
   )

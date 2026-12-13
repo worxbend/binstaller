@@ -131,7 +131,7 @@ private[config] object ConfigLoader:
     val decoded = ManifestDecoder.decode(value)
     // An unknown key left no placeholder behind, and its path is the key as the user spelled it:
     // `$` or `plan[0]` would read as a failed block and hide the validator's real errors.
-    val failedPaths = decoded.errors.filterNot(ManifestDecoder.isUnknownField).map(_.path).toSet
+    val failedPaths = decoded.errors.filterNot(YamlDecode.isUnknownField).map(_.path).toSet
     val errors      = decoded.errors ++ ProfileValidator.validate(decoded.value, failedPaths)
     if errors.isEmpty then Right(decoded.value)
     else Left(ConfigLoadError.ValidationFailed(errors))

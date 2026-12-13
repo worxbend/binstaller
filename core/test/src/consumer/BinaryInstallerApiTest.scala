@@ -909,16 +909,17 @@ object BinaryInstallerApiTest extends TestSuite:
         )
       )
 
+      val validSpec = ProfileSpec(
+        policy = policy,
+        vars = Map.empty,
+        versions = Map("gamma" -> VersionSource.Pinned("3.2.1")),
+        plan = Vector(entry)
+      )
       val validProfile = BinaryDistributionProfile.validated(
         apiVersion = ApiVersion.V1Alpha1,
         kind = ManifestKind.BinaryDistributionProfile,
         metadata = metadata,
-        spec = ProfileSpec(
-          policy = policy,
-          vars = Map.empty,
-          versions = Map("gamma" -> VersionSource.Pinned("3.2.1")),
-          plan = Vector(entry)
-        )
+        spec = validSpec
       )
       validProfile match
         case Left(errors) =>
@@ -955,6 +956,170 @@ object BinaryInstallerApiTest extends TestSuite:
         )
       )
       assert(invalidProfile.left.exists(_.exists(_.path.contains("versionRef"))))
+
+      // Null fields and blank required strings fail cleanly as Left(Vector[ValidationError]).
+      assert(BinaryDistributionProfile.validated(null, null, metadata, validSpec).isLeft)
+      assert(BinaryDistributionProfile.validated(
+        ApiVersion.V1Alpha1,
+        ManifestKind.BinaryDistributionProfile,
+        null,
+        null
+      ).isLeft)
+      assert(BinaryDistributionProfile.validated(
+        ApiVersion.V1Alpha1,
+        ManifestKind.BinaryDistributionProfile,
+        metadata,
+        validSpec.copy(policy = policy.copy(appsDir = " "))
+      ).left.exists(_.exists(_.path == "spec.policy.appsDir")))
+
+    test(
+      "ProfileSource, HttpsUrl, RenderSafety, stores, toString redaction, and wiring factories handle nulls safely"
+    ):
+      // ProfileSource & HttpsUrl null handling.
+      assert(
+        ProfileSource.yamlFile.load(null: ProfileInput) ==
+          Left(binstaller.config.ConfigLoadError.ParseFailed("profile input must not be null"))
+      )
+      assert(
+        ProfileSource.yamlText(profileYaml).load(null: ProfileInput) ==
+          Left(binstaller.config.ConfigLoadError.ParseFailed("profile input must not be null"))
+      )
+      assert(
+        ProfileSource.yamlFile.load(null: String) ==
+          Left(binstaller.config.ConfigLoadError.ParseFailed("config path must not be null"))
+      )
+      assert(HttpsUrl.fromString(null) == Left("URL must not be null"))
+
+      val svc = installer(ThrowingHttpTextClient())
+      assert(svc.plan(PlanRequest(null)) ==
+        Left(ResolvePlanError.ConfigLoadFailed(
+          binstaller.config.ConfigLoadError.ParseFailed("profile input must not be null")
+        )))
+      assert(svc.lock(LockRequest(null, Path.of("/tmp/consumer-null.lock.json"))) ==
+        Left(LockCommandError.ResolutionFailed(
+          ResolvePlanError.ConfigLoadFailed(
+            binstaller.config.ConfigLoadError.ParseFailed("profile input must not be null")
+          )
+        )))
+
+      // RenderSafety & SensitiveValueRedactions null handling + plan/apply parity on configPath = null.
+      val redactions = SensitiveValueRedactions(Vector("top-secret-val"))
+      assert(redactions.redact(null) == null)
+      assert(SensitiveValueRedactions.empty.redact(null) == null)
+      assert(RenderSafety.display(null) == "")
+      assert(RenderSafety.display("ok", null) == "ok")
+      assert(RenderSafety.displayLines(null) == Vector.empty)
+      assert(RenderSafety.terminalLine(null) == "")
+      assert(RenderSafety.envValue("HOME", null) == "")
+      assert(RenderSafety.envValue(null, "secret") == "<redacted>")
+
+      val observedEvents = scala.collection.mutable.ArrayBuffer.empty[InstallerEvent]
+      val nullPathOpts   = legacyOptions().copy(configPath = null)
+      val fileService = installer(ThrowingHttpTextClient(), profileSource = ProfileSource.yamlFile)
+      val planNullRes =
+        fileService.planWithEvents(nullPathOpts, event => { val _ = observedEvents += event })
+      val applyNullRes = fileService.apply(nullPathOpts)
+      assert(planNullRes.status == InstallerRunStatus.Failed)
+      assert(applyNullRes.status == InstallerRunStatus.Failed)
+      assert(observedEvents.exists {
+        case InstallerEvent.ResolvingStarted("<null>", _) => true
+        case _                                            => false
+      })
+      assert(observedEvents.exists {
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, _, _, _, _, _, _) => true
+        case _                                                                   => false
+      })
+
+      // LockFileStore.nio & ApplyStateStore.nio null boundaries.
+      val tempDir = java.nio.file.Files.createTempDirectory("binstaller-consumer-null-stores")
+      try
+        assert(LockFileStore.nio.load(null) ==
+          Left(LockFileError.ReadFailed(null, "lock path must not be null")))
+        assert(LockFileStore.nio.save(null, null) ==
+          Left(LockFileError.WriteFailed(null, "lock path must not be null")))
+        val lockTarget = tempDir.resolve("a.lock.json").toAbsolutePath.normalize()
+        assert(LockFileStore.nio.save(lockTarget, null) ==
+          Left(LockFileError.WriteFailed(lockTarget, "lock file must not be null")))
+
+        val stateNpe = assertThrows[NullPointerException] { val _ = ApplyStateStore.nio(null) }
+        assert(stateNpe.getMessage.contains("state directory must not be null"))
+        val stateStore = ApplyStateStore.nio(tempDir)
+        assert(stateStore.load(null) ==
+          Left(ApplyStateError.ReadFailed(null, "state path must not be null")))
+        assert(stateStore.save(null, null) ==
+          Left(ApplyStateError.WriteFailed(null, "state path must not be null")))
+        val stateTarget = tempDir.resolve("a.state.json")
+        assert(stateStore.save(stateTarget, null) ==
+          Left(ApplyStateError.WriteFailed(stateTarget, "apply state must not be null")))
+      finally
+        val _ = java.nio.file.Files.deleteIfExists(tempDir)
+
+      // CommandSpec.toString, CommandExecutionError.toString, and ResolutionOptions.toString redaction + null safety.
+      val secretToken = "super-secret-cmd-42"
+      val secret      = SecretText.fromString(secretToken)
+      try
+        val spec = CommandSpec(
+          argv = Vector("sudo", s"--arg=$secretToken"),
+          cwd = Path.of(s"/tmp/$secretToken"),
+          env = Map("HOME" -> s"/home/$secretToken", "SECRET_KEY" -> "hidden"),
+          input = CommandInput.SecretLine(secret)
+        )
+        val specText = spec.toString
+        assert(!specText.contains(secretToken))
+        assert(!specText.contains("hidden"))
+        assert(specText.contains("<redacted>"))
+
+        val errText = CommandExecutionError(
+          spec,
+          s"failed $secretToken",
+          Some(1),
+          CommandOutput(s"out $secretToken", s"err $secretToken")
+        ).toString
+        assert(!errText.contains(secretToken))
+        assert(errText.contains("<redacted>"))
+      finally secret.destroy()
+
+      // Null fields in toString never throw NPE.
+      assert(CommandSpec(null, null, null, null).toString.contains("CommandSpec("))
+      assert(CommandExecutionError(
+        null,
+        null,
+        None,
+        null
+      ).toString.contains("CommandExecutionError("))
+
+      val hostSecret = "host-secret-token-99"
+      val optsStr    = ResolutionOptions(
+        Map("API_TOKEN" -> hostSecret, "HOME" -> "/home/user"),
+        HostPlatform(s"linux-\u001b[31m$hostSecret", "amd64\nforged")
+      ).toString
+      assert(!optsStr.contains(hostSecret))
+      assert(!optsStr.contains("\u001b"))
+      assert(!optsStr.contains("\n"))
+      assert(ResolutionOptions(null, null, null).toString.contains("ResolutionOptions("))
+
+      // Public wiring factories and event observers fail fast with descriptive NPEs.
+      def assertNpeContains(fragment: String)(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains(fragment)))
+
+      assertNpeContains("onWarning")(InstallFileSystem.nio(null))
+      assertNpeContains("delegate")(new DelegatingInstallFileSystem(null) {})
+      assertNpeContains("downloadClient")(DirectBinaryInstaller(null, InstallFileSystem.nio))
+      assertNpeContains("sudoCredentials")(DirectBinaryInstaller.default(null))
+      assertNpeContains("sudoCredentials")(DirectBinaryInstaller.useDefault(null)(_ => ()))
+      assertNpeContains("httpTextClient")(BinaryInstallerService.resolving(null: HttpTextClient))
+      assertNpeContains("use")(BinaryDownloadClient.useJdk(null))
+      assertNpeContains("use")(BinaryMetadataClient.useJdk(null))
+      assertNpeContains("use")(HttpTextClient.useJdk(null))
+      assertNpeContains("profile")(PlanResolver.resolve(
+        null,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+        ThrowingHttpTextClient()
+      ))
+      assertNpeContains("progressObserver")(InstallerEventObserver.fromDownloadProgress(null))
+      assertNpeContains("eventObserver")(svc.planWithEvents(legacyOptions(), null))
+      assertNpeContains("eventObserver")(svc.applyWithEvents(legacyOptions(), null))
 
   private def installer(
       httpTextClient: HttpTextClient,

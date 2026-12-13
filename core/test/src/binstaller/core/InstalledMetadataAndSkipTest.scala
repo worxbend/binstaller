@@ -1767,3 +1767,42 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(InstalledToolProbe.metadataConsistentIfPresent(tool, recordingFs))
       assert(observedDirs.nonEmpty)
       assert(observedDirs.forall(_ == expectedNorm))
+
+    test(
+      "InstalledToolProbe.isStatefulInstallPresent short-circuits before full-tree checksum verification when an executable is missing"
+    ):
+      val tempRoot     = tempDirectory("probe-stateful-short-circuit")
+      val installDir   = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val binDir       = Files.createDirectories(installDir.resolve("bin"))
+      val exePath      = binDir.resolve("alpha")
+      val payloadBytes = "alpha-bin".getBytes(StandardCharsets.UTF_8)
+      Files.write(exePath, payloadBytes)
+      val artifactSha = digest(sha256(payloadBytes))
+      val _ = NioInstalledMetadataStore.writeToStagingDir(installDir, "1.0.0", artifactSha)
+        .getOrElse(abort("expected metadata write"))
+      // Delete the executable so artifactsAndLinksPresent fails immediately.
+      Files.delete(exePath)
+
+      var metadataReads  = 0
+      var checksumChecks = 0
+      val countingFs     = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def readInstalledMetadata(dir: Path): Option[InstalledMetadata] =
+          metadataReads += 1
+          super.readInstalledMetadata(dir)
+        override def verifyInstalledChecksums(dir: Path, meta: InstalledMetadata): Boolean =
+          checksumChecks += 1
+          super.verifyInstalledChecksums(dir, meta)
+
+      val tool = directTool(installDir)
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        countingFs,
+        InstalledToolProbe.MetadataVerification.Required
+      ))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        countingFs,
+        InstalledToolProbe.MetadataVerification.IfPresent
+      ))
+      assert(metadataReads == 0)
+      assert(checksumChecks == 0)

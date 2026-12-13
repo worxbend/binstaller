@@ -1269,6 +1269,22 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(modeResult.isLeft)
       assert(!Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS))
 
+      // Also reject when stagingDir itself is a symbolic link to an external directory.
+      val externalRoot = Files.createDirectories(tempRoot.resolve("external-root"))
+      val extRootBin   = Files.createDirectories(externalRoot.resolve("bin"))
+      val extTarget    = Files.writeString(extRootBin.resolve("alpha"), "untouched")
+      val initialPerms = Files.getPosixFilePermissions(extTarget)
+      val symStage     = Files.createSymbolicLink(tempRoot.resolve("sym-stage"), externalRoot)
+      val symModeRes   = NioInstallFileSystem.applyExecutableModes(
+        StagedInstall(symStage, installDir),
+        Vector(ExecutableModeRequest(
+          "bin/alpha",
+          ExecutableInstallMode.fromString("0700").toOption.get
+        ))
+      )
+      assert(symModeRes.isLeft)
+      assert(Files.getPosixFilePermissions(extTarget) == initialPerms)
+
       val liveDir = Files.createDirectories(tempRoot.resolve("live-alpha"))
       Files.createSymbolicLink(liveDir.resolve("bin"), externalBin)
       val verifyResult = InstalledToolProbe.verifyExecutablesUnder(

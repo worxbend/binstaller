@@ -71,8 +71,16 @@ object UrlProvenance:
   def redirectChainForDisplay(provenance: UrlProvenance): String =
     redirectChain(provenance.withoutRedirectQueries)
 
-  given ReadWriter[UrlRedirectHop] = macroRW
-  given ReadWriter[UrlProvenance]  = macroRW
+  given ReadWriter[UrlRedirectHop] =
+    PersistedJson.strictReadWriter(macroRW[UrlRedirectHop], "URL redirect hop"): hop =>
+      PersistedJson.requireField(hop.from, "from")
+      PersistedJson.requireField(hop.to, "to")
+
+  given ReadWriter[UrlProvenance] =
+    PersistedJson.strictReadWriter(macroRW[UrlProvenance], "URL provenance"): provenance =>
+      PersistedJson.requireField(provenance.initialUrl, "initialUrl")
+      PersistedJson.requireField(provenance.finalUrl, "finalUrl")
+      PersistedJson.requireVectorElements(provenance.redirects, "redirects")
 
   // Plain text cut, not URI parsing: lock files are hand-editable, so the value may not be a URI.
   private def withoutQuery(url: String): String =

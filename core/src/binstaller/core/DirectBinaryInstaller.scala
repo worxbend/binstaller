@@ -3,6 +3,7 @@ package binstaller.core
 import binstaller.config.SymlinkPrivilege
 
 import java.net.http.HttpClient
+import java.util.Objects
 import scala.util.Using
 
 /** Installer that applies resolved direct-binary and archive-backed tools. */
@@ -12,6 +13,10 @@ final class DirectBinaryInstaller(
     commandExecutor: CommandExecutor = CommandExecutor.process,
     sudoCredentials: SudoCredentialProvider = SudoCredentialProvider.unavailable
 ):
+  val _ = Objects.requireNonNull(downloadClient, "downloadClient must not be null")
+  val _ = Objects.requireNonNull(fileSystem, "fileSystem must not be null")
+  val _ = Objects.requireNonNull(commandExecutor, "commandExecutor must not be null")
+  val _ = Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
 
   private val pipeline =
     ToolInstallPipeline(downloadClient, fileSystem, commandExecutor, sudoCredentials)
@@ -86,11 +91,13 @@ object DirectBinaryInstaller:
    * matters.
    */
   def default(sudoCredentials: SudoCredentialProvider): DirectBinaryInstaller =
+    val validCredentials =
+      Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
     DirectBinaryInstaller(
       BinaryDownloadClient.jdk,
       NioInstallFileSystem,
       CommandExecutor.process,
-      sudoCredentials
+      validCredentials
     )
 
   /**
@@ -105,18 +112,24 @@ object DirectBinaryInstaller:
    * `HttpClient` closed deterministically after `use`.
    */
   def useDefault[A](sudoCredentials: SudoCredentialProvider)(use: DirectBinaryInstaller => A): A =
-    useWithHttpClientFactory(sudoCredentials, () => RuntimeHttpClient.create())(use)
+    val validCredentials =
+      Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
+    val validUse = Objects.requireNonNull(use, "use must not be null")
+    useWithHttpClientFactory(validCredentials, () => RuntimeHttpClient.create())(validUse)
 
   private[core] def useWithHttpClientFactory[A](
       sudoCredentials: SudoCredentialProvider,
       createHttpClient: () => HttpClient
-  )(use: DirectBinaryInstaller => A): A = Using.resource(LazyManagedHttpClient(createHttpClient)):
-    managedClient =>
-      use(
+  )(use: DirectBinaryInstaller => A): A =
+    val validCredentials =
+      Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
+    val validUse = Objects.requireNonNull(use, "use must not be null")
+    Using.resource(LazyManagedHttpClient(createHttpClient)): managedClient =>
+      validUse(
         DirectBinaryInstaller(
           JdkBinaryDownloadClient.lazyClient(() => managedClient.acquire()),
           NioInstallFileSystem,
           CommandExecutor.process,
-          sudoCredentials
+          validCredentials
         )
       )

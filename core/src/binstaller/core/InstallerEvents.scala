@@ -6,6 +6,7 @@ import binstaller.config.ToolName
 import java.time.Duration
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.Objects
 import ox.Ox
 import ox.channels.Actor
 import ox.channels.BufferCapacity
@@ -125,18 +126,20 @@ object InstallerEventObserver:
   def fromDownloadProgress(
       progressObserver: BinaryDownloadProgressObserver
   ): InstallerEventObserver =
-    if progressObserver eq BinaryDownloadProgressObserver.none then none
+    val validObserver =
+      Objects.requireNonNull(progressObserver, "progressObserver must not be null")
+    if validObserver eq BinaryDownloadProgressObserver.none then none
     else
       event =>
         event match
           case InstallerEvent.DownloadProgress(_, url, downloadedBytes, totalBytes, status, _, _) =>
             status match
               case DownloadProgressStatus.Started =>
-                progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
-              case DownloadProgressStatus.Advanced => progressObserver.onProgress(
+                validObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
+              case DownloadProgressStatus.Advanced => validObserver.onProgress(
                   BinaryDownloadProgress.Advanced(url, downloadedBytes, totalBytes)
                 )
-              case DownloadProgressStatus.Finished => progressObserver.onProgress(
+              case DownloadProgressStatus.Finished => validObserver.onProgress(
                   BinaryDownloadProgress.Finished(url, downloadedBytes, totalBytes)
                 )
           case _ => ()
@@ -150,7 +153,8 @@ private[core] final case class InstallerEventContext(
 
   def emit(event: Duration => InstallerEvent): Unit =
     if observer ne InstallerEventObserver.none then
-      try observer.onEvent(event(elapsedTime))
+      val builtEvent = event(elapsedTime)
+      try observer.onEvent(builtEvent)
       catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
   def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
