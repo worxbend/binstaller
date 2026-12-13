@@ -27,7 +27,8 @@ private[config] object ConfigLoader:
 
   /** Read, parse, and validate a YAML profile from disk. */
   def load(path: Path): Either[ConfigLoadError, BinaryDistributionProfile] =
-    readConfigText(path).left.map(ConfigLoadError.ReadFailed(path, _)).flatMap(loadString)
+    if path == null then Left(ConfigLoadError.ParseFailed("config path must not be null"))
+    else readConfigText(path).left.map(ConfigLoadError.ReadFailed(path, _)).flatMap(loadString)
 
   /** Parse and validate raw YAML profile text. */
   def loadString(yaml: String): Either[ConfigLoadError, BinaryDistributionProfile] =

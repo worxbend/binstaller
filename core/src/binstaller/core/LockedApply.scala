@@ -25,21 +25,32 @@ final case class LockedApplyProvenance(path: Path, tools: Map[ToolName, LockFile
    * and the tool's own source says where the value came from.
    */
   private[core] def applyTo(prepared: PreparedPlan): PreparedPlan =
-    prepared.copy(plan = prepared.plan.copy(tools = prepared.plan.tools.map: tool =>
-      lockedChecksum(tool).fold(tool): checksum =>
-        tool.copy(download = tool.download.copy(checksum = Some(checksum)))))
+    LockedApplyProvenance.overlayLockedChecksums(prepared, path, lockedDigest)
 
-  private def lockedChecksum(tool: ResolvedTool): Option[ResolvedChecksum] =
-    if tool.download.checksum.nonEmpty then None
+  private def lockedDigest(toolName: ToolName): Option[Sha256Digest] =
+    for
+      checksum <- tools.get(toolName).flatMap(_.checksum)
+      if checksum.algorithm == ChecksumAlgorithm.Sha256.value
+      digest <- Sha256Digest.fromString(checksum.value).toOption
+    yield digest
+
+/** Helpers for overlaying validated locked checksums onto a prepared plan. */
+object LockedApplyProvenance:
+
+  private[core] def overlayLockedChecksums(
+      prepared: PreparedPlan,
+      lockPath: Path,
+      lookup: ToolName => Option[Sha256Digest]
+  ): PreparedPlan = prepared.copy(plan = prepared.plan.copy(tools = prepared.plan.tools.map: tool =>
+    if tool.download.checksum.nonEmpty then tool
     else
-      for
-        checksum <- tools.get(tool.name).flatMap(_.checksum)
-        digest   <- Sha256Digest.fromString(checksum.value).toOption
-      yield ResolvedChecksum(
-        ChecksumAlgorithm.Sha256,
-        digest,
-        ResolvedChecksumSource.Locked(path)
-      )
+      lookup(tool.name).fold(tool): digest =>
+        val checksum = ResolvedChecksum(
+          ChecksumAlgorithm.Sha256,
+          digest,
+          ResolvedChecksumSource.Locked(lockPath)
+        )
+        tool.copy(download = tool.download.copy(checksum = Some(checksum)))))
 
 /** Validated lock provenance paired with the parsed SHA-256 digests produced during validation. */
 private[core] final case class ValidatedLockApply(
@@ -48,16 +59,7 @@ private[core] final case class ValidatedLockApply(
 ):
 
   def applyTo(prepared: PreparedPlan): PreparedPlan =
-    prepared.copy(plan = prepared.plan.copy(tools = prepared.plan.tools.map: tool =>
-      if tool.download.checksum.nonEmpty then tool
-      else
-        digests.get(tool.name).fold(tool): digest =>
-          val checksum = ResolvedChecksum(
-            ChecksumAlgorithm.Sha256,
-            digest,
-            ResolvedChecksumSource.Locked(provenance.path)
-          )
-          tool.copy(download = tool.download.copy(checksum = Some(checksum)))))
+    LockedApplyProvenance.overlayLockedChecksums(prepared, provenance.path, digests.get)
 
 /** Expected locked-apply gate failure. */
 enum LockedApplyError:
@@ -72,8 +74,7 @@ object LockedApplyError:
       error: LockedApplyError,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): Vector[String] = error match
-    case LockedApplyError.LockFile(lockError) =>
-      Vector(RenderSafety.display(LockFileError.render(lockError), redactions))
+    case LockedApplyError.LockFile(lockError) => Vector(LockFileError.render(lockError, redactions))
     case LockedApplyError.Incompatible(path, message) =>
       Vector(RenderSafety.display(s"locked apply refused by $path: $message", redactions))
 

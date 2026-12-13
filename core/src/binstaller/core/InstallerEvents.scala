@@ -107,6 +107,15 @@ trait InstallerEventObserver:
    */
   def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit = ()
 
+  /**
+   * Receive notification that an in-flight download for `toolName` was cancelled before completing
+   * (for example due to fail-fast cancellation from a sibling tool failure).
+   *
+   * Default is a no-op so existing observers and single-abstract-method lambdas remain source- and
+   * binary-compatible.
+   */
+  def onDownloadCancelled(toolName: ToolName): Unit = ()
+
 /** Installer event observer constructors and adapters. */
 object InstallerEventObserver:
   /** Observer that ignores all installer events. */
@@ -149,6 +158,11 @@ private[core] final case class InstallerEventContext(
       try observer.onDownloadFailed(toolName, url, reason)
       catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
+  def emitDownloadCancelled(toolName: ToolName): Unit =
+    if observer ne InstallerEventObserver.none then
+      try observer.onDownloadCancelled(toolName)
+      catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+
   def serialized(using Ox, BufferCapacity): InstallerEventContext =
     if observer eq InstallerEventObserver.none then this
     else
@@ -157,7 +171,10 @@ private[core] final case class InstallerEventContext(
         override def onEvent(event: InstallerEvent): Unit = askActor(sink.ask(_.emit(event)))
 
         override def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
-          askActor(sink.ask(_.emitDownloadFailed(toolName, url, reason))))
+          askActor(sink.ask(_.emitDownloadFailed(toolName, url, reason)))
+
+        override def onDownloadCancelled(toolName: ToolName): Unit =
+          askActor(sink.ask(_.emitDownloadCancelled(toolName))))
 
   private def askActor(call: => Unit): Unit =
     try call
@@ -197,7 +214,9 @@ private[core] object InstallerEventContext:
   // and one diagnostic line, not the install.
   private[core] def observerFailed(error: Throwable): Unit =
     val _ = Try(System.err.println(
-      s"binstaller: event observer failed: ${Diagnostics.describe(error)}"
+      RenderSafety.terminalLine(
+        s"binstaller: event observer failed: ${Diagnostics.describe(error)}"
+      )
     ))
 
 private[core] final class SerializedInstallerEventSink(observer: InstallerEventObserver):
@@ -208,6 +227,10 @@ private[core] final class SerializedInstallerEventSink(observer: InstallerEventO
 
   def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
     try observer.onDownloadFailed(toolName, url, reason)
+    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+
+  def emitDownloadCancelled(toolName: ToolName): Unit =
+    try observer.onDownloadCancelled(toolName)
     catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
 /** Terminal result emitted for state persistence and renderer summaries. */

@@ -27,25 +27,30 @@ enum ApplyStateError:
 /** Rendering helpers for expected state-file failures. */
 object ApplyStateError:
 
-  /** Render a state failure into a concise user-facing line. */
-  def render(error: ApplyStateError): String = error match
-    case ApplyStateError.InvalidPath(path, message)  => s"state path '$path' is invalid: $message"
-    case ApplyStateError.ReadFailed(path, message)   => s"state read failed for $path: $message"
-    case ApplyStateError.WriteFailed(path, message)  => s"state write failed for $path: $message"
-    case ApplyStateError.DecodeFailed(path, message) => s"state decode failed for $path: $message"
-    case ApplyStateError.UnsupportedSchema(path, expected, actual) =>
-      s"state file $path uses schema version $actual, expected $expected; " +
-        "rerun with --reset-state to ignore saved state"
-    case ApplyStateError.IncompatibleState(
-          path,
-          expectedProfileName,
-          actualProfileName,
-          expectedFingerprint,
-          actualFingerprint
-        ) =>
-      s"state file $path does not match this manifest: expected profile '$expectedProfileName' " +
-        s"with fingerprint $expectedFingerprint, found profile '$actualProfileName' with " +
-        s"fingerprint $actualFingerprint; rerun with --reset-state to ignore saved state"
+  /** Render a state failure into a concise scrubbed user-facing line. */
+  def render(error: ApplyStateError): String = render(error, SensitiveValueRedactions.empty)
+
+  /** Render a state failure into a concise scrubbed and redacted user-facing line. */
+  def render(error: ApplyStateError, redactions: SensitiveValueRedactions): String =
+    val raw = error match
+      case ApplyStateError.InvalidPath(path, message)  => s"state path '$path' is invalid: $message"
+      case ApplyStateError.ReadFailed(path, message)   => s"state read failed for $path: $message"
+      case ApplyStateError.WriteFailed(path, message)  => s"state write failed for $path: $message"
+      case ApplyStateError.DecodeFailed(path, message) => s"state decode failed for $path: $message"
+      case ApplyStateError.UnsupportedSchema(path, expected, actual) =>
+        s"state file $path uses schema version $actual, expected $expected; " +
+          "rerun with --reset-state to ignore saved state"
+      case ApplyStateError.IncompatibleState(
+            path,
+            expectedProfileName,
+            actualProfileName,
+            expectedFingerprint,
+            actualFingerprint
+          ) =>
+        s"state file $path does not match this manifest: expected profile '$expectedProfileName' " +
+          s"with fingerprint $expectedFingerprint, found profile '$actualProfileName' with " +
+          s"fingerprint $actualFingerprint; rerun with --reset-state to ignore saved state"
+    RenderSafety.display(raw, redactions)
 
 /** Serialized apply state tied to a profile name and manifest fingerprint. */
 final case class ApplyState(

@@ -1497,6 +1497,55 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(decorator.hasInstalledMetadata(target))
       assert(called.size == 16)
 
+    test(
+      "throwing BinaryDownloadClient maps to DownloadFailed in both synchronous and parallel paths"
+    ):
+      val tempRoot   = tempDirectory("core-throwing-download-client")
+      val installDir = tempRoot.resolve("apps/alpha")
+      val tool       = directTool(installDir)
+      val policy     = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+      val throwing   = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          throw new RuntimeException("socket explosion")
+
+      val installer = DirectBinaryInstaller(throwing, InstallFileSystem.nio)
+
+      // 1) Synchronous path returns Left(DownloadFailed) rather than letting the exception escape.
+      val syncResult = installer.installTool(tool)
+      assert(syncResult match
+        case Left(ToolInstallError.DownloadFailed(toolId, url, msg, None)) => toolId == tool.name &&
+          url == tool.download.url &&
+          msg.contains("socket explosion")
+        case other => abort(s"expected DownloadFailed, got $other"))
+
+      // 2) Parallel path classifies as DownloadFailed (not StagingFailed) and emits onDownloadFailed once.
+      val failedCalls = java.util.concurrent.atomic.AtomicInteger(0)
+      val observer    = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit = ()
+        override def onDownloadFailed(
+            toolName: binstaller.config.ToolName,
+            url: String,
+            reason: String
+        ): Unit =
+          val _ = failedCalls.incrementAndGet()
+      val plan   = ResolvedPlan(policy, Vector(tool))
+      val parRes = installer.installPlanWithContext(
+        plan,
+        ApplyRunContext(
+          policy = policy,
+          redactions = plan.redactions,
+          eventContext = InstallerEventContext.start(observer),
+          applyParallelism = parallelism(2)
+        )
+      )
+      assert(parRes.status == InstallerRunStatus.Failed)
+      assert(failedCalls.get() == 1)
+      assert(parRes.lines.exists(_.contains("download:")))
+      assert(!parRes.lines.exists(_.contains("staging:")))
+
   // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
   // there. Printing that keeps a green run from claiming a check it did not make.
   private def notVerified(test: String, reason: String): Unit =

@@ -71,19 +71,31 @@ private[core] final case class ArchiveCopyPlan(
 private[core] object ArchiveCopyPlan:
 
   def build(archive: ResolvedArchive, stagingDir: Path): Either[String, ArchiveCopyPlan] =
+    val normalizedStaging = stagingDir.toAbsolutePath.normalize()
     for
       files <- collectEither(archive.files.map: mapping =>
         for
           source <- ArchivePathSyntax.normalize(mapping.from)
           target <- ArchivePathSyntax.resolveInside(stagingDir, mapping.to)
+          _      <- rejectReservedMetadataTarget(normalizedStaging, target, mapping.to)
         yield source -> ArchiveFileTarget(target, mapping.from))
       directories <- collectEither(archive.directories.map: mapping =>
         for
           source     <- ArchivePathSyntax.normalize(mapping.from)
           targetRoot <- ArchivePathSyntax.resolveInside(stagingDir, mapping.to)
+          _          <- rejectReservedMetadataTarget(normalizedStaging, targetRoot, mapping.to)
         yield ArchiveDirPrefix(source, targetRoot, mapping.from))
       _ <- rejectDuplicateSources(files.map(_._1) ++ directories.map(_.source))
     yield ArchiveCopyPlan(VectorMap.from(files), directories)
+
+  private def rejectReservedMetadataTarget(
+      normalizedStaging: Path,
+      target: Path,
+      rawTarget: String
+  ): Either[String, Unit] =
+    if ResolvedPathValidator.isReservedMetadataPath(normalizedStaging, target) then
+      Left(s"archive target must not target reserved binstaller metadata: $rawTarget")
+    else Right(())
 
   private def rejectDuplicateSources(sources: Vector[String]): Either[String, Unit] =
     val seen = mutable.HashSet.empty[String]
@@ -129,8 +141,11 @@ private[core] final class ExtractionRun(
 
   // nanoTime rather than currentTimeMillis: the budget measures elapsed work and must not move
   // with wall-clock adjustments. Subtraction is overflow-safe across a nanoTime wrap.
-  def checkDeadline(): Unit = if System.nanoTime() - deadlineNanos > 0L then
-    throw IllegalArgumentException("archive extraction exceeded time budget")
+  def checkDeadline(): Unit =
+    if Thread.currentThread().isInterrupted then
+      throw new InterruptedException("archive extraction interrupted")
+    if System.nanoTime() - deadlineNanos > 0L then
+      throw IllegalArgumentException("archive extraction exceeded time budget")
 
   def register(name: String): Unit = if !seenSources.add(name) then
     throw IllegalArgumentException(s"duplicate archive member: $name")
@@ -149,6 +164,10 @@ private[core] final class ExtractionRun(
     val directoryTargets = plan.directoryPrefixes.flatMap(resolveDirectoryTarget(name, _))
     val targets          = fileTarget ++ directoryTargets
     targets.foreach: target =>
+      if ResolvedPathValidator.isReservedMetadataPath(normalizedStagingDir, target) then
+        throw IllegalArgumentException(
+          s"archive member must not target reserved binstaller metadata: $name"
+        )
       if !usedTargets.add(target) then
         throw IllegalArgumentException(s"multiple archive members map to $target")
     targets
@@ -160,14 +179,14 @@ private[core] final class ExtractionRun(
       val relative = name.stripPrefix(prefix.prefix)
       // `name` has already passed ArchivePathSyntax.normalize (POSIX relative, no traversal or
       // control chars) and `prefix.targetRoot` passed resolveInside(stagingDir, mapping.to).
-      val target =
-        if relative.isEmpty || relative == "." then prefix.targetRoot
-        else
-          val resolved = prefix.targetRoot.resolve(relative).normalize()
-          if resolved.startsWith(prefix.targetRoot) && resolved.startsWith(normalizedStagingDir)
-          then resolved
-          else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
-      Some(target)
+      if relative.isEmpty || relative == "." then
+        throw IllegalArgumentException(
+          s"archive file member must not map onto directory root: $name"
+        )
+      val resolved = prefix.targetRoot.resolve(relative).normalize()
+      if resolved.startsWith(prefix.targetRoot) && resolved.startsWith(normalizedStagingDir)
+      then Some(resolved)
+      else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
 
   def finish(): Unit =
     plan.files.foreach: (source, entry) =>

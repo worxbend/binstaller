@@ -220,12 +220,7 @@ private[core] final class ToolInstallPipeline(
       try downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver)
       catch
         case scala.util.control.NonFatal(error) =>
-          eventContext.emitDownloadFailed(
-            tool.name,
-            RenderSafety.display(tool.download.url, redactions),
-            RenderSafety.display(Diagnostics.describe(error), redactions)
-          )
-          throw error
+          Left(BinaryDownloadError(tool.download.url, Diagnostics.describe(error)))
     result.left.map: error =>
       val safeUrl     = RenderSafety.display(error.url, redactions)
       val safeMessage = RenderSafety.display(error.message, redactions)

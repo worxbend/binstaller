@@ -37,6 +37,9 @@ private[cli] final class CliApplyEventRenderer(
     stateLock.synchronized:
       retireAsFailed(toolName)
 
+  override def onDownloadCancelled(toolName: ToolName): Unit = stateLock.synchronized:
+    retireSilently(toolName)
+
   def finish(): Unit = stateLock.synchronized:
     activeDownloads.clear()
     display.finish()

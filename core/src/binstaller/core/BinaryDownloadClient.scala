@@ -101,17 +101,12 @@ object BinaryDownloadClient:
   /**
    * JDK HTTP implementation configured with explicit body size and timeout limits.
    *
-   * Defers allocating the underlying `HttpClient` until the first request.
+   * Defers allocating the underlying `HttpClient` until the first request passes URL and host
+   * validation.
    */
-  def jdk(limits: BinaryDownloadLimits): BinaryDownloadClient = new BinaryDownloadClient:
-    private lazy val delegate: BinaryDownloadClient =
-      JdkBinaryDownloadClient(RuntimeHttpClient.create(), limits)
-
-    def downloadArtifactWithProvenance(
-        url: String,
-        progressObserver: BinaryDownloadProgressObserver
-    ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
-      delegate.downloadArtifactWithProvenance(url, progressObserver)
+  def jdk(limits: BinaryDownloadLimits): BinaryDownloadClient =
+    lazy val client: HttpClient = RuntimeHttpClient.create()
+    JdkBinaryDownloadClient.lazyClient(() => client, limits = limits)
 
   /** Use a JDK binary download client backed by an owned `HttpClient` closed after `use`. */
   def useJdk[A](use: BinaryDownloadClient => A): A = useJdk(BinaryDownloadLimits.default)(use)

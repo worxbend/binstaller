@@ -46,10 +46,13 @@ private[core] object NioInstalledMetadataStore:
       val collected = Vector.newBuilder[(String, Path)]
       val visitor   = new SimpleFileVisitor[Path]:
         override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
-          if attrs.isRegularFile && !attrs.isSymbolicLink then
+          if Thread.currentThread().isInterrupted then
+            throw new InterruptedException("installed metadata scan interrupted")
+          if attrs.isRegularFile && !attrs.isSymbolicLink &&
+            !ResolvedPathValidator.isReservedMetadataPath(normalizedRoot, file)
+          then
             val relative = InstalledMetadata.normalizeRelativePath(normalizedRoot.relativize(file))
-            if !InstalledMetadata.metadataFileNames.contains(relative) then
-              val _ = collected += (relative -> file)
+            val _        = collected += (relative -> file)
           FileVisitResult.CONTINUE
       val _ = Files.walkFileTree(normalizedRoot, visitor)
       collected.result()
@@ -75,8 +78,8 @@ private[core] object NioInstalledMetadataStore:
       normalizedVersion <- InstalledMetadata
         .parseVersionFile(version)
         .toRight(s"invalid version value for ${InstalledMetadata.versionFileName}")
-      _             <- rejectSymlinkTarget(versionPath, InstalledMetadata.versionFileName)
-      _             <- rejectSymlinkTarget(checksumPath, InstalledMetadata.checksumFileName)
+      _ <- rejectExistingMetadataTarget(versionPath, InstalledMetadata.versionFileName)
+      _ <- rejectExistingMetadataTarget(checksumPath, InstalledMetadata.checksumFileName)
       fileChecksums <- computeFileChecksums(normalizedStaging)
       metadata = InstalledMetadata(normalizedVersion, artifactSha256, fileChecksums)
       written <- writeMetadataFiles(versionPath, checksumPath, metadata)
@@ -150,9 +153,11 @@ private[core] object NioInstalledMetadataStore:
       readSoFar += bytes
       if readSoFar > maxBytes then throw ChecksumLimitExceededException()
 
-  private def rejectSymlinkTarget(path: Path, fileName: String): Either[String, Unit] =
+  private def rejectExistingMetadataTarget(path: Path, fileName: String): Either[String, Unit] =
     if Files.isSymbolicLink(path) then
       Left(s"refusing to write $fileName through a symbolic link")
+    else if Files.exists(path, LinkOption.NOFOLLOW_LINKS) then
+      Left(s"refusing to overwrite pre-existing $fileName in staging directory")
     else Right(())
 
   // Stream `.binstaller-checksum` line-by-line through a byte-bounded UTF-8 reader so peak heap
@@ -179,6 +184,8 @@ private[core] object NioInstalledMetadataStore:
     var error         = Option.empty[String]
     val iter          = files.iterator
     while iter.hasNext && error.isEmpty do
+      if Thread.currentThread().isInterrupted then
+        throw new InterruptedException("installed metadata hashing interrupted")
       val (relative, path) = iter.next()
       digestRegularFile(path, messageDigest, buffer) match
         case Right(digest) => val _ = builder += InstalledFileChecksum(relative, digest)

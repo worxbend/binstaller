@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import scala.jdk.CollectionConverters.*
 import upickle.default.read
 import upickle.default.write
 
@@ -1426,3 +1427,53 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(siblingRes.status == InstallerRunStatus.Failed)
       assert(observerCalls.get() == 1)
       assert(Files.readString(gammaDir.resolve("bin/gamma")) == "beta-ok")
+
+    test(
+      "ApplyEventAdapter.downloadProgressObserver is race-free under concurrent URL updates and observerFailed scrubs stderr"
+    ):
+      val secretA    = "secret-alpha-1111"
+      val secretB    = "secret-beta-2222"
+      val redactions = SensitiveValueRedactions(Vector(secretA, secretB))
+      val urlA       = s"https://example.invalid/a?tok=$secretA"
+      val urlB       = s"https://example.invalid/b?tok=$secretB"
+      val safeA      = "https://example.invalid/a?tok=<redacted>"
+      val safeB      = "https://example.invalid/b?tok=<redacted>"
+      val observed   = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val ctx        = InstallerEventContext.start:
+        case p: InstallerEvent.DownloadProgress => val _ = observed.add(p.url)
+        case _                                  => ()
+      val observer = ApplyEventAdapter.downloadProgressObserver(
+        directTool(Path.of("/tmp/alpha")),
+        ctx,
+        redactions
+      )
+
+      val threads = (0 until 4).map: idx =>
+        new Thread(() =>
+          var i = 0
+          while i < 200 do
+            val url = if (i + idx) % 2 == 0 then urlA else urlB
+            observer.onProgress(BinaryDownloadProgress.Advanced(url, i.toLong, Some(200L)))
+            i += 1
+        )
+      threads.foreach(_.start())
+      threads.foreach(_.join(5000L))
+      assert(threads.forall(!_.isAlive))
+      val urls = observed.asScala.toVector
+      assert(urls.size == 800)
+      assert(urls.forall(u => u == safeA || u == safeB))
+
+      // observerFailed scrubs ANSI escapes, bidi overrides, and newlines before printing to stderr.
+      val capturedErr = java.io.ByteArrayOutputStream()
+      val originalErr = System.err
+      try
+        System.setErr(java.io.PrintStream(capturedErr, true, StandardCharsets.UTF_8))
+        InstallerEventContext.observerFailed(
+          new RuntimeException("boom \u001b[31m\u202e\nforged")
+        )
+      finally System.setErr(originalErr)
+      val errText = capturedErr.toString(StandardCharsets.UTF_8).stripSuffix("\n")
+      assert(errText.contains("binstaller: event observer failed:"))
+      assert(!errText.contains("\u001b"))
+      assert(!errText.contains("\u202e"))
+      assert(!errText.contains("\n"))

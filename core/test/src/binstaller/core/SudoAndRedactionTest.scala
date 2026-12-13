@@ -895,3 +895,33 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(Files.readString(betaDir.resolve("bin/beta")) == "existing-beta")
       assert(credentials.requests.map(_.toolName.value) == Vector("alpha"))
       assert(!executor.commands.exists(_.argv.exists(_.contains(betaLink.toString))))
+
+    test(
+      "ProcessCommandExecutor caps post-exit pipe drain when a reparented grandchild retains stdio"
+    ):
+      val tempRoot = tempDirectory("core-reparented-grandchild-drain")
+      val pidFile  = tempRoot.resolve("grandchild.pid")
+      // Spawn a detached grandchild (new session/double-fork) that inherits stdout/stderr and
+      // sleeps 30s while the immediate shell exits immediately with status 0.
+      val script = s"""(sleep 30 & echo $$! > '${pidFile.toAbsolutePath}') </dev/null &
+                      |sleep 0.05
+                      |echo parent-done
+                      |""".stripMargin
+      val executor = CommandExecutor.processWithTimeout(java.time.Duration.ofSeconds(60))
+      val start    = System.nanoTime()
+      val result   = executor.run(CommandSpec(
+        Vector("/bin/sh", "-c", script),
+        tempRoot,
+        CommandEnvironment.baseline
+      ))
+      val elapsedSeconds = (System.nanoTime() - start) / 1_000_000_000.0
+      try
+        assert(result.isRight)
+        // Must finish within the short post-exit grace window (~2s), far below the 60s timeout.
+        assert(elapsedSeconds < 10.0)
+      finally
+        // Clean up the background sleep grandchild so the test leaves no orphan process.
+        if Files.exists(pidFile) then
+          scala.util.Try(Files.readString(pidFile).trim.toLong).toOption.foreach: pid =>
+            ProcessHandle.of(pid).ifPresent: handle =>
+              val _ = handle.destroyForcibly()

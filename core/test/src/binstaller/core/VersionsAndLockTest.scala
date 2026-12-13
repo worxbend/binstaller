@@ -1093,6 +1093,26 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val updated = provenance.applyTo(prepared)
       assert(updated.plan.tools.head.download.checksum.isEmpty)
 
+      // Non-sha256 algorithm carrying a 64-hex string must also be ignored.
+      val wrongAlgoLockTool = malformedLockTool.copy(
+        checksum = Some(LockFileChecksum("sha512", "a" * 64))
+      )
+      val wrongAlgoUpdated = LockedApplyProvenance(
+        tempRoot.resolve("binstaller.lock.json"),
+        Map(tool.name -> wrongAlgoLockTool)
+      ).applyTo(prepared)
+      assert(wrongAlgoUpdated.plan.tools.head.download.checksum.isEmpty)
+
+      // Valid sha256 digest is overlaid cleanly.
+      val validLockTool = malformedLockTool.copy(
+        checksum = Some(LockFileChecksum("sha256", "a" * 64))
+      )
+      val validUpdated = LockedApplyProvenance(
+        tempRoot.resolve("binstaller.lock.json"),
+        Map(tool.name -> validLockTool)
+      ).applyTo(prepared)
+      assert(validUpdated.plan.tools.head.download.checksum.map(_.value) == Some(digest("a" * 64)))
+
     test(
       "LockedApplyValidator validates every selected tool locally before invoking metadataClient"
     ):
@@ -1308,3 +1328,189 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(res5.lines.exists(_.contains("checksum: sha256 expected")))
       assert(run5.downloaded.size() >= 1)
       assert(Files.readString(appsDir.resolve("gamma/bin/gamma")) == "gamma-dynamic-locked-v1")
+
+    test(
+      "GitHubReleaseVersions isolates NonFatal throws per repo and short-circuits empty candidates"
+    ):
+      val emptyPlan       = ResolvedPlan(ResolvedPolicy.restricted("/tmp/apps"), Vector.empty)
+      val explodingClient = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          throw new RuntimeException(s"should not be called for $url")
+      assert(GitHubReleaseVersions.versionStatusByTool(emptyPlan, explodingClient).isEmpty)
+
+      val alpha = directTool(Path.of("/tmp/apps/alpha")).copy(
+        name = toolName("alpha"),
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload(
+          "https://github.com/org/alpha/releases/download/v1.0.0/alpha",
+          "alpha",
+          None,
+          None
+        )
+      )
+      val beta = directTool(Path.of("/tmp/apps/beta")).copy(
+        name = toolName("beta"),
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload(
+          "https://github.com/org/beta/releases/download/v1.0.0/beta",
+          "beta",
+          None,
+          None
+        )
+      )
+      val mixedClient = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          if url.contains("/org/alpha/") then throw new RuntimeException("simulated client throw")
+          else Right(HttpTextResponse("""{"tag_name":"v2.0.0"}""", UrlProvenance.direct(url)))
+      val statuses = GitHubReleaseVersions.versionStatusByTool(
+        ResolvedPlan(ResolvedPolicy.restricted("/tmp/apps"), Vector(alpha, beta)),
+        mixedClient
+      )
+      assert(statuses(toolName("alpha")) == NewerVersionStatus.Unknown)
+      assert(statuses(toolName("beta")) == NewerVersionStatus.Available("v2.0.0"))
+
+    test(
+      "locked and discovered-checksum stateful apply reinstalls tools lacking on-disk metadata"
+    ):
+      val tempRoot   = tempDirectory("core-locked-state-metadata-required")
+      val appsDir    = tempRoot.resolve("apps")
+      val lockPath   = tempRoot.resolve("binstaller.lock.json")
+      val stateFile  = "locked-meta.state.json"
+      val alphaBytes = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val alphaSha   = sha256(alphaBytes)
+      val alphaUrl   = "https://example.invalid/alpha-1.0.0"
+
+      val lockedYaml = s"""apiVersion: binstaller.io/v1alpha1
+                          |kind: BinaryDistributionProfile
+                          |metadata:
+                          |  name: locked-state-meta
+                          |spec:
+                          |  policy:
+                          |    appsDir: "$appsDir"
+                          |    stateFile: "$stateFile"
+                          |    allowMissingChecksums: true
+                          |  vars: {}
+                          |  versions:
+                          |    alpha: "1.0.0"
+                          |  plan:
+                          |    - name: alpha
+                          |      kind: binary-tool
+                          |      spec:
+                          |        versionRef: alpha
+                          |        installDir: "$appsDir/alpha"
+                          |        download:
+                          |          url: $alphaUrl
+                          |          filename: alpha
+                          |        executables:
+                          |          - path: bin/alpha
+                          |""".stripMargin
+      val config     = writeConfig(tempRoot, lockedYaml)
+      val metaClient = RoutingBinaryMetadataClient(Map(alphaUrl -> BinaryMetadata(
+        Some(alphaBytes.length.toLong),
+        UrlProvenance.direct(alphaUrl),
+        Some(digest(alphaSha))
+      )))
+      val downloads = java.util.concurrent.atomic.AtomicInteger(0)
+      val dlClient  = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          val _ = downloads.incrementAndGet()
+          Right(BinaryDownloadResult(alphaBytes, UrlProvenance.direct(url)))
+      val service = BinaryInstallerService.resolving(
+        FakeHttpTextClient(""),
+        DirectBinaryInstaller(dlClient, InstallFileSystem.nio),
+        ApplyStateStore.nio(tempRoot),
+        metaClient,
+        LockFileStore.nio
+      )
+      assert(service.lock(applyOptions(config), LockOptions(lockPath.toString)).status ==
+        InstallerRunStatus.Succeeded)
+
+      val lockedOpts = applyOptions(config).copy(
+        lockPath = lockPath.toString,
+        lockedApply = LockedApplyMode.Enabled
+      )
+      assert(service.apply(lockedOpts).status == InstallerRunStatus.Succeeded)
+      assert(downloads.get() == 1)
+
+      // Delete on-disk metadata files and tamper the binary while state still says Completed.
+      val alphaDir = appsDir.resolve("alpha")
+      Files.delete(alphaDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(alphaDir.resolve(InstalledMetadata.checksumFileName))
+      Files.writeString(alphaDir.resolve("bin/alpha"), "tampered-legacy-bytes")
+
+      // `--locked --state` MUST fail closed and reinstall instead of skipping unverified files.
+      val lockedReapply = service.apply(lockedOpts)
+      assert(lockedReapply.status == InstallerRunStatus.Succeeded)
+      assert(lockedReapply.skippedTools == 0)
+      assert(downloads.get() == 2)
+      assert(Files.readString(alphaDir.resolve("bin/alpha")) == "alpha-v1")
+
+      // Discovered-checksum stateful apply must also fail closed when metadata is absent.
+      val discDir   = appsDir.resolve("disc")
+      val discUrl   = "https://example.invalid/disc-1.0.0"
+      val discSum   = "https://example.invalid/SHA256SUMS"
+      val discState = "disc-meta.state.json"
+      val discYaml  = s"""apiVersion: binstaller.io/v1alpha1
+                         |kind: BinaryDistributionProfile
+                         |metadata:
+                         |  name: disc-state-meta
+                         |spec:
+                         |  policy:
+                         |    appsDir: "$appsDir"
+                         |    stateFile: "$discState"
+                         |  vars: {}
+                         |  versions:
+                         |    disc: "1.0.0"
+                         |  plan:
+                         |    - name: disc
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: disc
+                         |        installDir: "$discDir"
+                         |        download:
+                         |          url: $discUrl
+                         |          filename: disc
+                         |          checksum:
+                         |            algorithm: sha256
+                         |            discover:
+                         |              type: sha256sum
+                         |              url: $discSum
+                         |        executables:
+                         |          - path: bin/disc
+                         |""".stripMargin
+      val discConfig = tempRoot.resolve("disc.yaml")
+      Files.writeString(discConfig, discYaml)
+      val discDownloads = java.util.concurrent.atomic.AtomicInteger(0)
+      val discService   = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Right(HttpTextResponse(s"$alphaSha  disc\n", UrlProvenance.direct(url)))
+        ,
+        DirectBinaryInstaller(
+          new BytesBinaryDownloadClient:
+            protected def bytesFor(
+                url: String,
+                progressObserver: BinaryDownloadProgressObserver
+            ): Either[BinaryDownloadError, BinaryDownloadResult] =
+              val _ = discDownloads.incrementAndGet()
+              Right(BinaryDownloadResult(alphaBytes, UrlProvenance.direct(url)))
+          ,
+          InstallFileSystem.nio
+        ),
+        ApplyStateStore.nio(tempRoot),
+        metaClient,
+        LockFileStore.nio
+      )
+      assert(discService.apply(applyOptions(discConfig)).status == InstallerRunStatus.Succeeded)
+      assert(discDownloads.get() == 1)
+      Files.delete(discDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(discDir.resolve(InstalledMetadata.checksumFileName))
+      Files.writeString(discDir.resolve("bin/disc"), "tampered-disc")
+      val discReapply = discService.apply(applyOptions(discConfig))
+      assert(discReapply.status == InstallerRunStatus.Succeeded)
+      assert(discReapply.skippedTools == 0)
+      assert(discDownloads.get() == 2)
+      assert(Files.readString(discDir.resolve("bin/disc")) == "alpha-v1")

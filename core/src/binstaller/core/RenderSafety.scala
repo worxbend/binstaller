@@ -30,7 +30,10 @@ object SensitiveValueRedactions:
 
   /** Build a redaction policy, filtering empties and sorting longest-first for overlap safety. */
   def apply(values: Vector[String]): SensitiveValueRedactions =
-    new SensitiveValueRedactions(values.filter(_.nonEmpty).distinct.sortBy(value => -value.length))
+    val sanitized =
+      if values == null then Vector.empty
+      else values.filter(value => value != null && value.nonEmpty)
+    new SensitiveValueRedactions(sanitized.distinct.sortBy(value => -value.length))
 
   /** Extractor matching [[SensitiveValueRedactions.values]] for pattern-matching compatibility. */
   def unapply(redactions: SensitiveValueRedactions): Some[Vector[String]] = Some(redactions.values)
@@ -46,9 +49,12 @@ object SensitiveValueRedactions:
    * protection.
    */
   def fromRuntimeVariables(values: Map[String, String]): SensitiveValueRedactions =
-    val redactedValues = values.toVector.collect:
-      case (name, value) if isSensitiveName(name) && value.length >= 4 => value
-    SensitiveValueRedactions(redactedValues.distinct)
+    if values == null then empty
+    else
+      val redactedValues = values.toVector.collect:
+        case (name, value)
+            if name != null && value != null && isSensitiveName(name) && value.length >= 4 => value
+      SensitiveValueRedactions(redactedValues.distinct)
 
   private[core] def isSensitiveName(name: String): Boolean =
     val upper = name.toUpperCase(java.util.Locale.ROOT)

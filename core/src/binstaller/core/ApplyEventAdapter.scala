@@ -97,15 +97,14 @@ private[core] object ApplyEventAdapter:
     else
       val version = Some(VersionTransition.targetVersion(tool, redactions))
       new BinaryDownloadProgressObserver:
-        private var lastRawUrl: String  = null
-        private var lastSafeUrl: String = null
+        @volatile private var cachedUrl: (String, String) | Null = null
 
         private def safeUrl(rawUrl: String): String =
-          if rawUrl == lastRawUrl && lastSafeUrl != null then lastSafeUrl
+          val current = cachedUrl
+          if current != null && current._1 == rawUrl then current._2
           else
             val redacted = RenderSafety.display(rawUrl, redactions)
-            lastRawUrl = rawUrl
-            lastSafeUrl = redacted
+            cachedUrl = (rawUrl, redacted)
             redacted
 
         def onProgress(progress: BinaryDownloadProgress): Unit =

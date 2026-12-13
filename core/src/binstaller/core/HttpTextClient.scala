@@ -37,14 +37,13 @@ object HttpTextClient:
    * JDK HTTP implementation with HTTPS and a timeout. The JDK client never follows a redirect on
    * its own: every hop goes through the guarded loop in `RuntimeHttpClient`.
    *
-   * Defers allocating the underlying `HttpClient` until the first request. Prefer [[useJdk]] or
-   * [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup matters.
+   * Defers allocating the underlying `HttpClient` until the first request passes URL and host
+   * validation. Prefer [[useJdk]] or [[BinaryInstaller.useDefault]] when deterministic `HttpClient`
+   * cleanup matters.
    */
-  def jdk: HttpTextClient = new HttpTextClient:
-    private lazy val delegate: HttpTextClient = JdkHttpTextClient(RuntimeHttpClient.create())
-
-    def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
-      delegate.getTextWithProvenance(url)
+  def jdk: HttpTextClient =
+    lazy val client: HttpClient = RuntimeHttpClient.create()
+    JdkHttpTextClient.lazyClient(() => client)
 
   /** Use a JDK text client backed by an owned `HttpClient` closed after `use`. */
   def useJdk[A](use: HttpTextClient => A): A = Using.resource(LazyManagedHttpClient()):

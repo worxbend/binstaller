@@ -69,10 +69,10 @@ private[core] object PlanRenderer:
     case Some(lockedTool) =>
       val size = lockedTool.sizeBytes.map(value => s"$value bytes").getOrElse("unknown")
       Vector(
-        s"   locked download final url: ${lockedTool.downloadProvenance.finalUrl}",
+        s"   locked download final url: ${lockedTool.downloadProvenance.withoutRedirectQueries.finalUrl}",
         s"   locked download size: $size"
       ) ++ lockedTool.versionProvenance.map(provenance =>
-        s"   locked version final url: ${provenance.finalUrl}"
+        s"   locked version final url: ${provenance.withoutRedirectQueries.finalUrl}"
       ).toVector
     case None => Vector.empty
 

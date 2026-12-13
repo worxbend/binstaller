@@ -102,12 +102,16 @@ object HostPlatform:
   private val whitespaceRun = "\\s+".r
 
   /** Normalize common operating-system aliases. */
-  def normalizeOs(value: String): String = HostVocabulary.hostOsFamily(value)
-    .getOrElse(whitespaceRun.replaceAllIn(value.trim.toLowerCase(java.util.Locale.ROOT), "-"))
+  def normalizeOs(value: String): String =
+    if value == null then ""
+    else
+      HostVocabulary.hostOsFamily(value)
+        .getOrElse(whitespaceRun.replaceAllIn(value.trim.toLowerCase(java.util.Locale.ROOT), "-"))
 
   /** Normalize common CPU architecture aliases. */
   def normalizeArchitecture(value: String): String =
-    HostVocabulary.architecture(value).getOrElse(value.trim.toLowerCase(java.util.Locale.ROOT))
+    if value == null then ""
+    else HostVocabulary.architecture(value).getOrElse(value.trim.toLowerCase(java.util.Locale.ROOT))
 
 /** Resolved install plan after interpolation, version lookup, and validation. */
 final case class ResolvedPlan(

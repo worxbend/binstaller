@@ -33,6 +33,10 @@ object HostVocabulary:
     "386"   -> Vector("386", "x86", "i386", "i486", "i586", "i686")
   )
 
+  private val osFamilyBySpelling: Map[String, String] = spellingIndex(osFamilySpellings)
+
+  private val architectureBySpelling: Map[String, String] = spellingIndex(architectureSpellings)
+
   /** What an operating-system family must be, for a validation message. */
   val osFamilyExpectation: String = s"one of ${listed(osFamilySpellings)}"
 
@@ -40,21 +44,24 @@ object HostVocabulary:
   val architectureExpectation: String = s"one of ${listed(architectureSpellings)}"
 
   /** Canonical operating-system family of a manifest spelling, or `None` for any other name. */
-  def osFamily(value: String): Option[String] = canonical(osFamilySpellings, value)
+  def osFamily(value: String): Option[String] =
+    if value == null then None else osFamilyBySpelling.get(normalized(value))
 
   /** Canonical operating-system family of a host's `os.name`, or `None` for a name it lacks. */
-  def hostOsFamily(value: String): Option[String] = osFamily(value).orElse:
-    val name = normalized(value)
-    hostOsFamilyFragments.collectFirst:
-      case (family, fragments) if fragments.exists(name.contains) => family
+  def hostOsFamily(value: String): Option[String] =
+    if value == null then None
+    else
+      val name = normalized(value)
+      osFamilyBySpelling.get(name).orElse:
+        hostOsFamilyFragments.collectFirst:
+          case (family, fragments) if fragments.exists(name.contains) => family
 
   /** Canonical CPU architecture, or `None` for a name this program does not know. */
-  def architecture(value: String): Option[String] = canonical(architectureSpellings, value)
+  def architecture(value: String): Option[String] =
+    if value == null then None else architectureBySpelling.get(normalized(value))
 
-  private def canonical(table: Vector[(String, Vector[String])], value: String): Option[String] =
-    val name = normalized(value)
-    table.collectFirst:
-      case (canonicalName, spellings) if spellings.contains(name) => canonicalName
+  private def spellingIndex(table: Vector[(String, Vector[String])]): Map[String, String] =
+    table.flatMap((canonicalName, spellings) => spellings.map(_ -> canonicalName)).toMap
 
   private def normalized(value: String): String = value.trim.toLowerCase(Locale.ROOT)
 

@@ -9,6 +9,10 @@ import binstaller.config.ExtractMapping
 import binstaller.config.PlanEntry
 import binstaller.config.ValidationError
 
+import java.nio.file.Path
+import scala.collection.mutable
+import scala.util.Try
+
 private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolver):
 
   def resolveTool(
@@ -33,7 +37,18 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
     val executables    = acc.record(ResolvedValue.sequence(resolvedExecs))
     val validExecPaths =
       resolvedExecs.collect { case item if item.errors.isEmpty => item.value.path }
-    val symlinks = acc.record(resolveSymlinks(spec, specPath, localCtx, installDir, validExecPaths))
+    val archiveFileTargets = download.archive.toVector.flatMap(_.files.map(_.to))
+    val archiveDirTargets  = download.archive.toVector.flatMap(_.directories.map(_.to))
+    val symlinks           = acc.record(resolveSymlinks(
+      spec,
+      specPath,
+      localCtx,
+      installDir,
+      validExecPaths,
+      archiveFileTargets,
+      createDirectories,
+      archiveDirTargets
+    ))
     acc.recordErrors(directBinaryExecutableErrors(spec, specPath))
 
     acc.result(
@@ -173,9 +188,14 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       specPath: String,
       template: TemplateContext,
       installDir: String,
-      executablePaths: Vector[String]
+      executablePaths: Vector[String],
+      archiveFilePaths: Vector[String],
+      createDirectories: Vector[String],
+      archiveDirectoryPaths: Vector[String]
   ): ResolvedValue[Vector[ResolvedSymlink]] =
-    val resolved = spec.symlinks.zipWithIndex.map:
+    val seenLinkPaths = mutable.HashSet.empty[Path]
+    val installRoot   = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
+    val resolved      = spec.symlinks.zipWithIndex.map:
       case (symlink, index) =>
         val acc        = ResolvedValue.Accumulator()
         val pathPath   = s"$specPath.symlinks[$index].path"
@@ -192,6 +212,16 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
         )
         val resolvedSymlink =
           ResolvedSymlink(acc.record(path), acc.record(target), symlink.privilege)
+        if path.errors.isEmpty then
+          installRoot
+            .flatMap(SymlinkPaths.linkPath(_, resolvedSymlink.path, symlink.privilege).toOption)
+            .map(_.toAbsolutePath.normalize())
+            .foreach: normalizedLink =>
+              if !seenLinkPaths.add(normalizedLink) then
+                acc.recordErrors(Vector(ValidationError(
+                  pathPath,
+                  s"duplicate symlink path '${resolvedSymlink.path}'"
+                )))
         // Comparing the ends means anything only once each end resolved on its own.
         val distinctErrors =
           if path.errors.isEmpty && target.errors.isEmpty then
@@ -200,11 +230,14 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
         acc.recordErrors(distinctErrors)
         if path.errors.isEmpty && distinctErrors.isEmpty then
           acc.recordErrors(
-            ResolvedPathValidator.symlinkExecutableCollision(
+            ResolvedPathValidator.symlinkInstallCollisions(
               resolvedSymlink,
               pathPath,
               installDir,
-              executablePaths
+              executablePaths,
+              archiveFilePaths,
+              createDirectories,
+              archiveDirectoryPaths
             )
           )
         acc.result(resolvedSymlink)

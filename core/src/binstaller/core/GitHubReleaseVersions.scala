@@ -5,10 +5,10 @@ import binstaller.config.ToolName
 
 import java.net.URI
 import ox.flow.Flow
-import ox.supervised
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /** GitHub release metadata used to annotate `versions` output. */
 private[core] object GitHubReleaseVersions:
@@ -34,12 +34,15 @@ private[core] object GitHubReleaseVersions:
   private def latestTagsByRepo(
       candidates: Vector[GitHubReleaseCandidate],
       httpTextClient: HttpTextClient
-  ): Map[GitHubRepo, Option[String]] = supervised:
-    Flow
-      .fromIterable(candidates.map(_.repo).distinct)
-      .mapPar(maxParallelism)(repo => repo -> latestTag(repo, httpTextClient).toOption)
-      .runToList()
-      .toMap
+  ): Map[GitHubRepo, Option[String]] =
+    val repos = candidates.map(_.repo).distinct
+    if repos.isEmpty then Map.empty
+    else
+      Flow
+        .fromIterable(repos)
+        .mapPar(maxParallelism)(repo => repo -> latestTag(repo, httpTextClient).toOption)
+        .runToList()
+        .toMap
 
   private def candidates(
       plan: ResolvedPlan
@@ -67,9 +70,10 @@ private[core] object GitHubReleaseVersions:
         case VersionOrder.Unknown                   => NewerVersionStatus.Unknown
 
   private def latestTag(repo: GitHubRepo, httpTextClient: HttpTextClient): Either[String, String] =
-    httpTextClient.getText(repo.latestReleaseApiUrl)
-      .left.map(_.message)
-      .flatMap(parseLatestTag)
+    val fetched =
+      try httpTextClient.getText(repo.latestReleaseApiUrl).left.map(_.message)
+      catch case NonFatal(error) => Left(Diagnostics.describe(error))
+    fetched.flatMap(parseLatestTag)
 
   private def parseLatestTag(json: String): Either[String, String] =
     Try(ujson.read(json)("tag_name").str.trim) match

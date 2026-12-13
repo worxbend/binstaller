@@ -59,6 +59,9 @@ private[core] object ResolvedPathValidator:
       val resolvedLink = Try(Path.of(installDir)).toOption.flatMap: root =>
         SymlinkPaths.linkPath(root, value, privilege).toOption.map(root -> _)
       resolvedLink match
+        case Some((root, resolved))
+            if resolved.toAbsolutePath.normalize() == root.toAbsolutePath.normalize() =>
+          Vector(ValidationError(path, s"$label must not equal installDir"))
         case Some((root, resolved)) if isReservedMetadataPath(root, resolved) =>
           Vector(ValidationError(path, s"$label must not target reserved binstaller metadata"))
         case _ => Vector.empty
@@ -93,21 +96,109 @@ private[core] object ResolvedPathValidator:
       path: String,
       installDir: String,
       executablePaths: Vector[String]
+  ): Vector[ValidationError] = symlinkInstallCollisions(
+    symlink,
+    path,
+    installDir,
+    executablePaths,
+    archiveFilePaths = Vector.empty,
+    createDirectories = Vector.empty,
+    archiveDirectoryPaths = Vector.empty
+  )
+
+  /**
+   * Reject a symlink whose resolved path collides with declared executables, extracted archive
+   * files, `createDirectories`, or extracted archive directory roots (including ancestor/descendant
+   * conflicts).
+   */
+  def symlinkInstallCollisions(
+      symlink: ResolvedSymlink,
+      path: String,
+      installDir: String,
+      executablePaths: Vector[String],
+      archiveFilePaths: Vector[String],
+      createDirectories: Vector[String],
+      archiveDirectoryPaths: Vector[String]
   ): Vector[ValidationError] = Try(Path.of(installDir).toAbsolutePath.normalize()) match
     case Failure(_)    => Vector.empty
     case Success(root) => SymlinkPaths.linkPath(root, symlink.path, symlink.privilege) match
         case Left(_)         => Vector.empty
-        case Right(linkPath) =>
-          val normalizedLink = linkPath.toAbsolutePath.normalize()
-          executablePaths.collectFirst:
-            case execPath
-                if SafePaths.resolveInsideNormalized(root, execPath)
-                  .exists(_.toAbsolutePath.normalize() == normalizedLink) =>
-              ValidationError(
-                path,
-                s"symlink path must not overwrite declared executable '$execPath'"
-              )
-          .toVector
+        case Right(linkPath) => symlinkCollisionMessage(
+            root,
+            linkPath.toAbsolutePath.normalize(),
+            executablePaths,
+            archiveFilePaths,
+            createDirectories,
+            archiveDirectoryPaths
+          ).map(ValidationError(path, _)).toVector
+
+  private[core] def symlinkCollisionMessage(
+      normalizedRoot: Path,
+      normalizedLink: Path,
+      executablePaths: Vector[String],
+      archiveFilePaths: Vector[String],
+      createDirectories: Vector[String],
+      archiveDirectoryPaths: Vector[String]
+  ): Option[String] =
+    if normalizedLink == normalizedRoot then Some("symlink path must not equal installDir")
+    else
+      fileCollisionMessage(normalizedRoot, normalizedLink, executablePaths, "declared executable")
+        .orElse(fileCollisionMessage(
+          normalizedRoot,
+          normalizedLink,
+          archiveFilePaths,
+          "declared archive file"
+        ))
+        .orElse(directoryCollisionMessage(
+          normalizedRoot,
+          normalizedLink,
+          createDirectories,
+          "declared directory"
+        ))
+        .orElse(directoryCollisionMessage(
+          normalizedRoot,
+          normalizedLink,
+          archiveDirectoryPaths,
+          "declared archive directory"
+        ))
+
+  private def fileCollisionMessage(
+      normalizedRoot: Path,
+      normalizedLink: Path,
+      relativePaths: Vector[String],
+      label: String
+  ): Option[String] = relativePaths.iterator
+    .flatMap: raw =>
+      SafePaths
+        .resolveInsideNormalized(normalizedRoot, raw)
+        .toOption
+        .map(path => raw -> path.toAbsolutePath.normalize())
+    .collectFirst:
+      case (raw, resolved) if resolved == normalizedLink =>
+        s"symlink path must not overwrite $label '$raw'"
+      case (raw, resolved) if resolved.startsWith(normalizedLink) =>
+        s"symlink path must not collide with ancestor of $label '$raw'"
+      case (raw, resolved) if normalizedLink.startsWith(resolved) =>
+        s"symlink path must not be nested under $label '$raw'"
+
+  private def directoryCollisionMessage(
+      normalizedRoot: Path,
+      normalizedLink: Path,
+      relativePaths: Vector[String],
+      label: String
+  ): Option[String] = relativePaths.iterator
+    .flatMap: raw =>
+      SafePaths
+        .resolveInsideNormalized(normalizedRoot, raw, allowCurrentDirectory = true)
+        .toOption
+        .map(_.toAbsolutePath.normalize())
+        .filter(_ != normalizedRoot)
+        .map(raw -> _)
+    .collectFirst:
+      case (raw, resolved) if resolved == normalizedLink =>
+        s"symlink path must not overwrite $label '$raw'"
+      case (raw, resolved) if resolved.startsWith(normalizedLink) =>
+        s"symlink path must not collide with ancestor of $label '$raw'"
 
   // `resolved` is by-name so the `Try` also covers an installDir the platform cannot parse.
   private def symlinkEnd(value: String, path: String, label: String)(

@@ -33,10 +33,7 @@ private[core] object StatefulApplyRunner:
       eventContext.emit(InstallerEvent.StateLoading(safePath, _))
       loadInitialState(path, options.resetState, prepared, stateStore) match
         case Left(error) => InstallerResult(
-            Vector(RenderSafety.display(
-              ApplyStateError.render(error),
-              prepared.plan.redactions
-            )),
+            Vector(ApplyStateError.render(error, prepared.plan.redactions)),
             InstallerRunStatus.Failed
           )
         case Right((statePath, state)) =>
@@ -126,8 +123,8 @@ private[core] object StatefulApplyRunner:
         tool: ResolvedTool,
         fileSystem: InstallPathProbe & InstalledMetadataPort
     ): Option[String] =
-      if completedAndPresent(session.initialState, tool, fileSystem) then
-        Some("already completed in state")
+      if completedAndPresent(session.initialState, tool, fileSystem, session.options.lockedApply)
+      then Some("already completed in state")
       else None
 
     override def onVerifiedSkip(tool: ResolvedTool): Unit =
@@ -162,7 +159,7 @@ private[core] object StatefulApplyRunner:
         case Right(())   => Right(())
         case Left(error) =>
           persistenceFailed = true
-          Left(RenderSafety.display(ApplyStateError.render(error), redactions))
+          Left(ApplyStateError.render(error, redactions))
 
     // Persist state when --reset-state was requested or when on-disk skips verified tools as
     // already installed (including after an earlier tool failed under continueOnError) unless a
@@ -170,7 +167,7 @@ private[core] object StatefulApplyRunner:
     override def finish(): Option[String] =
       if stateDirty && !persistenceFailed then
         session.stateStore.save(session.path, currentState).left.toOption.map: error =>
-          RenderSafety.display(ApplyStateError.render(error), redactions)
+          ApplyStateError.render(error, redactions)
       else None
 
   /**
@@ -182,19 +179,32 @@ private[core] object StatefulApplyRunner:
   private def completedAndPresent(
       state: ApplyState,
       tool: ResolvedTool,
-      fileSystem: InstallPathProbe & InstalledMetadataPort
+      fileSystem: InstallPathProbe & InstalledMetadataPort,
+      lockedApply: LockedApplyMode
   ): Boolean = state.tools
     .find(_.name == tool.name)
     .exists: saved =>
+      val metadataOk =
+        if requiresVerifiedMetadata(tool, lockedApply) then
+          InstalledToolProbe.metadataConsistent(tool, fileSystem)
+        else InstalledToolProbe.metadataConsistentIfPresent(tool, fileSystem)
       saved.status == ApplyStateToolStatus.Completed &&
-        saved.installDir.contains(tool.installDir) &&
-        // The manifest fingerprint does not move when a version resolver starts returning a new
-        // release, but the resolved URL does. A row without a recorded download keeps skipping.
-        saved.download.forall(_.initialUrl == tool.download.url) &&
-        InstalledToolProbe.executablesPresent(tool, fileSystem) &&
-        InstalledToolProbe.createDirectoriesPresent(tool, fileSystem) &&
-        InstalledToolProbe.symlinksMatch(tool, fileSystem) &&
-        InstalledToolProbe.metadataConsistentIfPresent(tool, fileSystem)
+      saved.installDir.contains(tool.installDir) &&
+      // The manifest fingerprint does not move when a version resolver starts returning a new
+      // release, but the resolved URL does. A row without a recorded download keeps skipping.
+      saved.download.forall(_.initialUrl == tool.download.url) &&
+      InstalledToolProbe.executablesPresent(tool, fileSystem) &&
+      InstalledToolProbe.createDirectoriesPresent(tool, fileSystem) &&
+      InstalledToolProbe.symlinksMatch(tool, fileSystem) &&
+      metadataOk
+
+  private def requiresVerifiedMetadata(
+      tool: ResolvedTool,
+      lockedApply: LockedApplyMode
+  ): Boolean = lockedApply == LockedApplyMode.Enabled ||
+    tool.download.checksum.exists(_.source match
+      case ResolvedChecksumSource.Locked(_) | _: ResolvedChecksumSource.Discovered => true
+      case ResolvedChecksumSource.Configured                                       => false)
 
   private def updateState(state: ApplyState, result: TerminalToolResult): ApplyState =
     val updatedTool = result match

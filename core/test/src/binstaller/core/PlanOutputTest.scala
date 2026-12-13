@@ -171,3 +171,104 @@ object PlanOutputTest extends TestSuite with CoreTestSupport:
       assert(result.lines.contains(
         "     [sudo risk] sudo ln -sfn 'apps/alpha/bin/alpha' '/usr/local/bin/alpha'"
       ))
+
+    test("plan --locked strips signed redirect query tokens from loaded lock file final URLs"):
+      val tempRoot = tempDirectory("plan-locked-strip-redirect-queries")
+      val lockPath = tempRoot.resolve("binstaller.lock.json")
+      val config   = writeConfig(tempRoot, dynamicUrlVersionYaml(tempRoot))
+      val profile  = binstaller.config.ConfigModule.load(config).toOption.get
+      val bytes    = "alpha-binary".getBytes(StandardCharsets.UTF_8)
+      val digest   = sha256(bytes)
+
+      val downloadInitial = "https://example.invalid/alpha-1.2.3"
+      val downloadClean   = "https://cdn.example.invalid/objects/alpha-1.2.3"
+      val downloadSigned  =
+        s"$downloadClean?X-Amz-Signature=secret-dl-sig&X-Amz-Security-Token=dl-tok"
+      val versionInitial = "https://example.invalid/version.txt"
+      val versionClean   = "https://cdn.example.invalid/meta/version.txt"
+      val versionSigned  = s"$versionClean?X-Amz-Signature=secret-ver-sig"
+
+      val downloadProv = UrlProvenance(
+        downloadInitial,
+        downloadSigned,
+        Vector(UrlRedirectHop(downloadInitial, downloadSigned, 302))
+      )
+      val versionProv = UrlProvenance(
+        versionInitial,
+        versionSigned,
+        Vector(UrlRedirectHop(versionInitial, versionSigned, 302))
+      )
+      val saved = LockFileStore.nio.save(
+        lockPath,
+        LockFile(
+          LockFile.schemaVersion,
+          profile.metadata.name,
+          ManifestFingerprint.profile(profile),
+          Vector(LockFileTool(
+            toolName("alpha"),
+            Some("1.2.3"),
+            Some(versionProv),
+            downloadProv,
+            Some(bytes.length.toLong),
+            Some(LockFileChecksum.inspected("sha256", digest)),
+            false
+          ))
+        )
+      )
+      assert(saved.isRight)
+
+      val service = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Right(HttpTextResponse("1.2.3\n", versionProv))
+        ,
+        DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("plan must not download"),
+          InstallFileSystem.nio
+        ),
+        ApplyStateStore.nio(tempRoot),
+        RoutingBinaryMetadataClient(Map(downloadInitial -> BinaryMetadata(
+          Some(bytes.length.toLong),
+          downloadProv.withoutRedirectQueries,
+          Some(Sha256Digest.trusted(digest))
+        ))),
+        LockFileStore.nio
+      )
+
+      val result = service.plan(lockedOptions(config, lockPath))
+      val output = result.lines.mkString("\n")
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(output.contains(s"locked download final url: $downloadClean"))
+      assert(output.contains(s"locked version final url: $versionClean"))
+      assert(!output.contains("secret-dl-sig"))
+      assert(!output.contains("dl-tok"))
+      assert(!output.contains("secret-ver-sig"))
+
+  private def dynamicUrlVersionYaml(tempRoot: Path): String =
+    val appsDir = tempRoot.resolve("apps")
+    s"""apiVersion: binstaller.io/v1alpha1
+       |kind: BinaryDistributionProfile
+       |metadata:
+       |  name: plan-locked-redirect-strip
+       |spec:
+       |  policy:
+       |    appsDir: "$appsDir"
+       |    allowMissingChecksums: true
+       |  vars: {}
+       |  versions:
+       |    alpha:
+       |      resolver:
+       |        type: http-text
+       |        url: https://example.invalid/version.txt
+       |  plan:
+       |    - name: alpha
+       |      kind: binary-tool
+       |      spec:
+       |        versionRef: alpha
+       |        installDir: "$appsDir/alpha"
+       |        download:
+       |          url: https://example.invalid/alpha-$${version}
+       |          filename: alpha
+       |        executables:
+       |          - path: bin/alpha
+       |""".stripMargin

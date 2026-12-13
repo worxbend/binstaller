@@ -407,7 +407,9 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
       )
 
       assert(v2Result.status == InstallerRunStatus.Failed)
-      assert(v2Result.lines.exists(_.contains("symlink path is an existing directory")))
+      assert(
+        v2Result.lines.exists(_.contains("symlink path must not overwrite declared directory"))
+      )
       assert(InstalledMetadata.readVersion(installDir).contains("2.0.0"))
       assert(v2Result.versionTransitions == Vector(
         VersionTransition(

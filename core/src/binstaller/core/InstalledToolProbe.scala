@@ -112,6 +112,21 @@ private[core] object InstalledToolProbe:
         fileSystem.verifyInstalledChecksums(installDir, installed)
 
   /**
+   * Whether on-disk metadata exists and agrees with `tool` under a non-symlink `installDir`.
+   *
+   * Fails closed when either metadata file is absent so locked or discovered-checksum applies never
+   * skip unverified legacy or tampered installs.
+   */
+  def metadataConsistent(
+      tool: ResolvedTool,
+      fileSystem: InstallPathProbe & InstalledMetadataPort
+  ): Boolean =
+    val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
+    !fileSystem.isSymbolicLink(installDir) &&
+    fileSystem.hasInstalledMetadata(installDir) &&
+    verifyInstalledMetadata(tool, installDir, fileSystem)
+
+  /**
    * Whether on-disk metadata agrees with `tool` when any metadata file is present.
    *
    * Returns `true` when neither metadata file exists under a non-symlink `installDir` so legacy
@@ -126,14 +141,20 @@ private[core] object InstalledToolProbe:
     val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
     if fileSystem.isSymbolicLink(installDir) then false
     else if !fileSystem.hasInstalledMetadata(installDir) then true
-    else
-      val expectedVersion = ResolvedVersion.render(tool.version)
-      fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
-      fileSystem.readInstalledMetadata(installDir).exists: installed =>
-        installed.version == expectedVersion &&
-          configuredChecksumMatches(tool, installed) &&
-          declaredFilesCoveredByMetadata(tool, installed) &&
-          fileSystem.verifyInstalledChecksums(installDir, installed)
+    else verifyInstalledMetadata(tool, installDir, fileSystem)
+
+  private def verifyInstalledMetadata(
+      tool: ResolvedTool,
+      installDir: Path,
+      fileSystem: InstallPathProbe & InstalledMetadataPort
+  ): Boolean =
+    val expectedVersion = ResolvedVersion.render(tool.version)
+    fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
+    fileSystem.readInstalledMetadata(installDir).exists: installed =>
+      installed.version == expectedVersion &&
+        configuredChecksumMatches(tool, installed) &&
+        declaredFilesCoveredByMetadata(tool, installed) &&
+        fileSystem.verifyInstalledChecksums(installDir, installed)
 
   private def declaredFilesCoveredByMetadata(
       tool: ResolvedTool,
@@ -166,11 +187,8 @@ private[core] object InstalledToolProbe:
     else
       val iter = installed.fileChecksums.iterator
       while iter.hasNext && (remainingFiles.nonEmpty || remainingDirPrefix.nonEmpty) do
-        val raw        = iter.next().relativePath
-        val normalized =
-          if PathSyntaxRules.isNormalizedRelativePosix(raw) then Some(raw)
-          else InstalledMetadata.normalizeRelativePathString(raw)
-        normalized.foreach: path =>
+        val raw = iter.next().relativePath
+        InstalledMetadata.normalizeEntryPath(raw).foreach: path =>
           val _ = remainingFiles.remove(path)
           if remainingDirPrefix.nonEmpty then
             remainingDirPrefix.filterInPlace(prefix => !path.startsWith(prefix))

@@ -17,13 +17,18 @@ enum LockFileError:
 /** Rendering helpers for lock-file failures. */
 object LockFileError:
 
-  /** Render a lock-file failure into a concise user-facing line. */
-  def render(error: LockFileError): String = error match
-    case LockFileError.Missing(path) =>
-      s"lock file $path is missing; run `binstaller lock --config <file>` first or omit --locked"
-    case LockFileError.ReadFailed(path, message)   => s"lock read failed for $path: $message"
-    case LockFileError.DecodeFailed(path, message) => s"lock decode failed for $path: $message"
-    case LockFileError.WriteFailed(path, message)  => s"lock write failed for $path: $message"
+  /** Render a lock-file failure into a concise scrubbed user-facing line. */
+  def render(error: LockFileError): String = render(error, SensitiveValueRedactions.empty)
+
+  /** Render a lock-file failure into a concise scrubbed and redacted user-facing line. */
+  def render(error: LockFileError, redactions: SensitiveValueRedactions): String =
+    val raw = error match
+      case LockFileError.Missing(path) =>
+        s"lock file $path is missing; run `binstaller lock --config <file>` first or omit --locked"
+      case LockFileError.ReadFailed(path, message)   => s"lock read failed for $path: $message"
+      case LockFileError.DecodeFailed(path, message) => s"lock decode failed for $path: $message"
+      case LockFileError.WriteFailed(path, message)  => s"lock write failed for $path: $message"
+    RenderSafety.display(raw, redactions)
 
 /** Serialized lock file tied to one profile and manifest fingerprint. */
 final case class LockFile(

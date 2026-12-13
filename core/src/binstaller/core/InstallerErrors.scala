@@ -28,7 +28,7 @@ object LockCommandError:
     case LockCommandError.InvalidPath(path, message) =>
       Vector(RenderSafety.display(s"lock path '$path' is invalid: $message", redactions))
     case LockCommandError.SaveFailed(lockFileError) =>
-      Vector(RenderSafety.display(LockFileError.render(lockFileError), redactions))
+      Vector(LockFileError.render(lockFileError, redactions))
 
 /** Expected failure before an apply run is allowed to perform side effects. */
 enum ApplyPreflightError:

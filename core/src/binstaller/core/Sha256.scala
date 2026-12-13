@@ -37,6 +37,8 @@ private[core] object Sha256:
     var exceeded = false
     var count    = input.read(buffer)
     while count != -1 && !exceeded do
+      if Thread.currentThread().isInterrupted then
+        throw new InterruptedException("SHA-256 hashing interrupted")
       total += count
       if total > maxBytes then exceeded = true
       else

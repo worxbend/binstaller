@@ -1438,3 +1438,83 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(commands.size() == commandsBeforeSkip + 4)
       assert(Files.readSymbolicLink(sudoLink) ==
         installDir.resolve("bin/alpha").toAbsolutePath.normalize())
+
+    test(
+      "InstalledToolProbe rejects unvalidated traversal paths from custom InstalledMetadataPort"
+    ):
+      val tempRoot   = tempDirectory("probe-traversal-bypass")
+      val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val binDir     = Files.createDirectories(installDir.resolve("bin"))
+      Files.writeString(binDir.resolve("alpha"), "ok")
+      val artifactSha = Sha256Digest.trusted("a" * 64)
+      val archive     = ResolvedArchive(
+        binstaller.config.ArchiveSpec(
+          binstaller.config.ArchiveType.Zip,
+          binstaller.config.ArchiveExtract(
+            Vector(binstaller.config.ExtractMapping("pkg/alpha", "bin/alpha")),
+            Vector(binstaller.config.ExtractMapping("pkg/lib", "lib"))
+          )
+        ),
+        Vector(ResolvedExtractMapping("pkg/alpha", "bin/alpha")),
+        Vector(ResolvedExtractMapping("pkg/lib", "lib"))
+      )
+      val tool = directTool(installDir).copy(
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload(
+          "https://example.invalid/alpha.zip",
+          "alpha.zip",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          Some(archive)
+        )
+      )
+      val fakeMeta = InstalledMetadata(
+        version = "1.0.0",
+        artifactSha256 = artifactSha,
+        fileChecksums = Vector(
+          InstalledFileChecksum("bin/alpha", artifactSha),
+          InstalledFileChecksum("lib/../escape", artifactSha)
+        )
+      )
+      val customFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def hasInstalledMetadata(dir: Path): Boolean                    = true
+        override def readInstalledVersion(dir: Path): Option[String]             = Some("1.0.0")
+        override def readInstalledMetadata(dir: Path): Option[InstalledMetadata] = Some(fakeMeta)
+        override def verifyInstalledChecksums(dir: Path, meta: InstalledMetadata): Boolean = true
+
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, customFs))
+      assert(!InstalledToolProbe.metadataConsistent(tool, customFs))
+
+    test("NioInstalledMetadataStore and Sha256.digestStream respond promptly to interruption"):
+      val tempRoot = tempDirectory("metadata-interrupt")
+      Files.writeString(tempRoot.resolve("file.bin"), "hello world")
+
+      val metaInterrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val metaWorker      = new Thread(() =>
+        Thread.currentThread().interrupt()
+        try
+          val _ = NioInstalledMetadataStore.computeFileChecksums(tempRoot)
+        catch case _: InterruptedException => metaInterrupted.set(true)
+      )
+      metaWorker.start()
+      metaWorker.join(5000L)
+      assert(!metaWorker.isAlive)
+      assert(metaInterrupted.get())
+
+      val shaInterrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val shaWorker      = new Thread(() =>
+        Thread.currentThread().interrupt()
+        try
+          val _ = Sha256.digestStream(
+            java.io.ByteArrayInputStream("hello world".getBytes(StandardCharsets.UTF_8)),
+            1024L
+          )
+        catch case _: InterruptedException => shaInterrupted.set(true)
+      )
+      shaWorker.start()
+      shaWorker.join(5000L)
+      assert(!shaWorker.isAlive)
+      assert(shaInterrupted.get())

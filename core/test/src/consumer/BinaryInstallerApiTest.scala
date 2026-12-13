@@ -527,6 +527,102 @@ object BinaryInstallerApiTest extends TestSuite:
         renderedOpts.indexOf("B_TOKEN -> <redacted>"))
       assert(renderedOpts.indexOf("B_TOKEN -> <redacted>") < renderedOpts.indexOf("Z_VAR -> z"))
 
+    test("lock validates null and root output paths before any HTTP or metadata calls"):
+      val http     = ThrowingHttpTextClient()
+      val metadata = CountingMetadataClient()
+      val store    = RecordingLockFileStore()
+      val service  = installer(http, metadataClient = metadata, lockFileStore = store)
+
+      val nullTyped = service.lock(LockRequest(ProfileInput.Yaml(profileYaml), null))
+      assert(nullTyped match
+        case Left(LockCommandError.InvalidPath("<null>", msg)) => msg.contains("must not be null")
+        case other => throw new java.lang.AssertionError(s"unexpected: $other"))
+
+      val rootTyped = service.lock(LockRequest(ProfileInput.Yaml(profileYaml), Path.of("/")))
+      assert(rootTyped match
+        case Left(LockCommandError.InvalidPath(_, msg)) => msg.contains("must name a file")
+        case other => throw new java.lang.AssertionError(s"unexpected: $other"))
+
+      val nullLegacy = service.lock(legacyOptions(), LockOptions(null))
+      assert(nullLegacy.status == InstallerRunStatus.Failed)
+      assert(nullLegacy.lines.exists(_.contains("must not be null")))
+
+      val rootLegacy = service.lock(legacyOptions(), LockOptions("/"))
+      assert(rootLegacy.status == InstallerRunStatus.Failed)
+      assert(rootLegacy.lines.exists(_.contains("must name a file")))
+
+      val nullLockedApply = service.plan(legacyOptions(
+        lockPath = null,
+        lockedApply = LockedApplyMode.Enabled
+      ))
+      assert(nullLockedApply.status == InstallerRunStatus.Failed)
+      assert(nullLockedApply.lines.exists(_.contains("must not be null")))
+
+      assert(http.calls == 0)
+      assert(metadata.calls == 0)
+      assert(store.loadCalls == 0)
+      assert(store.saved.isEmpty)
+
+    test("public parsers, normalizers, redaction, and error renderers handle null and scrubbing"):
+      assert(binstaller.config.HostVocabulary.osFamily(null).isEmpty)
+      assert(binstaller.config.HostVocabulary.hostOsFamily(null).isEmpty)
+      assert(binstaller.config.HostVocabulary.architecture(null).isEmpty)
+      assert(HostPlatform.normalizeOs(null) == "")
+      assert(HostPlatform.normalizeArchitecture(null) == "")
+      assert(InstalledMetadata.parseVersionFile(null).isEmpty)
+      assert(InstalledMetadata.parseChecksumFile(null).isEmpty)
+
+      val redactions = SensitiveValueRedactions(Vector(null, "", "top-secret"))
+      assert(redactions.values == Vector("top-secret"))
+      assert(SensitiveValueRedactions(null).values.isEmpty)
+
+      val activeSecret = SecretText.fromString("top-secret")
+      assert(activeSecret.redact(null) == null)
+      activeSecret.destroy()
+      assert(activeSecret.redact(null) == null)
+
+      def expectNullArg(op: => Any): Unit =
+        val caught =
+          try
+            val _ = op
+            None
+          catch case e: NullPointerException => Option(e.getMessage)
+        assert(caught.exists(_.contains("must not be null")))
+
+      expectNullArg(SecretText.fromString(null))
+      expectNullArg(SecretText.fromChars(null))
+      expectNullArg(SecretText.fromString("x").writeLineTo(null))
+      expectNullArg(SudoPassword.fromString(null))
+      expectNullArg(SudoPassword.fromChars(null))
+
+      val stateErr = ApplyStateError.IncompatibleState(
+        Path.of("state.json"),
+        "expected",
+        "actual-top-secret\u001b[31m\u202e",
+        "fp1",
+        "fp2-top-secret"
+      )
+      val renderedState1 = ApplyStateError.render(stateErr)
+      assert(!renderedState1.contains("\u001b") && !renderedState1.contains("\u202e"))
+      val renderedState2 = ApplyStateError.render(stateErr, redactions)
+      assert(!renderedState2.contains("top-secret") && renderedState2.contains("<redacted>"))
+
+      val lockErr = LockFileError.DecodeFailed(
+        Path.of("binstaller.lock.json"),
+        "bad token top-secret\u001b[31m\u202e"
+      )
+      val renderedLock1 = LockFileError.render(lockErr)
+      assert(!renderedLock1.contains("\u001b") && !renderedLock1.contains("\u202e"))
+      val renderedLock2 = LockFileError.render(lockErr, redactions)
+      assert(!renderedLock2.contains("top-secret") && renderedLock2.contains("<redacted>"))
+
+      // Public .jdk factories reject invalid/blocked URLs cleanly without throwing.
+      assert(
+        BinaryDownloadClient.jdk.downloadArtifactWithProvenance("http://example.invalid/a").isLeft
+      )
+      assert(BinaryMetadataClient.jdk.metadata("http://example.invalid/a").isLeft)
+      assert(HttpTextClient.jdk.getTextWithProvenance("http://example.invalid/a").isLeft)
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),

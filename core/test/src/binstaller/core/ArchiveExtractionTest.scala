@@ -1,7 +1,11 @@
 package binstaller.core
 
+import binstaller.config.ArchiveExtract
+import binstaller.config.ArchiveSpec
 import binstaller.config.ArchiveType
 import binstaller.config.ChecksumAlgorithm
+import binstaller.config.ExtractMapping
+import binstaller.config.Sha256Digest
 import binstaller.config.ValidationError
 import utest.*
 
@@ -828,6 +832,187 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
         )
       )
       assert(badErr.isFailure)
+
+    test(
+      "archive directory extraction rejects members targeting reserved .binstaller-* metadata paths"
+    ):
+      val tempRoot       = tempDirectory("archive-reserved-metadata")
+      val dirRootArchive = ResolvedArchive(
+        ArchiveSpec(
+          ArchiveType.Zip,
+          ArchiveExtract(Vector.empty, Vector(ExtractMapping(".", ".")))
+        ),
+        Vector.empty,
+        Vector(ResolvedExtractMapping(".", "."))
+      )
+      val tarRootArchive = dirRootArchive.copy(
+        original = dirRootArchive.original.copy(archiveType = ArchiveType.TarGz)
+      )
+
+      // Direct ArchiveCopyPlan.build rejects explicit reserved metadata targets.
+      val explicitMetaArchive = ResolvedArchive(
+        ArchiveSpec(
+          ArchiveType.Zip,
+          ArchiveExtract(
+            Vector(ExtractMapping("a.txt", InstalledMetadata.versionFileName)),
+            Vector.empty
+          )
+        ),
+        Vector(ResolvedExtractMapping("a.txt", InstalledMetadata.versionFileName)),
+        Vector.empty
+      )
+      assert(
+        ArchiveCopyPlan.build(explicitMetaArchive, tempRoot.resolve("stage-explicit"))
+          .left.exists(_.contains("reserved binstaller metadata"))
+      )
+
+      for evilMember <- Vector(
+          InstalledMetadata.versionFileName,
+          InstalledMetadata.checksumFileName,
+          s"${InstalledMetadata.versionFileName}/payload"
+        )
+      do
+        val zipArtifact = tempRoot.resolve(s"evil-${evilMember.replace('/', '_')}.zip")
+        Files.write(zipArtifact, zipArchive(Vector("bin/alpha" -> "ok", evilMember -> "spoofed")))
+        val zipStage =
+          Files.createDirectories(tempRoot.resolve(s"zip-${evilMember.replace('/', '_')}"))
+        val zipRes = ArchiveExtractor.extractFile(dirRootArchive, zipArtifact, zipStage)
+        assert(zipRes.left.exists(_.contains("reserved binstaller metadata")))
+
+        val tarArtifact = tempRoot.resolve(s"evil-${evilMember.replace('/', '_')}.tar.gz")
+        Files.write(tarArtifact, tarGzArchive(Vector("bin/alpha" -> "ok", evilMember -> "spoofed")))
+        val tarStage =
+          Files.createDirectories(tempRoot.resolve(s"tar-${evilMember.replace('/', '_')}"))
+        val tarRes = ArchiveExtractor.extractFile(tarRootArchive, tarArtifact, tarStage)
+        assert(tarRes.left.exists(_.contains("reserved binstaller metadata")))
+
+      // Defense-in-depth: NioInstalledMetadataStore.writeToStagingDir rejects pre-existing file/dir.
+      val preFileStage = Files.createDirectories(tempRoot.resolve("pre-file-stage"))
+      Files.writeString(preFileStage.resolve(InstalledMetadata.versionFileName), "planted")
+      assert(
+        NioInstalledMetadataStore
+          .writeToStagingDir(preFileStage, "1.0.0", Sha256Digest.trusted("a" * 64))
+          .left.exists(_.contains("pre-existing"))
+      )
+      val preDirStage = Files.createDirectories(tempRoot.resolve("pre-dir-stage"))
+      Files.createDirectories(preDirStage.resolve(InstalledMetadata.checksumFileName))
+      assert(
+        NioInstalledMetadataStore
+          .writeToStagingDir(preDirStage, "1.0.0", Sha256Digest.trusted("a" * 64))
+          .left.exists(_.contains("pre-existing"))
+      )
+
+    test(
+      "regular-file archive entries named '.' or './' are rejected while directory '.' succeeds"
+    ):
+      val tempRoot = tempDirectory("archive-dot-file")
+      val toDist   = ResolvedArchive(
+        ArchiveSpec(
+          ArchiveType.Zip,
+          ArchiveExtract(Vector.empty, Vector(ExtractMapping(".", "dist")))
+        ),
+        Vector.empty,
+        Vector(ResolvedExtractMapping(".", "dist"))
+      )
+      val toRoot = toDist.copy(
+        original = toDist.original.copy(extract =
+          ArchiveExtract(Vector.empty, Vector(ExtractMapping(".", ".")))
+        ),
+        directories = Vector(ResolvedExtractMapping(".", "."))
+      )
+
+      // ZipEntry(".") has isDirectory == false (a regular file named "."), whereas ZipEntry("./")
+      // ends with '/' and is treated as a directory entry by Java's ZipInputStream.
+      val zipDotFile = tempRoot.resolve("dot.zip")
+      Files.write(zipDotFile, zipArchive(Vector("." -> "evil-file")))
+      assert(
+        ArchiveExtractor
+          .extractFile(
+            toDist,
+            zipDotFile,
+            Files.createDirectories(tempRoot.resolve("z-dist-dot"))
+          )
+          .left.exists(_.contains("must not name root directory"))
+      )
+      assert(
+        ArchiveExtractor
+          .extractFile(
+            toRoot,
+            zipDotFile,
+            Files.createDirectories(tempRoot.resolve("z-root-dot"))
+          )
+          .left.exists(_.contains("must not name root directory"))
+      )
+
+      // In tar, regular-file entries (typeflag '0') named "." or "./" are both rejected.
+      for rawName <- Vector(".", "./") do
+        val tarFile = tempRoot.resolve(s"dot-${rawName.length}.tar.gz")
+        Files.write(tarFile, tarGzArchive(Vector(rawName -> "evil-file")))
+        val tarToDist =
+          toDist.copy(original = toDist.original.copy(archiveType = ArchiveType.TarGz))
+        val tarToRoot =
+          toRoot.copy(original = toRoot.original.copy(archiveType = ArchiveType.TarGz))
+        assert(
+          ArchiveExtractor
+            .extractFile(
+              tarToDist,
+              tarFile,
+              Files.createDirectories(tempRoot.resolve(s"t-dist-${rawName.length}"))
+            )
+            .left.exists(_.contains("must not name root directory"))
+        )
+        assert(
+          ArchiveExtractor
+            .extractFile(
+              tarToRoot,
+              tarFile,
+              Files.createDirectories(tempRoot.resolve(s"t-root-${rawName.length}"))
+            )
+            .left.exists(_.contains("must not name root directory"))
+        )
+
+      // Directory entry "./" followed by a regular file continues to succeed.
+      val validZip = tempRoot.resolve("valid-dot-dir.zip")
+      val baos     = java.io.ByteArrayOutputStream()
+      scala.util.Using.resource(java.util.zip.ZipOutputStream(baos)): zos =>
+        zos.putNextEntry(java.util.zip.ZipEntry("./"))
+        zos.closeEntry()
+        zos.putNextEntry(java.util.zip.ZipEntry("./bin/alpha"))
+        zos.write("ok".getBytes(StandardCharsets.UTF_8))
+        zos.closeEntry()
+      Files.write(validZip, baos.toByteArray)
+      val validStage = Files.createDirectories(tempRoot.resolve("valid-stage"))
+      assert(ArchiveExtractor.extractFile(toDist, validZip, validStage).isRight)
+      assert(Files.readString(validStage.resolve("dist/bin/alpha")) == "ok")
+
+    test(
+      "archive extraction responds promptly to thread interruption and leaves no staging residue"
+    ):
+      val tempRoot   = tempDirectory("archive-interrupt-cleanup")
+      val installDir = tempRoot.resolve("apps/alpha")
+      val artifact   = tempRoot.resolve("alpha.zip")
+      Files.write(artifact, zipArchive(Vector("pkg/bin/alpha" -> "payload")))
+      val archive = ResolvedArchive(
+        ArchiveSpec(
+          ArchiveType.Zip,
+          ArchiveExtract(Vector(ExtractMapping("pkg/bin/alpha", "bin/alpha")), Vector.empty)
+        ),
+        Vector(ResolvedExtractMapping("pkg/bin/alpha", "bin/alpha")),
+        Vector.empty
+      )
+      val interrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val worker      = new Thread(() =>
+        Thread.currentThread().interrupt()
+        try
+          val _ =
+            InstallFileSystem.nio.stageArchiveFromFile(installDir, Vector.empty, archive, artifact)
+        catch case _: InterruptedException => interrupted.set(true)
+      )
+      worker.start()
+      worker.join(5000L)
+      assert(!worker.isAlive)
+      assert(interrupted.get())
+      assert(!hasStagedInstall(tempRoot.resolve("apps"), "alpha"))
 
   /**
    * Install one tar.gz whose single member is named `evilName`, asserting the extraction failure

@@ -8,13 +8,15 @@ object ConfigModule:
 
   /** Load and validate a profile from a filesystem path string. */
   def load(path: String): Either[ConfigLoadError, BinaryDistributionProfile] =
-    Try(Path.of(path)).toEither
-      .left.map(error =>
-        ConfigLoadError.ParseFailed(
-          s"invalid config path: ${Diagnostics.describe(error)}"
+    if path == null then Left(ConfigLoadError.ParseFailed("config path must not be null"))
+    else
+      Try(Path.of(path)).toEither
+        .left.map(error =>
+          ConfigLoadError.ParseFailed(
+            s"invalid config path: ${Diagnostics.describe(error)}"
+          )
         )
-      )
-      .flatMap(ConfigLoader.load)
+        .flatMap(ConfigLoader.load)
 
   /** Load and validate a profile from a filesystem path. */
   def load(path: Path): Either[ConfigLoadError, BinaryDistributionProfile] = ConfigLoader.load(path)

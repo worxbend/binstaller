@@ -1231,6 +1231,35 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(RuntimeHttpBody.formatTimeout(Duration.ofMillis(1500)) == "1500ms")
       assert(RuntimeHttpBody.formatTimeout(Duration.ofNanos(250)) == "250ns")
       assert(RuntimeHttpBody.formatTimeout(Duration.ZERO) == "0s")
+      assert(
+        RuntimeHttpBody.formatTimeout(Duration.ofSeconds(Long.MaxValue, 1)) ==
+          s"${Long.MaxValue}s"
+      )
+
+    test(
+      "lazy HTTP client factories defer HttpClient allocation until URL and host guards succeed"
+    ):
+      val allocations = java.util.concurrent.atomic.AtomicInteger(0)
+      val provider    = () =>
+        val _ = allocations.incrementAndGet()
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/unused",
+          200,
+          ByteArrayInputStream(Array.emptyByteArray)
+        ))
+      val blockedHostGuard: String => Either[String, Unit] = host =>
+        if host == "localhost" then Left("refused private host: localhost") else Right(())
+
+      val textClient = JdkHttpTextClient.lazyClient(provider, hostGuard = blockedHostGuard)
+      val metaClient = JdkBinaryMetadataClient.lazyClient(provider, hostGuard = blockedHostGuard)
+      val dlClient   = JdkBinaryDownloadClient.lazyClient(provider, hostGuard = blockedHostGuard)
+
+      for badUrl <- Vector(null, "http://example.invalid/a", "not a url", "https://localhost/a") do
+        assert(textClient.getTextWithProvenance(badUrl).isLeft)
+        assert(metaClient.metadata(badUrl).isLeft)
+        assert(dlClient.downloadArtifactWithProvenance(badUrl).isLeft)
+
+      assert(allocations.get() == 0)
 
     test("DownloadArtifactFiles throttles stale sweeps per instance until staleAfter elapses"):
       val directory = tempDirectory("core-download-throttle")

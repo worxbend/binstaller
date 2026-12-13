@@ -39,10 +39,13 @@ private[core] final class ResolvingBinaryInstallerService(
     resolveSelectedPreparedPlan(request.profile, request.selection).map(_.plan)
 
   def lock(request: LockRequest): Either[LockCommandError, LockReport] =
-    resolveSelectedPreparedPlan(request.profile, request.selection)
-      .left
-      .map(LockCommandError.ResolutionFailed.apply)
-      .flatMap(prepared => writeLock(prepared, request.outputPath))
+    for
+      outputPath <- validateLockOutputPath(request.outputPath)
+      prepared   <- resolveSelectedPreparedPlan(request.profile, request.selection)
+        .left
+        .map(LockCommandError.ResolutionFailed.apply)
+      report <- writeLock(prepared, outputPath)
+    yield report
 
   def planWithEvents(
       options: InstallerOptions,
@@ -63,15 +66,18 @@ private[core] final class ResolvingBinaryInstallerService(
     )
 
   def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
-    val result = LegacyPathParser
-      .parse(lockOptions.outputPath)
-      .left
-      .map(invalid => LockCommandError.InvalidPath(invalid.path, invalid.message))
-      .flatMap: outputPath =>
-        resolveSelectedPreparedPlan(options)
+    val result =
+      for
+        parsedPath <- LegacyPathParser
+          .parse(lockOptions.outputPath)
+          .left
+          .map(invalid => LockCommandError.InvalidPath(invalid.path, invalid.message))
+        outputPath <- validateLockOutputPath(parsedPath)
+        prepared   <- resolveSelectedPreparedPlan(options)
           .left
           .map(LockCommandError.ResolutionFailed.apply)
-          .flatMap(prepared => writeLock(prepared, outputPath))
+        report <- writeLock(prepared, outputPath)
+      yield report
     result.fold(
       renderLockCommandError,
       LockReportRenderer.render(_, resolutionOptions.redactions)
@@ -148,11 +154,18 @@ private[core] final class ResolvingBinaryInstallerService(
           plan
         )
 
+  private def validateLockOutputPath(path: Path): Either[LockCommandError.InvalidPath, Path] =
+    if path == null then Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
+    else
+      val normalized = path.toAbsolutePath.normalize()
+      if Option(normalized.getFileName).isEmpty then
+        Left(LockCommandError.InvalidPath(path.toString, "path must name a file"))
+      else Right(normalized)
+
   private def writeLock(
       prepared: PreparedPlan,
-      outputPath: Path
+      normalizedPath: Path
   ): Either[LockCommandError, LockReport] = buildLock(prepared).flatMap: lockFile =>
-    val normalizedPath = outputPath.toAbsolutePath.normalize()
     // Absent or unreadable, the old file has nothing to keep and is replaced, as it always was.
     val existing = lockFileStore.load(normalizedPath).toOption
     saveLock(normalizedPath, LockFileMerge.merge(lockFile, existing, prepared.profile.spec.plan))
@@ -181,7 +194,7 @@ private[core] final class ResolvingBinaryInstallerService(
       StatePathResolver.resolve(rawPath, stateStore.cwd).map(_ => Some(rawPath))
 
   private def renderStateError(error: ApplyStateError): InstallerResult = InstallerResult(
-    Vector(RenderSafety.display(ApplyStateError.render(error), resolutionOptions.redactions)),
+    Vector(ApplyStateError.render(error, resolutionOptions.redactions)),
     InstallerRunStatus.Failed
   )
 

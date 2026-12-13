@@ -100,6 +100,8 @@ private[core] object ArchiveExtractor:
       // charge the budget per chunk rather than trusting the declared size.
       if entry.isDirectory then streamToEof(zip, sink = None, run)
       else
+        if name == "." then
+          throw IllegalArgumentException("archive file member must not name root directory '.'")
         run.targetsFor(name) match
           case primary +: extras =>
             writingTo(primary, run): output =>
@@ -229,6 +231,7 @@ private[core] object ArchiveExtractor:
   ): Unit = if extras.nonEmpty then
     val bytes = Files.size(source)
     extras.foreach: target =>
+      run.checkDeadline()
       run.budget.writeCopy(bytes)
       run.ensureParent(target)
       val _ = Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)

@@ -103,9 +103,8 @@ private[core] object RuntimeHttpClient:
       val budgetNanos = RuntimeHttpBody.clampPositiveNanos(timeout)
       val followed    =
         try
-          val client = clientProvider()
           Right(follow(
-            client,
+            clientProvider,
             url,
             hostGuard,
             initialUri,
@@ -142,7 +141,7 @@ private[core] object RuntimeHttpClient:
   // full request timeout on every redirect.
   @tailrec
   private def follow(
-      client: HttpClient,
+      clientProvider: () => HttpClient,
       initialUrl: String,
       hostGuard: String => Either[String, Unit],
       current: URI,
@@ -160,7 +159,7 @@ private[core] object RuntimeHttpClient:
         provenance)
     else
       val responseOrError = hostGuard(current.getHost).flatMap(_ =>
-        sendRequest(client, current, Duration.ofNanos(remainingNanos))
+        sendRequest(clientProvider(), current, Duration.ofNanos(remainingNanos))
       )
       responseOrError match
         case Left(message)   => Left(message -> provenance)
@@ -182,7 +181,7 @@ private[core] object RuntimeHttpClient:
                 val hop = UrlRedirectHop(current.toString, uri.toString, response.statusCode())
                 RuntimeHttpBody.closeAfterFailure(response.body())
                 follow(
-                  client,
+                  clientProvider,
                   initialUrl,
                   hostGuard,
                   uri,
@@ -259,9 +258,10 @@ private[core] object RuntimeHttpBody:
     else if timeout.isZero || timeout.isNegative then s"${timeout.toSeconds}s"
     else if timeout.toSeconds > 0L && timeout.toNanosPart == 0 then s"${timeout.toSeconds}s"
     else
-      val millis = timeout.toMillis
-      if millis > 0L then s"${millis}ms"
-      else s"${timeout.toNanos}ns"
+      Try(timeout.toMillis).toOption match
+        case Some(millis) if millis > 0L => s"${millis}ms"
+        case Some(_)                     => s"${timeout.toNanos}ns"
+        case None                        => s"${timeout.toSeconds}s"
 
   /**
    * Shared bounded-body HTTP lifecycle: rejects responses whose declared `Content-Length` exceeds

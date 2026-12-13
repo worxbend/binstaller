@@ -3,10 +3,11 @@ package binstaller.core
 import binstaller.config.SymlinkPrivilege
 import utest.*
 
+import java.nio.file.Files
 import java.nio.file.Path
 
 /** The shared symlink rule: where a link is created, what it points at, and how plan prints it. */
-object SymlinkPathsTest extends TestSuite:
+object SymlinkPathsTest extends TestSuite with CoreTestSupport:
 
   private val installDir = Path.of("/apps/alpha")
 
@@ -79,3 +80,143 @@ object SymlinkPathsTest extends TestSuite:
       assert(SymlinkPaths.target(installDir, ".") == Right(installDir))
       assert(SymlinkPaths.planText("/apps/alpha", "bin/a\u0000b") == "/apps/alpha/bin/a\u0000b")
       assert(SymlinkPaths.planText("/apps/alpha", "/abs\u0000/b") == "/abs\u0000/b")
+
+    test(
+      "plan and apply reject symlinks colliding with installDir, archive files, directories, ancestors, or duplicate link paths"
+    ):
+      val tempRoot   = tempDirectory("symlink-collisions")
+      val appsDir    = tempRoot.resolve("apps")
+      val installDir = appsDir.resolve("alpha")
+
+      def resolveErrors(
+          symlinksBlock: String,
+          extraArchive: String = "",
+          extraDirs: String =
+            "        createDirectories:\n          - bin\n          - share/data\n"
+      ): Vector[binstaller.config.ValidationError] =
+        val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                      |kind: BinaryDistributionProfile
+                      |metadata:
+                      |  name: symlink-collisions
+                      |spec:
+                      |  policy:
+                      |    appsDir: "$appsDir"
+                      |    allowSudoSymlinks: true
+                      |    allowMissingChecksums: true
+                      |  vars: {}
+                      |  versions:
+                      |    alpha: "1.0.0"
+                      |  plan:
+                      |    - name: alpha
+                      |      kind: binary-tool
+                      |      spec:
+                      |        versionRef: alpha
+                      |        installDir: "$installDir"
+                      |$extraDirs        download:
+                      |          url: https://example.invalid/alpha
+                      |          filename: alpha
+                      |$extraArchive        executables:
+                      |          - path: bin/alpha
+                      |        symlinks:
+                      |$symlinksBlock
+                      |""".stripMargin
+        val profile = binstaller.config.ConfigModule.loadString(yaml) match
+          case Right(value) => value
+          case Left(error)  => abort(s"unexpected config error: $error")
+        PlanResolver.resolve(
+          profile,
+          ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+          FakeHttpTextClient("")
+        ) match
+          case Left(ResolvePlanError.ValidationFailed(errors)) => errors
+          case other => abort(s"expected validation errors, got $other")
+
+      // 1) Sudo symlink equal to installDir itself.
+      val eqInstall = resolveErrors(
+        s"""          - path: "$installDir"
+           |            target: bin/alpha
+           |            sudo: true""".stripMargin
+      )
+      assert(eqInstall.exists(_.message.contains("must not equal installDir")))
+
+      // 2) Symlink overwriting a declared non-executable archive.extract.files[].to target.
+      val archiveBlock = """          archive:
+                           |            type: zip
+                           |            extract:
+                           |              files:
+                           |                - from: pkg/alpha
+                           |                  to: bin/alpha
+                           |                - from: pkg/config.toml
+                           |                  to: etc/config.toml
+                           |""".stripMargin
+      val archiveFileCollision = resolveErrors(
+        """          - path: etc/config.toml
+          |            target: bin/alpha""".stripMargin,
+        extraArchive = archiveBlock
+      )
+      assert(
+        archiveFileCollision.exists(_.message.contains("declared archive file 'etc/config.toml'"))
+      )
+
+      // 3) Symlink targeting a declared createDirectories entry or ancestor of executable.
+      val dirCollision = resolveErrors(
+        """          - path: share/data
+          |            target: bin/alpha""".stripMargin
+      )
+      assert(dirCollision.exists(_.message.contains("declared directory 'share/data'")))
+
+      val ancestorCollision = resolveErrors(
+        """          - path: bin
+          |            target: bin/alpha""".stripMargin
+      )
+      assert(
+        ancestorCollision.exists(_.message.contains("ancestor of declared executable 'bin/alpha'"))
+      )
+
+      // 4) Duplicate resolved symlink paths within a single tool.
+      val dupCollision = resolveErrors(
+        """          - path: aliases/a
+          |            target: bin/alpha
+          |          - path: ./aliases/a
+          |            target: bin/alpha""".stripMargin
+      )
+      assert(dupCollision.exists(_.message.contains("duplicate symlink path")))
+
+      // 5) Runtime defense-in-depth in SymlinkInstaller for programmatically constructed tools.
+      val policy = ResolvedPolicy.restricted(appsDir.toString).copy(
+        allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled
+      )
+      val sudoAtRoot = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink(installDir.toString, "bin/alpha", SymlinkPrivilege.Sudo))
+      )
+      assert(
+        SymlinkInstaller
+          .create(
+            policy,
+            sudoAtRoot,
+            RecordingCommandExecutor(),
+            RecordingSudoCredentialProvider(Left(SudoCredentialError.Canceled))
+          )
+          .left.exists(_.toString.contains("must not equal installDir"))
+      )
+
+      val dupRuntime = directTool(
+        installDir,
+        symlinks = Vector(
+          ResolvedSymlink("aliases/a", "bin/alpha", SymlinkPrivilege.User),
+          ResolvedSymlink("./aliases/a", "bin/alpha", SymlinkPrivilege.User)
+        )
+      )
+      Files.createDirectories(installDir.resolve("bin"))
+      Files.writeString(installDir.resolve("bin/alpha"), "bin")
+      assert(
+        SymlinkInstaller
+          .create(
+            policy,
+            dupRuntime,
+            RecordingCommandExecutor(),
+            SudoCredentialProvider.unavailable
+          )
+          .left.exists(_.toString.contains("duplicate symlink path"))
+      )

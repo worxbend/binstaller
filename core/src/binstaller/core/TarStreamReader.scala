@@ -189,6 +189,8 @@ private[core] object TarStreamReader:
       case '5'       => ArchiveEntryKind.Directory
       case '1' | '2' => throw IllegalArgumentException(s"unsafe archive link entry: $source")
       case other => throw IllegalArgumentException(s"unsupported tar entry type '$other': $source")
+    if kind == ArchiveEntryKind.File && source == "." then
+      throw IllegalArgumentException("archive file member must not name root directory '.'")
     TarEntry(source, kind, size)
 
   private def readTarBlock(input: InputStream, buffer: Array[Byte]): Boolean =

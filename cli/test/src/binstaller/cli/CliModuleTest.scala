@@ -11,6 +11,9 @@ import binstaller.core.BinaryDownloadProgress
 import binstaller.core.BinaryDownloadProgressObserver
 import binstaller.core.BinaryMetadataClient
 import binstaller.core.BinaryMetadataError
+import binstaller.core.CommandExecutionError
+import binstaller.core.CommandExecutor
+import binstaller.core.CommandSpec
 import binstaller.core.DirectBinaryInstaller
 import binstaller.core.DownloadProgressStatus
 import binstaller.core.ForceInstalled
@@ -27,6 +30,9 @@ import binstaller.core.InstallerResult
 import binstaller.core.NewerVersionStatus
 import binstaller.core.InstallerRunStatus
 import binstaller.core.SudoCredentialError
+import binstaller.core.SudoCredentialProvider
+import binstaller.core.SudoCredentialRequest
+import binstaller.core.SudoPassword
 import binstaller.core.ToolResultStatus
 import binstaller.core.VersionSummaryRow
 import binstaller.core.VersionTransition
@@ -2124,6 +2130,174 @@ object CliModuleTest extends TestSuite:
         timeoutMillis = 100L
       )
       assert(timedOut.left.exists(_.contains("timed out")))
+
+    test(
+      "fail-fast cancellation under sudo barrier retires cancelled ANSI progress rows before sudo prompt"
+    ):
+      val tempRoot = tempDirectory("cli-sudo-barrier-cancel-retire")
+      val appsDir  = tempRoot.resolve("apps")
+      val s0Link   = tempRoot.resolve("links/s0")
+      val s0Dir    = appsDir.resolve("s0")
+      val s1Dir    = appsDir.resolve("s1")
+      val s2Dir    = appsDir.resolve("s2")
+      Files.createDirectories(s0Link.getParent)
+
+      val s2Started     = java.util.concurrent.CountDownLatch(1)
+      val allowS1Fail   = java.util.concurrent.CountDownLatch(1)
+      val s2Interrupted = java.util.concurrent.atomic.AtomicBoolean(false)
+      val progressBuf   = StringWriter()
+      val renderer      = CliApplyEventRenderer(PrintWriter(progressBuf, true), CliOutputStyle.Ansi)
+      val promptSawActive = java.util.concurrent.atomic.AtomicReference[Option[String]](None)
+
+      val downloadClient = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          if url.endsWith("/s0") then
+            val bytes = "s0-bin".getBytes(StandardCharsets.UTF_8)
+            val tmp   = Files.createTempFile(tempRoot, "s0-", ".bin")
+            Files.write(tmp, bytes)
+            progressObserver.onProgress(BinaryDownloadProgress.Started(
+              url,
+              Some(bytes.length.toLong)
+            ))
+            progressObserver.onProgress(BinaryDownloadProgress.Finished(
+              url,
+              bytes.length.toLong,
+              Some(bytes.length.toLong)
+            ))
+            Right(BinaryDownloadArtifact(
+              tmp,
+              UrlProvenance.direct(url),
+              binstaller.config.Sha256Digest.fromString(
+                java.util.HexFormat.of().formatHex(
+                  java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                )
+              ).toOption.get,
+              bytes.length.toLong
+            ))
+          else if url.endsWith("/s1") then
+            progressObserver.onProgress(BinaryDownloadProgress.Started(url, Some(100L)))
+            val _ = s2Started.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            val _ = allowS1Fail.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            Left(BinaryDownloadError(url, "s1 failed"))
+          else
+            progressObserver.onProgress(BinaryDownloadProgress.Started(url, Some(1000L)))
+            s2Started.countDown()
+            allowS1Fail.countDown()
+            try
+              Thread.sleep(30_000L)
+              Left(BinaryDownloadError(url, "s2 unexpected completion"))
+            catch
+              case interrupted: InterruptedException =>
+                s2Interrupted.set(true)
+                throw interrupted
+
+      val commandExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          if spec.argv.contains("true") then
+            Left(CommandExecutionError(spec, "auth required", Some(1)))
+          else Right(())
+
+      val sudoCredentials = new SudoCredentialProvider:
+        def requestSudoPassword(
+            request: SudoCredentialRequest
+        ): Either[SudoCredentialError, SudoPassword] =
+          // Snapshot ANSI buffer right when sudo prompt starts, then call finish() on a spy
+          // check: if renderer still had an active concurrent row, finish() would emit cursor-up.
+          val beforeFinish = progressBuf.toString.length
+          renderer.finish()
+          val emittedByFinish = progressBuf.toString.substring(beforeFinish)
+          promptSawActive.set(Some(emittedByFinish))
+          Left(SudoCredentialError.Canceled)
+
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: sudo-barrier-cancel
+                    |spec:
+                    |  policy:
+                    |    appsDir: "$appsDir"
+                    |    allowSudoSymlinks: true
+                    |    allowMissingChecksums: true
+                    |    continueOnError: false
+                    |  vars: {}
+                    |  versions:
+                    |    s0: "1.0.0"
+                    |    s1: "1.0.0"
+                    |    s2: "1.0.0"
+                    |  plan:
+                    |    - name: s0
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: s0
+                    |        installDir: "$s0Dir"
+                    |        createDirectories: [bin]
+                    |        download:
+                    |          url: https://example.invalid/s0
+                    |          filename: s0
+                    |        executables:
+                    |          - path: bin/s0
+                    |        symlinks:
+                    |          - path: "$s0Link"
+                    |            target: bin/s0
+                    |            sudo: true
+                    |    - name: s1
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: s1
+                    |        installDir: "$s1Dir"
+                    |        createDirectories: [bin]
+                    |        download:
+                    |          url: https://example.invalid/s1
+                    |          filename: s1
+                    |        executables:
+                    |          - path: bin/s1
+                    |    - name: s2
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: s2
+                    |        installDir: "$s2Dir"
+                    |        createDirectories: [bin]
+                    |        download:
+                    |          url: https://example.invalid/s2
+                    |          filename: s2
+                    |        executables:
+                    |          - path: bin/s2
+                    |""".stripMargin
+      val configFile = Files.writeString(tempRoot.resolve("sudo-barrier.yaml"), yaml)
+      val installer  = DirectBinaryInstaller(
+        downloadClient,
+        InstallFileSystem.nio,
+        commandExecutor,
+        sudoCredentials
+      )
+      val service = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Left(HttpTextError(url, "unused"))
+        ,
+        installer,
+        ApplyStateStore.nio(tempRoot),
+        noNetworkMetadataClient,
+        LockFileStore.nio
+      )
+      val result = service.applyWithEvents(
+        InstallerOptions(
+          configPath = configFile.toString,
+          statePath = None,
+          resetState = ResetState.Disabled,
+          verboseOutput = binstaller.core.VerboseOutput.Disabled,
+          applyParallelism = ApplyParallelism.fromInt(3).toOption.get
+        ),
+        renderer
+      )
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(s2Interrupted.get())
+      // Before sudo prompt ran, s2's progress row was already retired and ProgressBlockDisplay
+      // was completely idle (finish() emitted zero ANSI cursor-up / erase sequences).
+      assert(promptSawActive.get().contains(""))
 
   private def runCli(
       args: Vector[String],

@@ -10,7 +10,9 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.util.Objects
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import ox.CancellableFork
 import ox.OxUnsupervised
 import ox.forkCancellable
@@ -32,6 +34,7 @@ final class SecretText private (private val value: Array[Char]) extends AutoClos
 
   /** Write the secret as a single UTF-8 line to `output`, zeroing temporary byte buffers. */
   def writeLineTo(output: OutputStream): Unit =
+    val _     = Objects.requireNonNull(output, "output must not be null")
     val bytes = this.synchronized:
       if destroyed then throw new IllegalStateException("secret has been destroyed")
       val encoded = StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(value))
@@ -48,7 +51,7 @@ final class SecretText private (private val value: Array[Char]) extends AutoClos
 
   /** Replace every occurrence of this secret in `text` with `<redacted>`. */
   def redact(text: String): String = this.synchronized:
-    if destroyed || value.isEmpty then text
+    if text == null || destroyed || value.isEmpty then text
     else
       val result = StringBuilder()
       var index  = 0
@@ -78,11 +81,16 @@ final class SecretText private (private val value: Array[Char]) extends AutoClos
 
 /** Secret command-input constructors. */
 object SecretText:
+
   /** Wrap a runtime secret while keeping it out of command diagnostics. */
-  def fromString(value: String): SecretText = fromChars(value.toCharArray)
+  def fromString(value: String): SecretText =
+    val nonNull = Objects.requireNonNull(value, "secret text must not be null")
+    fromChars(nonNull.toCharArray)
 
   /** Copy a mutable character buffer without materializing an immutable password string. */
-  def fromChars(value: Array[Char]): SecretText = new SecretText(value.clone())
+  def fromChars(value: Array[Char]): SecretText =
+    val nonNull = Objects.requireNonNull(value, "secret chars must not be null")
+    new SecretText(nonNull.clone())
 
 /** Modeled stdin for structured process invocation. */
 enum CommandInput:
@@ -233,6 +241,9 @@ private[core] final class ProcessCommandExecutor(
 ) extends CommandExecutor:
   private val capturedOutputLimitBytes = 64 * 1024
   private val reapTimeoutMillis        = 200L
+  private val postExitDrainGraceNanos  = Duration.ofSeconds(2).toNanos
+  private val postExitIdleSettleNanos  = Duration.ofMillis(25).toNanos
+  private val pipePollMillis           = 2L
 
   private final case class ProcessPipes(
       stdin: CancellableFork[Unit],
@@ -260,23 +271,35 @@ private[core] final class ProcessCommandExecutor(
     s"command timed out after ${RuntimeHttpBody.formatTimeout(timeout)}"
 
   private def runWithPositiveTimeout(spec: CommandSpec): Either[CommandExecutionError, Unit] =
-    val startNanos   = System.nanoTime()
-    val timeoutNanos = RuntimeHttpBody.clampPositiveNanos(timeout)
-    val process      = startProcess(spec)
+    val startNanos         = System.nanoTime()
+    val timeoutNanos       = RuntimeHttpBody.clampPositiveNanos(timeout)
+    val process            = startProcess(spec)
+    val drainDeadlineNanos = AtomicReference[Option[Long]](None)
     try
       unsupervised:
         try
-          val pipes = startPipes(spec, process)
+          val pipes = startPipes(spec, process, drainDeadlineNanos)
           val abort = () =>
+            drainDeadlineNanos.set(Some(System.nanoTime()))
             destroyProcessTree(process)
             closeStreamsQuietly(process)
             pipes.cancelAll()
           val outcome = waitForExit(process, timeoutNanos, abort)
-          val output = collectOutput(spec, process, outcome, startNanos, timeoutNanos, pipes, abort)
+          val output  = collectOutput(
+            spec,
+            process,
+            outcome,
+            startNanos,
+            timeoutNanos,
+            drainDeadlineNanos,
+            pipes,
+            abort
+          )
           outcomeToResult(spec, outcome, output)
         finally
-          // Always kill the process tree and close its pipes BEFORE `unsupervised` exits and joins
-          // stdout/stderr forks, preventing deadlock on non-interruptible UNIX pipe reads.
+          // Always signal pipe readers, kill the process tree, and close pipes BEFORE
+          // `unsupervised` exits and joins stdout/stderr forks.
+          val _ = drainDeadlineNanos.compareAndSet(None, Some(System.nanoTime()))
           destroyProcessTree(process)
           closeStreamsQuietly(process)
     finally
@@ -297,7 +320,11 @@ private[core] final class ProcessCommandExecutor(
       case (name, value) => val _ = env.put(name, value)
     builder.start()
 
-  private def startPipes(spec: CommandSpec, process: Process)(using OxUnsupervised): ProcessPipes =
+  private def startPipes(
+      spec: CommandSpec,
+      process: Process,
+      drainDeadlineNanos: AtomicReference[Option[Long]]
+  )(using OxUnsupervised): ProcessPipes =
     val stdin = forkCancellable:
       try Using.resource(process.getOutputStream)(spec.input.writeTo)
       catch
@@ -305,8 +332,8 @@ private[core] final class ProcessCommandExecutor(
         // before we finish writing; absorb IOException so stdout/stderr and the real exit
         // status are still collected instead of failing with "Broken pipe".
         case _: java.io.IOException => ()
-    val stdout = forkCancellable(readBounded(process.getInputStream))
-    val stderr = forkCancellable(readBounded(process.getErrorStream))
+    val stdout = forkCancellable(readBounded(process.getInputStream, drainDeadlineNanos))
+    val stderr = forkCancellable(readBounded(process.getErrorStream, drainDeadlineNanos))
     ProcessPipes(stdin, stdout, stderr)
 
   private def waitForExit(
@@ -331,26 +358,25 @@ private[core] final class ProcessCommandExecutor(
       outcome: Option[Int],
       startNanos: Long,
       timeoutNanos: Long,
+      drainDeadlineNanos: AtomicReference[Option[Long]],
       pipes: ProcessPipes,
       abort: () => Unit
-  )(using OxUnsupervised): CommandOutput =
+  ): CommandOutput =
     if outcome.isEmpty then
-      // Timed out: close stdout/stderr BEFORE joining so a surviving/fork-racing descendant
-      // holding the pipes open cannot deadlock readBounded().
+      // Timed out: stop draining immediately and close pipes before joining.
+      drainDeadlineNanos.set(Some(System.nanoTime()))
       closeStreamsQuietly(process)
       joinRedactedOutput(spec, pipes, abort)
     else
-      // Normal exit: drain remaining buffered output up to the remaining timeout budget; if
-      // a reparented grandchild keeps stdout/stderr open past the deadline, close the pipes
-      // so readBounded() unblocks with what was captured so far.
+      // Normal exit: drain remaining buffered output up to a short post-exit grace window bounded
+      // by the remaining command timeout; `readBounded` uses non-blocking `available()` polling so
+      // it never holds ProcessPipeInputStream's monitor inside a blocking Linux read(fd) when a
+      // reparented grandchild retains stdout/stderr.
       val remainingNanos = (timeoutNanos - (System.nanoTime() - startNanos)).max(0L)
-      val drainWatcher   = forkCancellable:
-        try
-          if remainingNanos > 0L then Thread.sleep(Duration.ofNanos(remainingNanos))
-          closeStreamsQuietly(process)
-        catch case _: InterruptedException => ()
+      val drainNanos     = remainingNanos.min(postExitDrainGraceNanos)
+      drainDeadlineNanos.set(Some(System.nanoTime() + drainNanos))
       try joinRedactedOutput(spec, pipes, abort)
-      finally drainWatcher.cancelNow()
+      finally closeStreamsQuietly(process)
 
   private def joinRedactedOutput(
       spec: CommandSpec,
@@ -399,29 +425,62 @@ private[core] final class ProcessCommandExecutor(
     val _ = Try(process.getInputStream.close())
     val _ = Try(process.getErrorStream.close())
 
-  private def readBounded(input: InputStream): String =
-    val output  = ByteArrayOutputStream()
-    val buffer  = Array.ofDim[Byte](8 * 1024)
-    var stored  = 0
-    var clipped = false
-    var eof     = false
+  // Gate reads on `input.available()` so the reader never sits inside an uninterruptible Linux
+  // `read(fd)` holding ProcessPipeInputStream's monitor; that keeps `processExited()` free to
+  // close the OS pipe fd on child exit and bounds post-exit draining even when a reparented
+  // grandchild retains stdio.
+  private def readBounded(
+      input: InputStream,
+      drainDeadlineNanos: AtomicReference[Option[Long]]
+  ): String =
+    val output         = ByteArrayOutputStream()
+    val buffer         = Array.ofDim[Byte](8 * 1024)
+    var stored         = 0
+    var clipped        = false
+    var eof            = false
+    var idleSinceNanos = Long.MinValue
     try
       while !eof do
-        val read =
-          try input.read(buffer)
-          catch
-            // Forced process destruction on timeout/exit can close the pipe mid-read; keep bytes
-            // already captured so a secondary stream error never masks the primary exit/timeout.
-            case _: java.io.IOException => -1
-        if read == -1 then eof = true
+        val available =
+          try input.available()
+          catch case _: java.io.IOException => -1
+        if available < 0 then eof = true
+        else if available > 0 then
+          idleSinceNanos = Long.MinValue
+          val expired = drainDeadlineNanos.get().exists(deadline =>
+            System.nanoTime() - deadline >= 0L
+          )
+          if expired then eof = true
+          else
+            val read =
+              try input.read(buffer, 0, available.min(buffer.length))
+              catch
+                // Forced process destruction on timeout/exit can close the pipe mid-read; keep
+                // bytes already captured so a secondary stream error never masks the primary exit.
+                case _: java.io.IOException => -1
+            if read <= 0 then eof = true
+            else
+              val remaining = capturedOutputLimitBytes - stored
+              if remaining > 0 then
+                val writable = read.min(remaining)
+                output.write(buffer, 0, writable)
+                stored += writable
+                clipped = clipped || writable < read
+              else clipped = true
         else
-          val remaining = capturedOutputLimitBytes - stored
-          if remaining > 0 then
-            val writable = read.min(remaining)
-            output.write(buffer, 0, writable)
-            stored += writable
-            clipped = clipped || writable < read
-          else clipped = true
+          drainDeadlineNanos.get() match
+            case None =>
+              try Thread.sleep(pipePollMillis)
+              catch case _: InterruptedException => eof = true
+            case Some(deadline) =>
+              val now = System.nanoTime()
+              if now - deadline >= 0L then eof = true
+              else
+                if idleSinceNanos == Long.MinValue then idleSinceNanos = now
+                if now - idleSinceNanos >= postExitIdleSettleNanos then eof = true
+                else
+                  try Thread.sleep(pipePollMillis)
+                  catch case _: InterruptedException => eof = true
     finally
       val _ = Try(input.close())
     val suffix =

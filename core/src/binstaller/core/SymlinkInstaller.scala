@@ -5,6 +5,7 @@ import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Files
 import java.nio.file.Path
+import scala.collection.mutable
 
 private[core] object SymlinkInstaller:
 
@@ -28,6 +29,10 @@ private[core] object SymlinkInstaller:
       redactions: SensitiveValueRedactions
   ):
     private val installRoot: Path = Path.of(tool.installDir).toAbsolutePath.normalize()
+    private val seenLinkPaths     = mutable.HashSet.empty[Path]
+    private val executablePaths   = tool.executables.map(_.path)
+    private val archiveFilePaths  = tool.download.archive.toVector.flatMap(_.files.map(_.to))
+    private val archiveDirPaths   = tool.download.archive.toVector.flatMap(_.directories.map(_.to))
 
     def createAll(): Either[ToolInstallError, Unit] =
       // `.iterator` is load-bearing, not a style choice: creating a symlink can prompt for a sudo
@@ -83,18 +88,25 @@ private[core] object SymlinkInstaller:
           target.toString,
           "symlink path must not target reserved binstaller metadata"
         ))
+      else if !seenLinkPaths.add(normalizedPath) then
+        Left(ToolInstallError.SymlinkFailed(
+          tool.name,
+          path.toString,
+          target.toString,
+          s"duplicate symlink path '$path'"
+        ))
       else
-        tool.executables.collectFirst:
-          case exec
-              if SafePaths.resolveInsideNormalized(installRoot, exec.path)
-                .exists(_.toAbsolutePath.normalize() == normalizedPath) =>
-            ToolInstallError.SymlinkFailed(
-              tool.name,
-              path.toString,
-              target.toString,
-              s"symlink path must not overwrite declared executable '${exec.path}'"
-            )
-        .toLeft(())
+        ResolvedPathValidator
+          .symlinkCollisionMessage(
+            installRoot,
+            normalizedPath,
+            executablePaths,
+            archiveFilePaths,
+            tool.createDirectories,
+            archiveDirPaths
+          )
+          .map(ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, _))
+          .toLeft(())
 
     private def rejectExistingDirectory(path: Path, target: Path): Either[ToolInstallError, Unit] =
       if fileSystem.isDirectory(path) then

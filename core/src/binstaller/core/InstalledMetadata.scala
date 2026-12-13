@@ -44,10 +44,12 @@ object InstalledMetadata:
 
   /** Parse `.binstaller-version` as a trimmed non-empty single line without ISO control chars. */
   def parseVersionFile(content: String): Option[String] =
-    val withoutTrailingEol = content.stripSuffix("\n").stripSuffix("\r")
-    val trimmed            = trimSpaces(withoutTrailingEol)
-    if trimmed.isEmpty || trimmed.exists(Character.isISOControl) then None
-    else Some(trimmed)
+    if content == null then None
+    else
+      val withoutTrailingEol = content.stripSuffix("\n").stripSuffix("\r")
+      val trimmed            = trimSpaces(withoutTrailingEol)
+      if trimmed.isEmpty || trimmed.exists(Character.isISOControl) then None
+      else Some(trimmed)
 
   /** Render `.binstaller-checksum` in sha256sum-compatible format with artifact-digest header. */
   def renderChecksumFile(
@@ -63,7 +65,8 @@ object InstalledMetadata:
    * unique, traversal-free file entry.
    */
   def parseChecksumFile(content: String): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
-    Using.resource(BufferedReader(StringReader(content)))(parseChecksumLines)
+    if content == null then None
+    else Using.resource(BufferedReader(StringReader(content)))(parseChecksumLines)
 
   /** Stream `.binstaller-checksum` directly into `writer` as the single wire-format encoder. */
   private[core] def writeChecksumFile(
@@ -184,7 +187,7 @@ object InstalledMetadata:
           if seenNormalizedPaths.add(normalized)
         yield InstalledFileChecksum(path, digest)
 
-  private def normalizeEntryPath(path: String): Option[String] =
+  private[core] def normalizeEntryPath(path: String): Option[String] =
     PathSyntaxRules.validate(path) match
       case Left(_)   => None
       case Right(()) =>

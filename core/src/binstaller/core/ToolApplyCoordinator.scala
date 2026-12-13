@@ -2,8 +2,10 @@ package binstaller.core
 
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
+import binstaller.config.ToolName
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 import ox.Fork
@@ -13,6 +15,7 @@ import ox.channels.Channel
 import ox.channels.ChannelClosed
 import ox.fork
 import ox.supervised
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
 /**
@@ -223,7 +226,9 @@ private[core] final class ToolApplyCoordinator(
     val firstFailedIndex = AtomicInteger(Int.MaxValue)
     val prepareOptions   = context.prepareOptions
     val parallelism      = context.applyParallelism.value
-    supervised:
+    val launchedTools    = ConcurrentLinkedQueue[ToolName]()
+    val finishedTools    = mutable.HashSet.empty[ToolName]
+    val observed         = supervised:
       val slots    = Semaphore(parallelism)
       val inFlight = Channel.withCapacity[(Int, Fork[Option[PreparedToolResult]])](parallelism)
       val _        = fork:
@@ -234,10 +239,11 @@ private[core] final class ToolApplyCoordinator(
           prepareOptions,
           ownedStages,
           failFast,
-          firstFailedIndex
+          firstFailedIndex,
+          launchedTools
         )
-      var observed = ObservedInstallResults.empty
-      var stopped  = false
+      var current = ObservedInstallResults.empty
+      var stopped = false
       while !stopped do
         inFlight.receiveOrClosed() match
           case ChannelClosed.Done                                   => stopped = true
@@ -245,13 +251,16 @@ private[core] final class ToolApplyCoordinator(
           case (index: Int, task: Fork[Option[PreparedToolResult]]) =>
             val maybePrepared = task.join()
             maybePrepared.foreach: prepared =>
-              observed = finalizeOnePreparedResult(observed, prepared, context)
+              val _ = finishedTools.add(preparedToolName(prepared))
+              current = finalizeOnePreparedResult(current, prepared, context)
               discardPrepared(prepared, ownedStages)
-              if shouldStop(context.policy, observed) then
+              if shouldStop(context.policy, current) then
                 val _ = firstFailedIndex.accumulateAndGet(index, math.min)
                 stopped = true
             if !stopped then slots.release()
-      observed
+      current
+    emitCancelledDownloads(launchedTools, finishedTools, context)
+    observed
 
   // Keep the prepare-before-finalize barrier when sudo symlinks are present so interactive
   // `/dev/tty` prompts never collide with active ANSI download bars, while cancelling in-flight
@@ -265,6 +274,7 @@ private[core] final class ToolApplyCoordinator(
     val firstFailedIndex = AtomicInteger(Int.MaxValue)
     val prepareOptions   = context.prepareOptions
     val parallelism      = context.applyParallelism.value
+    val launchedTools    = ConcurrentLinkedQueue[ToolName]()
     val preparedResults  = supervised:
       val slots    = Semaphore(parallelism)
       val inFlight = Channel.withCapacity[(Int, Fork[Option[PreparedToolResult]])](parallelism)
@@ -276,7 +286,8 @@ private[core] final class ToolApplyCoordinator(
           prepareOptions,
           ownedStages,
           failFast,
-          firstFailedIndex
+          firstFailedIndex,
+          launchedTools
         )
       val collected = Vector.newBuilder[PreparedToolResult]
       var stopped   = false
@@ -296,7 +307,22 @@ private[core] final class ToolApplyCoordinator(
                     _: PreparedToolResult.Skipped => ()
             if !stopped then slots.release()
       collected.result()
+    val collectedNames = preparedResults.iterator.map(preparedToolName).toSet
+    emitCancelledDownloads(launchedTools, collectedNames, context)
     finalizePreparedResults(preparedResults, context, ownedStages)
+
+  private def preparedToolName(prepared: PreparedToolResult): ToolName = prepared match
+    case PreparedToolResult.Ready(tool, _, _, _) => tool.name
+    case PreparedToolResult.Skipped(tool, _, _)  => tool.name
+    case PreparedToolResult.Failed(tool, _, _)   => tool.name
+
+  private def emitCancelledDownloads(
+      launchedTools: ConcurrentLinkedQueue[ToolName],
+      collectedNames: scala.collection.Set[ToolName],
+      context: ApplyRunContext
+  ): Unit = launchedTools.asScala.foreach: toolName =>
+    if !collectedNames.contains(toolName) then
+      context.eventContext.emitDownloadCancelled(toolName)
 
   private def launchPreparations(
       tools: Vector[ResolvedTool],
@@ -305,13 +331,15 @@ private[core] final class ToolApplyCoordinator(
       prepareOptions: ToolPrepareOptions,
       ownedStages: java.util.Set[StagedInstall],
       failFast: Boolean,
-      firstFailedIndex: AtomicInteger
+      firstFailedIndex: AtomicInteger,
+      launchedTools: ConcurrentLinkedQueue[ToolName]
   )(using Ox): Unit =
     try
       tools.zipWithIndex.foreach: (tool, index) =>
         slots.acquire()
         if failFast && index > firstFailedIndex.get() then slots.release()
         else
+          val _    = launchedTools.add(tool.name)
           val task = fork:
             prepareOne(tool, index, prepareOptions, ownedStages, failFast, firstFailedIndex)
           inFlight.send(index -> task)

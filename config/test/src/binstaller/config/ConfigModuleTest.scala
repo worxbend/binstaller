@@ -978,6 +978,35 @@ object ConfigModuleTest extends TestSuite:
         ) == Vector("spec.plan: boom")
       )
 
+    test("HostVocabulary and ConfigModule.load handle null inputs totally without NPE"):
+      assert(HostVocabulary.osFamily(null).isEmpty)
+      assert(HostVocabulary.hostOsFamily(null).isEmpty)
+      assert(HostVocabulary.architecture(null).isEmpty)
+
+      assert(
+        ConfigModule.load(null: String) ==
+          Left(ConfigLoadError.ParseFailed("config path must not be null"))
+      )
+      assert(
+        ConfigModule.load(null: Path) ==
+          Left(ConfigLoadError.ParseFailed("config path must not be null"))
+      )
+
+      val baseProfile  = exampleProfile
+      val withNullWhen = baseProfile.spec.plan.head.copy(
+        when = Some(WhenClause(os = Some(OsClause(family = Some(null))), architecture = Some(null)))
+      )
+      val validated = BinaryDistributionProfile.validated(
+        baseProfile.apiVersion,
+        baseProfile.kind,
+        baseProfile.metadata,
+        baseProfile.spec.copy(plan = Vector(withNullWhen))
+      )
+      assert(validated.isLeft)
+      val errors = validated.left.getOrElse(Vector.empty)
+      assert(errors.exists(_.path == "spec.plan[0].when.os.family"))
+      assert(errors.exists(_.path == "spec.plan[0].when.architecture"))
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

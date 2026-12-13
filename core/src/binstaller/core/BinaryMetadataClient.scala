@@ -50,13 +50,12 @@ object BinaryMetadataClient:
   /**
    * JDK HTTP metadata client configured with explicit body size and timeout limits.
    *
-   * Defers allocating the underlying `HttpClient` until the first request.
+   * Defers allocating the underlying `HttpClient` until the first request passes URL and host
+   * validation.
    */
-  def jdk(limits: BinaryDownloadLimits): BinaryMetadataClient = new BinaryMetadataClient:
-    private lazy val delegate: BinaryMetadataClient =
-      JdkBinaryMetadataClient(RuntimeHttpClient.create(), limits = limits)
-
-    def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] = delegate.metadata(url)
+  def jdk(limits: BinaryDownloadLimits): BinaryMetadataClient =
+    lazy val client: HttpClient = RuntimeHttpClient.create()
+    JdkBinaryMetadataClient.lazyClient(() => client, limits = limits)
 
   /** Use a JDK metadata client backed by an owned `HttpClient` closed after `use`. */
   def useJdk[A](use: BinaryMetadataClient => A): A = useJdk(BinaryDownloadLimits.default)(use)
