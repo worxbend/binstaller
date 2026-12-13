@@ -5,6 +5,7 @@ import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
 
 import java.nio.file.Path
+import scala.collection.mutable
 
 private[core] object LockedApplyValidator:
 
@@ -39,7 +40,7 @@ private[core] object LockedApplyValidator:
       metadataClient: BinaryMetadataClient
   ): Either[LockedApplyError, ValidatedLockApply] =
     val normalized = lockPath.toAbsolutePath.normalize()
-    lockFileStore.load(normalized) match
+    LockFileStoreOps.load(lockFileStore, normalized) match
       case Left(error)     => Left(LockedApplyError.LockFile(error))
       case Right(lockFile) => validateLoaded(prepared, normalized, lockFile, metadataClient)
 
@@ -92,9 +93,13 @@ private[core] object LockedApplyValidator:
     )
 
   private def checkDuplicateTools(lockFile: LockFile): Either[String, Unit] =
-    val duplicates = lockFile.tools.groupBy(_.name).collect:
-      case (name, values) if values.size > 1 => name
-    duplicates.toVector.map(_.value).sorted.headOption
+    val seen              = mutable.HashSet.empty[ToolName]
+    var smallestDuplicate = Option.empty[String]
+    lockFile.tools.foreach: tool =>
+      if !seen.add(tool.name) then
+        val name = tool.name.value
+        if smallestDuplicate.forall(name.compareTo(_) < 0) then smallestDuplicate = Some(name)
+    smallestDuplicate
       .map(name => s"duplicate lock entry for tool '$name'")
       .toLeft(())
 
@@ -123,7 +128,7 @@ private[core] object LockedApplyValidator:
       locallyValidated <- validateSelectedToolsLocally(tools, entries)
       // Stage 2: verify remote download provenance, size, and SHA-256 against the lock file.
       _ <- verifySelectedToolsMetadata(locallyValidated, metadataClient)
-    yield locallyValidated.map(item => item.tool.name -> item.lockedDigest).toMap
+    yield locallyValidated.map(validated => validated.tool.name -> validated.lockedDigest).toMap
 
   private def validateSelectedToolsLocally(
       tools: Vector[ResolvedTool],
@@ -158,8 +163,7 @@ private[core] object LockedApplyValidator:
       validatedTools: Vector[LocallyValidatedTool],
       metadataClient: BinaryMetadataClient
   ): Either[String, Unit] = validatedTools.iterator
-    .map: item =>
-      downloadMetadataProblem(item.tool, item.lockedTool, item.lockedDigest, metadataClient)
+    .map(validated => downloadMetadataProblem(validated, metadataClient))
     .collectFirst:
       case Left(message) => message
     .toLeft(())
@@ -238,54 +242,54 @@ private[core] object LockedApplyValidator:
     )
 
   private def downloadMetadataProblem(
-      tool: ResolvedTool,
-      lockedTool: LockFileTool,
-      lockedDigest: Sha256Digest,
+      validated: LocallyValidatedTool,
       metadataClient: BinaryMetadataClient
-  ): Either[String, Unit] = LockFileBuilder.inspectMetadata(metadataClient, tool.download.url) match
-    case Left(error) => Left(
-        s"tool '${tool.name}' download metadata could not be verified for " +
-          s"${tool.download.url}: ${error.message}${UrlProvenance.redirectSuffix(error.provenance)}"
-      )
-    case Right(metadata) => provenanceDriftProblem(tool, lockedTool, metadata)
-        .orElse(sizeDriftProblem(tool, lockedTool, metadata))
-        .orElse(digestDriftProblem(tool, lockedTool, lockedDigest, metadata))
-        .toLeft(())
+  ): Either[String, Unit] =
+    LockFileBuilder.inspectMetadata(metadataClient, validated.tool.download.url) match
+      case Left(error) => Left(
+          s"tool '${validated.tool.name}' download metadata could not be verified for " +
+            s"${validated.tool.download.url}: ${error.message}" +
+            UrlProvenance.redirectSuffix(error.provenance)
+        )
+      case Right(metadata) => provenanceDriftProblem(validated, metadata)
+          .orElse(sizeDriftProblem(validated, metadata))
+          .orElse(digestDriftProblem(validated, metadata))
+          .toLeft(())
 
   private def provenanceDriftProblem(
-      tool: ResolvedTool,
-      lockedTool: LockFileTool,
+      validated: LocallyValidatedTool,
       metadata: BinaryMetadata
   ): Option[String] =
-    val locked  = lockedTool.downloadProvenance.withoutRedirectQueries
+    val locked  = validated.lockedTool.downloadProvenance.withoutRedirectQueries
     val current = metadata.provenance.withoutRedirectQueries
     Option.when(current != locked)(
-      s"tool '${tool.name}' download provenance changed: lock final URL " +
+      s"tool '${validated.tool.name}' download provenance changed: lock final URL " +
         s"'${locked.finalUrl}', current final URL '${current.finalUrl}'"
     )
 
   private def sizeDriftProblem(
-      tool: ResolvedTool,
-      lockedTool: LockFileTool,
+      validated: LocallyValidatedTool,
       metadata: BinaryMetadata
-  ): Option[String] = (lockedTool.sizeBytes, metadata.sizeBytes) match
+  ): Option[String] = (validated.lockedTool.sizeBytes, metadata.sizeBytes) match
     case (Some(expected), Some(actual)) if expected != actual =>
-      Some(s"tool '${tool.name}' size changed: lock has $expected bytes, current is $actual bytes")
+      Some(
+        s"tool '${validated.tool.name}' size changed: lock has $expected bytes, " +
+          s"current is $actual bytes"
+      )
     case _ => None
 
   private def digestDriftProblem(
-      tool: ResolvedTool,
-      lockedTool: LockFileTool,
-      lockedDigest: Sha256Digest,
+      validated: LocallyValidatedTool,
       metadata: BinaryMetadata
   ): Option[String] = metadata.sha256 match
-    case Some(actual) if lockedDigest != actual =>
-      val renderedExpected = lockedTool.checksum.map(_.value).getOrElse(lockedDigest.value)
+    case Some(actual) if validated.lockedDigest != actual =>
+      val renderedExpected =
+        validated.lockedTool.checksum.map(_.value).getOrElse(validated.lockedDigest.value)
       Some(
-        s"tool '${tool.name}' sha256 changed: lock has $renderedExpected, " +
+        s"tool '${validated.tool.name}' sha256 changed: lock has $renderedExpected, " +
           s"current GET has ${actual.value}"
       )
-    case None => Some(s"tool '${tool.name}' metadata verification returned no sha256")
+    case None => Some(s"tool '${validated.tool.name}' metadata verification returned no sha256")
     case _    => None
 
   private def render(checksum: LockFileChecksum): String =

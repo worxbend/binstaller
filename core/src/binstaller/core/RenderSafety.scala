@@ -133,6 +133,22 @@ object RenderSafety:
     if name != null && safeEnvNames(name) then terminalLine(value)
     else redactedPlaceholder
 
+  private[core] def formatSortedEntries(
+      entries: Map[String, String]
+  )(renderEntry: (String, String) => String): String =
+    if entries == null then ""
+    else
+      entries.toVector
+        .sortBy((name, _) => Option(name).getOrElse(""))
+        .map((name, value) => renderEntry(name, value))
+        .mkString(", ")
+
+  private[core] def formatSortedMap(
+      entries: Map[String, String]
+  )(renderEntry: (String, String) => String): String =
+    if entries == null then "null"
+    else s"Map(${formatSortedEntries(entries)(renderEntry)})"
+
   private def sanitize(
       value: String,
       redactions: SensitiveValueRedactions,

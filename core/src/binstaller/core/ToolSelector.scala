@@ -12,10 +12,7 @@ private[core] object ToolSelector:
 
   /** Plan entries whose `when` selector matches the host, each with its manifest index. */
   def hostEntries(plan: Vector[PlanEntry], host: HostPlatform): Vector[IndexedPlanEntry] =
-    val normalized = HostPlatform.normalized(host.osFamily, host.architecture)
-    plan.zipWithIndex.collect:
-      case (entry, index) if matchesNormalizedHost(entry, normalized) =>
-        IndexedPlanEntry(entry, index)
+    hostEntriesForNormalized(plan, HostPlatform.normalized(host.osFamily, host.architecture))
 
   /**
    * Narrow the host entries to the ones `--only` and `--skip` keep.
@@ -29,16 +26,58 @@ private[core] object ToolSelector:
       host: HostPlatform,
       selection: ToolSelection
   ): Either[ResolvePlanError.SelectionFailed, Vector[IndexedPlanEntry]] =
-    val problems = unknownNames(plan, selection) ++ hostExcludedOnlyNames(plan, host, selection)
+    partitionForHost(plan, host, selection).map(_._1)
 
-    if problems.nonEmpty then Left(ResolvePlanError.SelectionFailed(problems))
-    else Right(selectedEntries(hostEntries(plan, host), selection))
+  /**
+   * Validate `selection` against `plan` for `host` and partition host-matching entries into
+   * `(selected, bystanders)` in manifest order.
+   */
+  def partitionForHost(
+      plan: Vector[PlanEntry],
+      host: HostPlatform,
+      selection: ToolSelection
+  ): Either[
+    ResolvePlanError.SelectionFailed,
+    (Vector[IndexedPlanEntry], Vector[IndexedPlanEntry])
+  ] =
+    val normalized = HostPlatform.normalized(host.osFamily, host.architecture)
+    if selection.only.isEmpty && selection.skip.isEmpty then
+      Right((hostEntriesForNormalized(plan, normalized), Vector.empty))
+    else
+      val (matching, planNames, excludedNames) = classifyForHost(plan, normalized)
+      val problems                             = unknownNames(planNames, selection) ++
+        hostExcludedOnlyNames(excludedNames, normalized, selection)
+      if problems.nonEmpty then Left(ResolvePlanError.SelectionFailed(problems))
+      else Right(partitionSelected(matching, selection))
+
+  private def hostEntriesForNormalized(
+      plan: Vector[PlanEntry],
+      normalized: HostPlatform
+  ): Vector[IndexedPlanEntry] = plan.iterator.zipWithIndex.collect:
+    case (entry, index) if matchesNormalizedHost(entry, normalized) =>
+      IndexedPlanEntry(entry, index)
+  .toVector
+
+  private def classifyForHost(
+      plan: Vector[PlanEntry],
+      normalized: HostPlatform
+  ): (Vector[IndexedPlanEntry], Set[String], Set[String]) =
+    val matching      = Vector.newBuilder[IndexedPlanEntry]
+    val planNames     = Set.newBuilder[String]
+    val excludedNames = Set.newBuilder[String]
+    plan.iterator.zipWithIndex.foreach: (entry, index) =>
+      val name = entry.name.value
+      val _    = planNames += name
+      if matchesNormalizedHost(entry, normalized) then
+        val _ = matching += IndexedPlanEntry(entry, index)
+      else
+        val _ = excludedNames += name
+    (matching.result(), planNames.result(), excludedNames.result())
 
   // Selection input comes from the command line as raw text, so it stays untyped here and is
   // compared against the tool's name value. That keeps the "unknown tool '<raw>'" message
   // echoing exactly what the user typed.
-  private def unknownNames(plan: Vector[PlanEntry], selection: ToolSelection): Vector[String] =
-    val planNames = plan.map(_.name.value).toSet
+  private def unknownNames(planNames: Set[String], selection: ToolSelection): Vector[String] =
     (selection.only ++ selection.skip)
       .distinct
       .filterNot(planNames)
@@ -48,27 +87,25 @@ private[core] object ToolSelector:
   // platform. `--only` is not: it asks for a tool this host cannot install, and an empty run that
   // reports success would hide that.
   private def hostExcludedOnlyNames(
-      plan: Vector[PlanEntry],
-      host: HostPlatform,
+      excludedNames: Set[String],
+      normalized: HostPlatform,
       selection: ToolSelection
   ): Vector[String] =
-    val normalized    = HostPlatform.normalized(host.osFamily, host.architecture)
-    val excludedNames = plan.filterNot(matchesNormalizedHost(_, normalized)).map(_.name.value).toSet
-    selection.only.distinct.filter(excludedNames).map: name =>
-      s"tool '$name' is excluded for this host (${normalized.osFamily}/${normalized.architecture}) " +
-        "by its when selector"
+    if selection.only.isEmpty then Vector.empty
+    else
+      selection.only.distinct.filter(excludedNames).map: name =>
+        s"tool '$name' is excluded for this host (${normalized.osFamily}/${normalized.architecture}) " +
+          "by its when selector"
 
-  private def selectedEntries(
+  private def partitionSelected(
       entries: Vector[IndexedPlanEntry],
       selection: ToolSelection
-  ): Vector[IndexedPlanEntry] =
+  ): (Vector[IndexedPlanEntry], Vector[IndexedPlanEntry]) =
     val onlyNames = selection.only.toSet
     val skipNames = selection.skip.toSet
-    val included  =
-      if onlyNames.isEmpty then entries
-      else entries.filter(indexed => onlyNames(indexed.entry.name.value))
-
-    included.filterNot(indexed => skipNames(indexed.entry.name.value))
+    entries.partition: indexed =>
+      val name = indexed.entry.name.value
+      (onlyNames.isEmpty || onlyNames(name)) && !skipNames(name)
 
   private def matchesNormalizedHost(entry: PlanEntry, normalized: HostPlatform): Boolean =
     entry.when.forall: clause =>

@@ -43,7 +43,7 @@ private[core] final class ProcessCommandExecutor(
       startNanos: Long,
       timeoutNanos: Long
   ):
-    private val safeInput          = effectiveInput(spec)
+    private val safeInput          = CommandInput.forSpec(spec)
     private val drainDeadlineNanos = AtomicReference[Option[Long]](None)
 
     def run(): Either[CommandExecutionError, Unit] =
@@ -146,7 +146,7 @@ private[core] final class ProcessCommandExecutor(
     if spec == null then
       Left(CommandExecutionError(null, "command spec must not be null", None))
     else
-      val safeInput = effectiveInput(spec)
+      val safeInput = CommandInput.forSpec(spec)
       if timeout == null then
         Left(CommandExecutionError(
           spec,
@@ -160,9 +160,6 @@ private[core] final class ProcessCommandExecutor(
           case Success(result) => result
           case Failure(error)  =>
             Left(CommandExecutionError(spec, safeInput.redact(Diagnostics.describe(error)), None))
-
-  private def effectiveInput(spec: CommandSpec): CommandInput =
-    if spec.input == null then CommandInput.Empty else spec.input
 
   private def timeoutMessage: String = s"command timed out after ${TimeoutDuration.format(timeout)}"
 

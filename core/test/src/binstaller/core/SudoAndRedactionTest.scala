@@ -4,9 +4,15 @@ import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 import utest.*
 
+import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** Symlink creation, sudo credential handling, and redaction of sensitive values. */
 object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
@@ -21,6 +27,37 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
     commandExecutor,
     SudoCredentialProvider.unavailable
   )
+
+  private final class RecordingPipeStream(
+      chunks: Vector[Array[Byte]],
+      onAvailableAfterChunks: () => Int = () => 1,
+      onReadAfterChunks: () => Int = () => -1
+  ) extends InputStream:
+    private var chunkIndex = 0
+    private var offset     = 0
+    val closed             = AtomicBoolean(false)
+
+    override def available(): Int =
+      if chunkIndex < chunks.size then chunks(chunkIndex).length - offset
+      else onAvailableAfterChunks()
+
+    override def read(): Int =
+      val single = Array.ofDim[Byte](1)
+      if read(single, 0, 1) <= 0 then -1 else single(0) & 0xff
+
+    override def read(buffer: Array[Byte], off: Int, len: Int): Int =
+      if chunkIndex >= chunks.size then onReadAfterChunks()
+      else
+        val current = chunks(chunkIndex)
+        val count   = len.min(current.length - offset)
+        System.arraycopy(current, offset, buffer, off, count)
+        offset += count
+        if offset >= current.length then
+          chunkIndex += 1
+          offset = 0
+        count
+
+    override def close(): Unit = closed.set(true)
 
   val tests: Tests = Tests:
     test("sudo password requests stay serialized after parallel downloads"):
@@ -536,11 +573,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         assert(bgRes == Right(()))
         assert(elapsedMs < 5000L)
         assert(Files.exists(bgPidFile))
-      finally
-        if Files.exists(bgPidFile) then
-          scala.util.Try(Files.readString(bgPidFile).trim.toLong).foreach: pid =>
-            ProcessHandle.of(pid).ifPresent: handle =>
-              val _ = handle.destroyForcibly()
+      finally destroyRecordedPid(bgPidFile)
 
     test(
       "SymlinkInstaller.createSudoSymlink routes directory and visibility checks through InstallFileSystem"
@@ -700,27 +733,29 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       // Timeout kills and reaps a slow child process before returning.
       val pidFile   = tempRoot.resolve("child.pid")
       val startedAt = System.nanoTime()
-      val slowRes   = CommandExecutor.processWithTimeout(java.time.Duration.ofSeconds(1)).run(
-        CommandSpec(
-          Vector(
-            "sh",
-            "-c",
-            "printf '%s\\n' \"$$\" > child.pid.tmp && mv child.pid.tmp child.pid; exec sleep 30"
-          ),
-          tempRoot,
-          CommandEnvironment.baseline
+      try
+        val slowRes = CommandExecutor.processWithTimeout(Duration.ofSeconds(1)).run(
+          CommandSpec(
+            Vector(
+              "sh",
+              "-c",
+              "printf '%s\\n' \"$$\" > child.pid.tmp && mv child.pid.tmp child.pid; exec sleep 30"
+            ),
+            tempRoot,
+            CommandEnvironment.baseline
+          )
         )
-      )
-      val elapsed = java.time.Duration.ofNanos(System.nanoTime() - startedAt)
-      assert(slowRes.left.exists(_.message.contains("timed out")))
-      if !Files.exists(pidFile) then
-        abort(
-          s"expected child.pid to be created before timeout (elapsed=${elapsed.toMillis}ms, result=$slowRes)"
+        val elapsed = Duration.ofNanos(System.nanoTime() - startedAt)
+        assert(slowRes.left.exists(_.message.contains("timed out")))
+        if !Files.exists(pidFile) then
+          abort(
+            s"expected child.pid to be created before timeout (elapsed=${elapsed.toMillis}ms, result=$slowRes)"
+          )
+        val pid = Files.readString(pidFile).trim.toLongOption.getOrElse(
+          abort(s"expected numeric PID in child.pid, got '${Files.readString(pidFile)}'")
         )
-      val pid = Files.readString(pidFile).trim.toLongOption.getOrElse(
-        abort(s"expected numeric PID in child.pid, got '${Files.readString(pidFile)}'")
-      )
-      assert(!ProcessHandle.of(pid).map(_.isAlive).orElse(false))
+        assert(processIsDead(pid))
+      finally destroyRecordedPid(pidFile)
 
     test(
       "RenderSafety.envValue scrubs multiline PATH, redacts LC_TOKEN, and CommandSpec/CommandFailureDetails scrub env keys"
@@ -956,11 +991,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         assert(pid.exists(_ > 0L))
       finally
         // Clean up the background sleep grandchild so the test leaves no orphan process.
-        Vector(pidFile, tmpPidFile).foreach: candidate =>
-          if Files.exists(candidate) then
-            scala.util.Try(Files.readString(candidate).trim.toLong).toOption.foreach: pid =>
-              ProcessHandle.of(pid).ifPresent: handle =>
-                val _ = handle.destroyForcibly()
+        Vector(pidFile, tmpPidFile).foreach(destroyRecordedPid)
 
     test(
       "ProcessCommandExecutor refuses spawning when already interrupted and collapses drain deadline on abnormal exit"
@@ -1014,11 +1045,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         assert(pid.exists(_ > 0L))
       finally
         // Clean up the background writer grandchild in case SIGPIPE did not already terminate it.
-        Vector(pidFile, tmpPidFile).foreach: candidate =>
-          if Files.exists(candidate) then
-            scala.util.Try(Files.readString(candidate).trim.toLong).toOption.foreach: pid =>
-              ProcessHandle.of(pid).ifPresent: handle =>
-                val _ = handle.destroyForcibly()
+        Vector(pidFile, tmpPidFile).foreach(destroyRecordedPid)
 
     test(
       "SudoCredentialError.Unavailable renders redacted/scrubbed diagnostics and respects continueOnError"
@@ -1360,3 +1387,184 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       ).left.exists:
         case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("existsNonSymlink boom")
         case _                                            => false)
+
+    test(
+      "SymlinkInstaller redacts sudo password even when custom CommandExecutor returns null spec or CommandInput.Empty"
+    ):
+      val tempRoot   = tempDirectory("core-sudo-custom-executor-redaction")
+      val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val policy     = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+        .copy(allowSudoSymlinks = PolicyOverride.Enabled)
+      val tool     = sudoSymlinkTool(installDir)
+      val password = "custom-exec-sudo-secret-7744"
+
+      def leakingExecutor(
+          errorSpecFor: CommandSpec => CommandSpec
+      ): CommandExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          if spec.argv.contains("true") then
+            Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+          else
+            Left(CommandExecutionError(
+              spec = errorSpecFor(spec),
+              message = s"ln failed with password $password",
+              exitCode = Some(1),
+              output = CommandOutput(
+                stdout = s"stdout leaked $password",
+                stderr = s"stderr leaked $password"
+              )
+            ))
+
+      val cases: Vector[(String, CommandSpec => CommandSpec)] = Vector(
+        ("null spec", _ => null),
+        ("CommandInput.Empty", _.copy(input = CommandInput.Empty))
+      )
+      cases.foreach: (label, errorSpecFor) =>
+        val credentials = RecordingSudoCredentialProvider(Right(SudoPassword.fromString(password)))
+        val result      = SymlinkInstaller.create(
+          policy,
+          tool,
+          leakingExecutor(errorSpecFor),
+          credentials,
+          InstallFileSystem.nio
+        )
+        val message = result match
+          case Left(ToolInstallError.SymlinkFailed(_, _, _, rendered)) => rendered
+          case other => abort(s"expected SymlinkFailed for $label, got $other")
+        assert(message.contains("ln failed with password <redacted>"))
+        assert(message.contains("stdout leaked <redacted>"))
+        assert(message.contains("stderr leaked <redacted>"))
+        assert(!message.contains(password))
+
+      // Tool with no symlinks short-circuits without touching commandExecutor or credentials.
+      val noSymlinkTool = directTool(installDir, symlinks = Vector.empty)
+      val unusedExec    = RecordingCommandExecutor()
+      val unusedCreds   = RecordingSudoCredentialProvider(Right(SudoPassword.fromString("unused")))
+      assert(SymlinkInstaller.create(policy, noSymlinkTool, unusedExec, unusedCreds) == Right(()))
+      assert(unusedExec.commands.isEmpty)
+      assert(unusedCreds.requests.isEmpty)
+
+    test(
+      "BoundedPipeReader keeps exact 65536 bytes unclipped and clips at 65537 bytes with truncation suffix"
+    ):
+      val truncationSuffix = "\n... output truncated after 65536 bytes ..."
+      val exactPayload     = "a" * 65536
+      val exactStream      = RecordingPipeStream(
+        Vector(exactPayload.getBytes(StandardCharsets.UTF_8))
+      )
+      val exactOutput = BoundedPipeReader(exactStream, AtomicReference(None)).readAll()
+      assert(exactOutput == exactPayload)
+      assert(!exactOutput.endsWith(truncationSuffix))
+      assert(exactStream.closed.get())
+
+      val overflowPayload = "a" * 65537
+      val overflowStream  = RecordingPipeStream(
+        Vector(overflowPayload.getBytes(StandardCharsets.UTF_8))
+      )
+      val overflowOutput = BoundedPipeReader(overflowStream, AtomicReference(None)).readAll()
+      assert(overflowOutput == exactPayload + truncationSuffix)
+      assert(overflowStream.closed.get())
+
+      val straddleStream = RecordingPipeStream(Vector(
+        ("a" * 65530).getBytes(StandardCharsets.UTF_8),
+        ("b" * 10).getBytes(StandardCharsets.UTF_8)
+      ))
+      val straddleOutput = BoundedPipeReader(straddleStream, AtomicReference(None)).readAll()
+      assert(straddleOutput == ("a" * 65530) + ("b" * 6) + truncationSuffix)
+      assert(straddleStream.closed.get())
+
+    test(
+      "BoundedPipeReader stops on IOException from available() or mid-stream read() while preserving captured bytes"
+    ):
+      val immediateAvailStream = RecordingPipeStream(
+        Vector.empty,
+        onAvailableAfterChunks = () => throw IOException("stream closed")
+      )
+      assert(BoundedPipeReader(immediateAvailStream, AtomicReference(None)).readAll() == "")
+      assert(immediateAvailStream.closed.get())
+
+      val afterChunkAvailStream = RecordingPipeStream(
+        Vector("prefix-avail".getBytes(StandardCharsets.UTF_8)),
+        onAvailableAfterChunks = () => throw IOException("pipe broken")
+      )
+      assert(
+        BoundedPipeReader(afterChunkAvailStream, AtomicReference(None)).readAll() == "prefix-avail"
+      )
+      assert(afterChunkAvailStream.closed.get())
+
+      val midReadStream = RecordingPipeStream(
+        Vector("prefix-read".getBytes(StandardCharsets.UTF_8)),
+        onReadAfterChunks = () => throw IOException("pipe closed mid-read")
+      )
+      assert(BoundedPipeReader(midReadStream, AtomicReference(None)).readAll() == "prefix-read")
+      assert(midReadStream.closed.get())
+
+    test(
+      "BoundedPipeReader stops immediately on expired drainDeadlineNanos under continuous available() > 0"
+    ):
+      val readCalls  = AtomicInteger(0)
+      val busyStream = RecordingPipeStream(
+        Vector.empty,
+        onAvailableAfterChunks = () => 1024,
+        onReadAfterChunks = () =>
+          val _ = readCalls.incrementAndGet()
+          1
+      )
+      val expired = AtomicReference[Option[Long]](Some(System.nanoTime() - 1L))
+      assert(BoundedPipeReader(busyStream, expired).readAll() == "")
+      assert(readCalls.get() == 0)
+      assert(busyStream.closed.get())
+
+      val idleChecks = AtomicInteger(0)
+      val idleStream = RecordingPipeStream(
+        Vector.empty,
+        onAvailableAfterChunks = () =>
+          val _ = idleChecks.incrementAndGet()
+          0
+      )
+      assert(
+        BoundedPipeReader(
+          idleStream,
+          AtomicReference[Option[Long]](Some(System.nanoTime() - 1L))
+        ).readAll() == ""
+      )
+      assert(idleChecks.get() == 1)
+      assert(idleStream.closed.get())
+
+    test(
+      "BoundedPipeReader settles after 25ms postExitIdleSettleNanos when pipe remains idle under an active deadline"
+    ):
+      val idleStream = RecordingPipeStream(
+        Vector("idle-settled".getBytes(StandardCharsets.UTF_8)),
+        onAvailableAfterChunks = () => 0
+      )
+      val activeDeadline =
+        AtomicReference[Option[Long]](Some(System.nanoTime() + Duration.ofSeconds(5).toNanos))
+      val startedAt    = System.nanoTime()
+      val output       = BoundedPipeReader(idleStream, activeDeadline).readAll()
+      val elapsedNanos = System.nanoTime() - startedAt
+
+      assert(output == "idle-settled")
+      assert(elapsedNanos >= Duration.ofMillis(25).toNanos)
+      assert(elapsedNanos < Duration.ofSeconds(2).toNanos)
+      assert(idleStream.closed.get())
+
+    test(
+      "BoundedPipeReader stops on InterruptedException during poll and always closes the input stream"
+    ):
+      val stream = RecordingPipeStream(
+        Vector("before-interrupt".getBytes(StandardCharsets.UTF_8)),
+        onAvailableAfterChunks = () =>
+          // Interrupt right before returning 0 so sleepPoll observes InterruptedException
+          // deterministically without a background-thread timing race.
+          Thread.currentThread().interrupt()
+          0
+      )
+      val output =
+        try BoundedPipeReader(stream, AtomicReference(None)).readAll()
+        finally
+          val _ = Thread.interrupted()
+
+      assert(output == "before-interrupt")
+      assert(stream.closed.get())
+      assert(!Thread.currentThread().isInterrupted)

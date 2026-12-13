@@ -1482,3 +1482,138 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
       val plan = resolve(yaml)
       assert(plan.tools.size == 1)
       assert(plan.tools.head.createDirectories == Vector("bin", "share/doc"))
+
+    test(
+      "PlanResolver rejects duplicate normalized executable paths including exact and ./-aliased entries with conflicting modes"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: duplicate-executables
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowMissingChecksums: true
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/alpha.tar.gz
+                   |          filename: alpha.tar.gz
+                   |          archive:
+                   |            type: tar.gz
+                   |            extract:
+                   |              files:
+                   |                - from: pkg/alpha
+                   |                  to: bin/alpha
+                   |                - from: pkg/beta
+                   |                  to: bin/beta
+                   |        executables:
+                   |          - path: bin/alpha
+                   |            mode: "0755"
+                   |          - path: bin/alpha
+                   |            mode: "0755"
+                   |          - path: bin/beta
+                   |            mode: "0755"
+                   |          - path: ./bin/beta
+                   |            mode: "0700"
+                   |""".stripMargin
+      val errors = resolveErrors(yaml)
+      assert(errors == Vector(
+        ValidationError(
+          "spec.plan[0].spec.executables[1].path",
+          "duplicate executable path 'bin/alpha'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.executables[3].path",
+          "duplicate executable path './bin/beta'"
+        )
+      ))
+
+    test(
+      "TemplateInterpolator preserves literal fast path, first-seen unresolved order, replacement escaping, and leftover precedence"
+    ):
+      val literal       = "/home/test/.apps/$(echo literal)/$HOME/bin"
+      val literalResult =
+        TemplateInterpolator.interpolate(literal, "spec.test", Map("HOME" -> "/x"))
+      assert(literalResult.value eq literal)
+      assert(literalResult.errors.isEmpty)
+
+      val emptyResult = TemplateInterpolator.interpolate("", "spec.test", Map.empty)
+      assert(emptyResult.value eq "")
+      assert(emptyResult.errors.isEmpty)
+
+      // Repeated unresolved variables report in first-seen deduplicated order and leave text intact.
+      val allMissing       = "${BETA}/${ALPHA}/${BETA}/${GAMMA}/${ALPHA}"
+      val allMissingResult = TemplateInterpolator.interpolate(allMissing, "spec.test", Map.empty)
+      assert(allMissingResult.value eq allMissing)
+      assert(allMissingResult.errors == Vector(
+        ValidationError("spec.test", "unresolved variable 'BETA'"),
+        ValidationError("spec.test", "unresolved variable 'ALPHA'"),
+        ValidationError("spec.test", "unresolved variable 'GAMMA'")
+      ))
+
+      // Mixed resolved, unresolved, and malformed placeholders: resolved ones substitute,
+      // unresolved ones stay literal, and unresolved errors take precedence over leftover errors.
+      val mixedResult = TemplateInterpolator.interpolate(
+        "${MISSING_FIRST}/${OK}/${MISSING_SECOND}/${MISSING_FIRST}/${bad-name}/${OK}",
+        "spec.test",
+        Map("OK" -> "resolved")
+      )
+      assert(
+        mixedResult.value ==
+          "${MISSING_FIRST}/resolved/${MISSING_SECOND}/${MISSING_FIRST}/${bad-name}/resolved"
+      )
+      assert(mixedResult.errors == Vector(
+        ValidationError("spec.test", "unresolved variable 'MISSING_FIRST'"),
+        ValidationError("spec.test", "unresolved variable 'MISSING_SECOND'")
+      ))
+
+      // Replacement values with regex special chars ($ and \) are interpolated literally.
+      val escapedResult = TemplateInterpolator.interpolate(
+        "prefix/${DOLLAR}/${SLASH}/suffix",
+        "spec.test",
+        Map("DOLLAR" -> "$0$1$$", "SLASH" -> """a\b\\c\$1""")
+      )
+      assert(escapedResult == ResolvedValue.valid("""prefix/$0$1$$/a\b\\c\$1/suffix"""))
+
+      // Leftover placeholder detection triggers when all named variables resolve.
+      val unclosedResult =
+        TemplateInterpolator.interpolate("${OK}/${unclosed", "spec.test", Map("OK" -> "ok"))
+      assert(unclosedResult.value == "ok/${unclosed")
+      assert(unclosedResult.errors.size == 1)
+      assert(unclosedResult.errors.head.message.contains("${unclosed"))
+
+      val joinedLeftover = TemplateInterpolator.interpolate(
+        "${A}${B}",
+        "spec.test",
+        Map("A" -> "$", "B" -> "{nested}")
+      )
+      assert(joinedLeftover.value == "${nested}")
+      assert(joinedLeftover.errors.size == 1)
+      assert(joinedLeftover.errors.head.message.contains("${nested}"))
+
+      // PlanTemplates.versionTemplateErrors matches exact ${version} placeholders only.
+      val dynamic = ResolvedVersion.DynamicLatestUrl(None)
+      assert(PlanTemplates.versionTemplateErrors("${version}", "p", dynamic).size == 1)
+      assert(PlanTemplates.versionTemplateErrors("a-${version}-b-${version}", "p", dynamic).size ==
+        1)
+      assert(PlanTemplates.versionTemplateErrors("${version2}", "p", dynamic).isEmpty)
+      assert(PlanTemplates.versionTemplateErrors("${my_version}", "p", dynamic).isEmpty)
+      assert(PlanTemplates.versionTemplateErrors("plain", "p", dynamic).isEmpty)
+      assert(PlanTemplates.versionTemplateErrors(
+        "${version}",
+        "p",
+        ResolvedVersion.Concrete("1.0.0")
+      ).isEmpty)
+      assert(PlanTemplates.versionTemplateErrors(
+        "${version}",
+        "p",
+        ResolvedVersion.Concrete("")
+      ).size == 1)

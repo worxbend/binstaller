@@ -22,7 +22,9 @@ import scala.util.Using
 import scala.util.control.NonFatal
 import upickle.default.ReadWriter
 import upickle.default.Reader
+import upickle.default.Writer
 import upickle.default.read
+import upickle.default.write
 
 private[core] enum PersistedJsonReadError:
   case ReadFailed(message: String)
@@ -80,6 +82,14 @@ private[core] object PersistedJson:
       Left(PersistedJsonReadError.DecodeFailed("expected JSON object, found null"))
     else Right(Some(decoded))
 
+  def writeJsonAtomically[A: Writer](path: Path, value: A): Either[String, Unit] =
+    if path == null || Option(path.getFileName).isEmpty then Left("path must name a file")
+    else
+      val encoded =
+        try Right(write(value, indent = 2))
+        catch case NonFatal(error) => Left(Diagnostics.describe(error))
+      encoded.flatMap(writeAtomically(path, _))
+
   def writeAtomically(
       path: Path,
       contents: String,
@@ -105,12 +115,12 @@ private[core] object PersistedJson:
           val _ = Try(Files.deleteIfExists(p))
 
   /**
-   * Wrap a uPickle `ReadWriter` so JSON `null` aborts decoding instead of bypassing `bimap` or
-   * producing `null` for required domain values, and run `validate` on every non-null decoded value
-   * to reject `null` in required non-`Option` fields or collection elements.
+   * Wrap a uPickle `ReadWriter` so `null` aborts both decoding and encoding instead of bypassing
+   * `bimap` or producing `null` for required domain values, and run `validate` on every non-null
+   * value to reject `null` in required non-`Option` fields or collection elements.
    *
-   * uPickle's `OptionReader` intercepts `visitNull` to return `None` before delegating to the inner
-   * `Reader`, so optional fields keep their existing JSON `null` compatibility.
+   * uPickle's `OptionReader` and `OptionWriter` intercept JSON `null` / `None` before delegating to
+   * the inner codec, so optional fields keep their existing JSON `null` compatibility.
    */
   def strictReadWriter[A](base: ReadWriter[A], label: String)(
       validate: A => Unit
@@ -122,7 +132,15 @@ private[core] object PersistedJson:
     val nonNullReader: Reader[A] = new Reader.Delegate[Any, A](validatedReader):
       override def visitNull(index: Int): A =
         throw upickle.core.Abort(s"expected $label, found null")
-    ReadWriter.join(using nonNullReader, base)
+    val validatedWriter: Writer[A] = new Writer[A]:
+      override def write[V](out: upickle.core.Visitor[?, V], v: A): V =
+        if v == null then throw upickle.core.Abort(s"expected $label, found null")
+        validate(v)
+        base.write0(out, v)
+      def write0[V](out: upickle.core.Visitor[?, V], v: A): V =
+        validate(v)
+        base.write0(out, v)
+    ReadWriter.join(using nonNullReader, validatedWriter)
 
   def requireField(value: AnyRef, fieldName: String): Unit =
     if value == null then throw upickle.core.Abort(s"field '$fieldName' must not be null")

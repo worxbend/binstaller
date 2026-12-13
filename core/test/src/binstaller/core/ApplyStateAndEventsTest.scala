@@ -1901,8 +1901,8 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         CommandExecutor.process,
         SudoCredentialProvider.unavailable
       )
-      val ownedStages = java.util.concurrent.ConcurrentHashMap.newKeySet[StagedInstall]()
-      val context     = ApplyRunContext(
+      val resources = PreparationResources()
+      val context   = ApplyRunContext(
         policy = policy,
         redactions = SensitiveValueRedactions.empty,
         eventContext = InstallerEventContext.start(observer),
@@ -1913,9 +1913,9 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         Vector(alpha, beta, gamma),
         pipeline,
         context,
-        ownedStages,
+        resources,
         Vector.empty[PreparedToolResult]
-      ): (acc, _, item) =>
+      ): (acc, item) =>
         val step = item match
           case _: PreparedToolResult.Failed => OrderedToolPreparer.BatchStep.Stop
           case _                            => OrderedToolPreparer.BatchStep.Continue
@@ -1976,3 +1976,426 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(exited.get() == 2)
       assert(prematureCancelCallbacks.get() == 0)
       assert(cancelledTools.asScala.toVector == Vector(toolName("alpha"), toolName("beta")))
+
+    test(
+      "NioApplyStateStore.save returns Left(WriteFailed) instead of throwing on malformed null-field ApplyState"
+    ):
+      val tempRoot  = tempDirectory("core-state-save-malformed")
+      val store     = ApplyStateStore.nio(tempRoot)
+      val statePath = tempRoot.resolve("malformed.state.json")
+      val malformed = Vector(
+        ApplyState(ApplyState.schemaVersion, "profile", "fp", null),
+        ApplyState(ApplyState.schemaVersion, "profile", "fp", Vector(null)),
+        ApplyState(
+          ApplyState.schemaVersion,
+          "profile",
+          "fp",
+          Vector(ApplyStateTool(null, ApplyStateToolStatus.Completed, None, None))
+        ),
+        ApplyState(
+          ApplyState.schemaVersion,
+          "profile",
+          "fp",
+          Vector(ApplyStateTool(toolName("alpha"), null, None, None))
+        )
+      )
+
+      malformed.foreach: badState =>
+        store.save(statePath, badState) match
+          case Left(ApplyStateError.WriteFailed(path, message)) =>
+            assert(path == statePath)
+            assert(message.nonEmpty && message != "null")
+          case other => abort(s"expected WriteFailed, got $other")
+
+      assert(!Files.exists(statePath))
+      assert(!hasTempStateFile(tempRoot, "malformed.state.json"))
+
+    test(
+      "null or throwing ApplyStateStore.cwd is isolated as InvalidPath and emits Summary while InterruptedException propagates"
+    ):
+      val tempRoot = tempDirectory("core-state-cwd-guards")
+      val config   = writeConfig(tempRoot, twoToolYaml(tempRoot, "cwd.state.json"))
+      val opts     = applyOptions(config)
+
+      StatePathResolver.resolve("cwd.state.json", null) match
+        case Left(ApplyStateError.InvalidPath("cwd.state.json", message)) =>
+          assert(message == "state store working directory must not be null")
+        case other => abort(s"expected InvalidPath for null cwd, got $other")
+
+      def serviceWithCwd(getCwd: () => Path): BinaryInstaller = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("must not download"),
+          InstallFileSystem.nio
+        ),
+        stateStore = new ApplyStateStore:
+          def cwd: Path                                                          = getCwd()
+          def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = Right(None)
+          def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = Right(())
+      )
+
+      val nullCwdService  = serviceWithCwd(() => null)
+      val nullPlanObs     = RecordingInstallerEventObserver()
+      val nullApplyObs    = RecordingInstallerEventObserver()
+      val nullPlanResult  = nullCwdService.planWithEvents(opts, nullPlanObs)
+      val nullApplyResult = nullCwdService.applyWithEvents(opts, nullApplyObs)
+      assert(nullPlanResult.status == InstallerRunStatus.Failed)
+      assert(
+        nullPlanResult.lines.exists(_.contains("state store working directory must not be null"))
+      )
+      assert(nullPlanObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+      assert(nullApplyResult.status == InstallerRunStatus.Failed)
+      assert(nullApplyResult.lines == nullPlanResult.lines)
+      assert(nullApplyObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+
+      val throwingCwdService = serviceWithCwd(() => throw new IllegalStateException("cwd boom"))
+      val throwPlanObs       = RecordingInstallerEventObserver()
+      val throwApplyObs      = RecordingInstallerEventObserver()
+      val throwPlanResult    = throwingCwdService.planWithEvents(opts, throwPlanObs)
+      val throwApplyResult   = throwingCwdService.applyWithEvents(opts, throwApplyObs)
+      assert(throwPlanResult.status == InstallerRunStatus.Failed)
+      assert(throwPlanResult.lines.exists(_.contains("cwd boom")))
+      assert(throwPlanObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+      assert(throwApplyResult.status == InstallerRunStatus.Failed)
+      assert(throwApplyResult.lines == throwPlanResult.lines)
+      assert(throwApplyObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+
+      val interruptCwdService =
+        serviceWithCwd(() => throw new InterruptedException("cwd interrupted"))
+      val planInt = assertThrows[InterruptedException]:
+        val _ = interruptCwdService.planWithEvents(opts, InstallerEventObserver.none)
+      assert(planInt.getMessage == "cwd interrupted")
+      val applyInt = assertThrows[InterruptedException]:
+        val _ = interruptCwdService.applyWithEvents(opts, InstallerEventObserver.none)
+      assert(applyInt.getMessage == "cwd interrupted")
+      assert(!Files.exists(tempRoot.resolve("apps")))
+
+    test(
+      "ApplyStateStoreOps isolates NonFatal load and save throws while propagating InterruptedException"
+    ):
+      val tempRoot  = tempDirectory("core-state-store-ops")
+      val statePath = tempRoot.resolve("ops.state.json")
+      val state     = ApplyState.empty("profile", "fp")
+
+      val throwingStore = new ApplyStateStore:
+        def cwd: Path                                                     = tempRoot
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]] =
+          throw new IllegalStateException("state load boom")
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          throw new IllegalStateException("state save boom")
+
+      ApplyStateStoreOps.load(throwingStore, statePath) match
+        case Left(ApplyStateError.ReadFailed(path, msg)) =>
+          assert(path == statePath)
+          assert(msg == "state load boom")
+        case other => abort(s"expected ReadFailed, got $other")
+
+      ApplyStateStoreOps.save(throwingStore, statePath, state) match
+        case Left(ApplyStateError.WriteFailed(path, msg)) =>
+          assert(path == statePath)
+          assert(msg == "state save boom")
+        case other => abort(s"expected WriteFailed, got $other")
+
+      val interruptStore = new ApplyStateStore:
+        def cwd: Path                                                     = tempRoot
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]] =
+          throw new InterruptedException("state load interrupted")
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          throw new InterruptedException("state save interrupted")
+
+      val loadInt = assertThrows[InterruptedException]:
+        val _ = ApplyStateStoreOps.load(interruptStore, statePath)
+      assert(loadInt.getMessage == "state load interrupted")
+
+      val saveInt = assertThrows[InterruptedException]:
+        val _ = ApplyStateStoreOps.save(interruptStore, statePath, state)
+      assert(saveInt.getMessage == "state save interrupted")
+
+    test("intermediate symlink under appsDir refuses stateful resume skip"):
+      val tempRoot = tempDirectory("core-state-intermediate-symlink")
+      val appsDir  = tempRoot.resolve("apps")
+      val yaml     = s"""apiVersion: binstaller.io/v1alpha1
+                        |kind: BinaryDistributionProfile
+                        |metadata:
+                        |  name: nested-symlink-state
+                        |spec:
+                        |  policy:
+                        |    appsDir: "$appsDir"
+                        |    stateFile: "nested.state.json"
+                        |  vars: {}
+                        |  versions:
+                        |    alpha: "1.0.0"
+                        |  plan:
+                        |    - name: alpha
+                        |      kind: binary-tool
+                        |      spec:
+                        |        versionRef: alpha
+                        |        installDir: "$appsDir/group/alpha"
+                        |        download:
+                        |          url: https://example.invalid/alpha
+                        |          filename: alpha
+                        |        executables:
+                        |          - path: bin/alpha
+                        |""".stripMargin
+      val config    = writeConfig(tempRoot, yaml)
+      var downloads = 0
+      val client    = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          downloads += 1
+          Right(BinaryDownloadResult(
+            "alpha-bin".getBytes(StandardCharsets.UTF_8),
+            UrlProvenance.direct(url)
+          ))
+      val service = statefulService(tempRoot, client)
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads == 1)
+
+      // Strip installed metadata to simulate a legacy install where stateful resume uses IfPresent,
+      // then confirm normal resume skips before introducing an intermediate symlink under appsDir.
+      val installDir = appsDir.resolve("group/alpha")
+      Files.delete(installDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(installDir.resolve(InstalledMetadata.checksumFileName))
+      val cleanResume = service.apply(applyOptions(config))
+      assert(cleanResume.status == InstallerRunStatus.Succeeded)
+      assert(cleanResume.skippedTools == 1)
+      assert(downloads == 1)
+
+      // Replace apps/group with a symlink to an external directory holding the identical install tree.
+      val externalGroup = tempRoot.resolve("external-group")
+      val _             = Files.move(appsDir.resolve("group"), externalGroup)
+      val _             = Files.createSymbolicLink(appsDir.resolve("group"), externalGroup)
+
+      val symlinkResult = service.apply(applyOptions(config))
+      assert(symlinkResult.status == InstallerRunStatus.Failed)
+      assert(symlinkResult.skippedTools == 0)
+      assert(downloads == 2)
+      assert(symlinkResult.lines.exists(_.contains(
+        "install directory parent traverses a symbolic link inside appsDir"
+      )))
+
+    test(
+      "throwing ApplyStateStore load and save return typed errors and emit Summary while InterruptedException propagates"
+    ):
+      val tempRoot = tempDirectory("core-state-store-throwing")
+      val config   = writeConfig(tempRoot, twoToolYaml(tempRoot, "throw.state.json"))
+      val opts     = applyOptions(config)
+
+      def serviceWithStore(store: ApplyStateStore): BinaryInstaller = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        stateStore = store
+      )
+
+      // 1) Throwing load returns ReadFailed and emits Summary without installing any tools.
+      val throwingLoadStore = new ApplyStateStore:
+        def cwd: Path                                                     = tempRoot
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]] =
+          throw new IllegalStateException("load exploded")
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = Right(())
+      val loadObs    = RecordingInstallerEventObserver()
+      val loadResult = serviceWithStore(throwingLoadStore).applyWithEvents(opts, loadObs)
+      assert(loadResult.status == InstallerRunStatus.Failed)
+      assert(loadResult.lines.exists(l =>
+        l.contains("state read failed") && l.contains("load exploded")
+      ))
+      assert(loadObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, Some(_), _, _) => true
+        case _                                                                         => false)
+      assert(!Files.exists(tempRoot.resolve("apps")))
+
+      // 2) Throwing save in onTerminal returns WriteFailed, discards remaining stages, and emits Summary.
+      val delegate          = ApplyStateStore.nio(tempRoot)
+      val throwingSaveStore = new ApplyStateStore:
+        def cwd: Path                                                          = delegate.cwd
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = delegate.load(path)
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          throw new IllegalStateException("save exploded")
+      val saveObs    = RecordingInstallerEventObserver()
+      val saveResult = serviceWithStore(throwingSaveStore).applyWithEvents(opts, saveObs)
+      assert(saveResult.status == InstallerRunStatus.Failed)
+      assert(saveResult.lines.exists(l =>
+        l.startsWith("state write failed:") && l.contains("save exploded")
+      ))
+      assert(saveObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 1, 0, 0, Some(_), _, _) => true
+        case _                                                                         => false)
+      assert(Files.isRegularFile(tempRoot.resolve("apps/alpha/bin/alpha")))
+      assert(!Files.exists(tempRoot.resolve("apps/beta")))
+      assert(!hasStagedInstall(tempRoot, "beta"))
+
+      // 3) Throwing save in finish() (--reset-state when all tools are already installed) returns WriteFailed and emits Summary.
+      val cleanService = serviceWithStore(delegate)
+      assert(cleanService.apply(opts).status == InstallerRunStatus.Succeeded)
+      val finishSaveStore = new ApplyStateStore:
+        def cwd: Path                                                          = delegate.cwd
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = delegate.load(path)
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          throw new IllegalStateException("finish save exploded")
+      val finishObs    = RecordingInstallerEventObserver()
+      val finishResult = serviceWithStore(finishSaveStore).applyWithEvents(
+        opts.copy(resetState = ResetState.Enabled),
+        finishObs
+      )
+      assert(finishResult.status == InstallerRunStatus.Failed)
+      assert(finishResult.lines.exists(l =>
+        l.startsWith("state write failed:") && l.contains("finish save exploded")
+      ))
+      assert(finishObs.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 2, Some(_), _, _) => true
+        case _                                                                         => false)
+
+      // 4) InterruptedException from load or save propagates instead of being swallowed.
+      val interruptLoadService = serviceWithStore(new ApplyStateStore:
+        def cwd: Path                                                     = tempRoot
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]] =
+          throw new InterruptedException("load interrupted")
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = Right(()))
+      val loadInt = assertThrows[InterruptedException]:
+        val _ = interruptLoadService.applyWithEvents(opts, InstallerEventObserver.none)
+      assert(loadInt.getMessage == "load interrupted")
+
+      val interruptSaveService = serviceWithStore(new ApplyStateStore:
+        def cwd: Path                                                          = delegate.cwd
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = delegate.load(path)
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          throw new InterruptedException("save interrupted"))
+      val resetOpts = opts.copy(resetState = ResetState.Enabled)
+      val saveInt   = assertThrows[InterruptedException]:
+        val _ = interruptSaveService.applyWithEvents(resetOpts, InstallerEventObserver.none)
+      assert(saveInt.getMessage == "save interrupted")
+
+    test(
+      "stateful runner preserves LinkedHashMap move-to-end ordering and duplicate-entry fallback"
+    ):
+      val tempRoot  = tempDirectory("core-state-ordering-and-dups")
+      val stateFile = "ordering.state.json"
+      val yaml      = s"""apiVersion: binstaller.io/v1alpha1
+                         |kind: BinaryDistributionProfile
+                         |metadata:
+                         |  name: ordering-profile
+                         |spec:
+                         |  policy:
+                         |    appsDir: "$tempRoot/apps"
+                         |    stateFile: "$stateFile"
+                         |  vars: {}
+                         |  versions:
+                         |    alpha: "1.0.0"
+                         |    beta: "1.0.0"
+                         |    gamma: "1.0.0"
+                         |  plan:
+                         |    - name: alpha
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: alpha
+                         |        installDir: "$tempRoot/apps/alpha"
+                         |        download:
+                         |          url: https://example.invalid/alpha
+                         |          filename: alpha
+                         |        executables:
+                         |          - path: bin/alpha
+                         |    - name: beta
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: beta
+                         |        installDir: "$tempRoot/apps/beta"
+                         |        download:
+                         |          url: https://example.invalid/beta
+                         |          filename: beta
+                         |        executables:
+                         |          - path: bin/beta
+                         |    - name: gamma
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: gamma
+                         |        installDir: "$tempRoot/apps/gamma"
+                         |        download:
+                         |          url: https://example.invalid/gamma
+                         |          filename: gamma
+                         |        executables:
+                         |          - path: bin/gamma
+                         |""".stripMargin
+      val config  = writeConfig(tempRoot, yaml)
+      val service = statefulService(
+        tempRoot,
+        FakeBinaryDownloadClient.success("tool-binary".getBytes(StandardCharsets.UTF_8))
+      )
+      val store = ApplyStateStore.nio(tempRoot)
+
+      // 1) Initial install creates distinct state entries [alpha, beta, gamma].
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      val seeded = loadState(tempRoot, stateFile)
+      assert(seeded.tools.map(_.name.value) == Vector("alpha", "beta", "gamma"))
+
+      // 2) Distinct-name LinkedHashMap fast path: mark alpha failed, rerun -> alpha moves to end.
+      val alphaFailed = seeded.copy(tools =
+        Vector(
+          ApplyStateTool(toolName("alpha"), ApplyStateToolStatus.Failed, None, Some("retry")),
+          seeded.tools(1),
+          seeded.tools(2)
+        )
+      )
+      assert(store.save(tempRoot.resolve(stateFile), alphaFailed).isRight)
+      val retryAlpha = service.apply(
+        applyOptions(config).copy(forceInstalled = ForceInstalled.Disabled)
+      )
+      assert(retryAlpha.status == InstallerRunStatus.Succeeded)
+      assert(retryAlpha.skippedTools ==
+        3) // beta & gamma skipped from state, alpha verified on disk
+      val afterMoveToEnd = loadState(tempRoot, stateFile)
+      assert(afterMoveToEnd.tools.map(_.name.value) == Vector("beta", "gamma", "alpha"))
+
+      // 3) Hand-edited duplicate tool rows: first-occurrence wins for skip, and Vector fallback
+      //    preserves untouched duplicates until that tool itself is updated.
+      val completedAlpha = seeded.tools(0)
+      val completedGamma = seeded.tools(2)
+      val duplicateState = seeded.copy(tools =
+        Vector(
+          completedAlpha,
+          ApplyStateTool(toolName("beta"), ApplyStateToolStatus.Failed, None, Some("retry beta")),
+          ApplyStateTool(toolName("alpha"), ApplyStateToolStatus.Failed, None, Some("stale dup")),
+          completedGamma
+        )
+      )
+      assert(store.save(tempRoot.resolve(stateFile), duplicateState).isRight)
+      Files.delete(tempRoot.resolve("apps/beta/bin/beta"))
+
+      val afterDupRetry = service.apply(applyOptions(config))
+      assert(afterDupRetry.status == InstallerRunStatus.Succeeded)
+      assert(afterDupRetry.lines.contains("skipped alpha: already completed in state"))
+      assert(afterDupRetry.lines.contains("skipped gamma: already completed in state"))
+      assert(afterDupRetry.lines.exists(_.contains("installed beta")))
+      val afterBetaUpdate = loadState(tempRoot, stateFile)
+      assert(afterBetaUpdate.tools.map(t => t.name.value -> t.status) == Vector(
+        "alpha" -> ApplyStateToolStatus.Completed,
+        "alpha" -> ApplyStateToolStatus.Failed,
+        "gamma" -> ApplyStateToolStatus.Completed,
+        "beta"  -> ApplyStateToolStatus.Completed
+      ))
+
+      // 4) Updating alpha itself removes all duplicate alpha rows and appends the updated row at the end.
+      val forceAlpha = service.apply(
+        applyOptions(config).copy(
+          selection = ToolSelection(Vector("alpha"), Vector.empty),
+          forceInstalled = ForceInstalled.Enabled
+        )
+      )
+      assert(forceAlpha.status == InstallerRunStatus.Succeeded)
+      val afterAlphaDedupe = loadState(tempRoot, stateFile)
+      assert(afterAlphaDedupe.tools.map(t => t.name.value -> t.status) == Vector(
+        "gamma" -> ApplyStateToolStatus.Completed,
+        "beta"  -> ApplyStateToolStatus.Completed,
+        "alpha" -> ApplyStateToolStatus.Completed
+      ))

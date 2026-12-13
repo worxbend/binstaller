@@ -33,7 +33,7 @@ final class BinaryInstallerConfig private (
   val _ = Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
   val _ = Objects.requireNonNull(stateStore, "stateStore must not be null")
   val _ = Objects.requireNonNull(lockFileStore, "lockFileStore must not be null")
-  val _ = Objects.requireNonNull(resolutionOptions, "resolutionOptions must not be null")
+  val _ = PlanResolver.requireValidOptions(resolutionOptions, "resolutionOptions")
   val _ = Objects.requireNonNull(profileSource, "profileSource must not be null")
   val _ = Objects.requireNonNull(fileSystem, "fileSystem must not be null")
   val _ = Objects.requireNonNull(commandExecutor, "commandExecutor must not be null")

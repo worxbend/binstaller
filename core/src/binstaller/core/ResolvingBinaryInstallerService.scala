@@ -1,7 +1,13 @@
 package binstaller.core
 
+import binstaller.config.BinaryDistributionProfile
+import binstaller.config.ConfigLoadError
+import binstaller.config.Diagnostics
+
 import java.nio.file.Path
 import java.util.Objects
+import scala.util.Try
+import scala.util.control.NonFatal
 
 private[core] final case class InstallerRunStatistics(installed: Int, failed: Int, skipped: Int)
 
@@ -46,13 +52,10 @@ private[core] final class ResolvingBinaryInstallerService(
       validRequest.selection,
       "request.selection"
     )
-    for
-      outputPath <- validateLockOutputPath(validRequest.outputPath)
-      prepared   <- resolveSelectedPreparedPlan(validRequest.profile, validSelection)
-        .left
-        .map(LockCommandError.ResolutionFailed.apply)
-      report <- writeLock(prepared, outputPath)
-    yield report
+    runLock(
+      LockFileBuilder.validateOutputPath(validRequest.outputPath),
+      resolveSelectedPreparedPlan(validRequest.profile, validSelection)
+    )
 
   def planWithEvents(
       options: InstallerOptions,
@@ -82,19 +85,10 @@ private[core] final class ResolvingBinaryInstallerService(
   def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
     val validOptions     = validateSelectionOptions(options)
     val validLockOptions = Objects.requireNonNull(lockOptions, "lockOptions must not be null")
-    val result           =
-      for
-        parsedPath <- LegacyPathParser
-          .parse(validLockOptions.outputPath)
-          .left
-          .map(invalid => LockCommandError.InvalidPath(invalid.path, invalid.message))
-        outputPath <- validateLockOutputPath(parsedPath)
-        prepared   <- resolveSelectedPreparedPlan(validOptions)
-          .left
-          .map(LockCommandError.ResolutionFailed.apply)
-        report <- writeLock(prepared, outputPath)
-      yield report
-    result.fold(
+    runLock(
+      LockFileBuilder.parseOutputPath(validLockOptions.outputPath),
+      resolveSelectedPreparedPlan(validOptions)
+    ).fold(
       renderLockCommandError,
       LockReportRenderer.render(_, resolutionOptions.redactions)
     )
@@ -167,18 +161,38 @@ private[core] final class ResolvingBinaryInstallerService(
   private def resolveSelectedPreparedPlan(
       options: InstallerOptions
   ): Either[ResolvePlanError, PreparedPlan] =
-    prepare(profileSource.load(options.configPath), options.selection)
+    prepare(loadProfile(options.configPath), options.selection)
 
   private def resolveSelectedPreparedPlan(
       profileInput: ProfileInput,
       selection: ToolSelection
-  ): Either[ResolvePlanError, PreparedPlan] = prepare(profileSource.load(profileInput), selection)
+  ): Either[ResolvePlanError, PreparedPlan] = prepare(loadProfile(profileInput), selection)
+
+  private def loadProfile(
+      configPath: String
+  ): Either[ConfigLoadError, BinaryDistributionProfile] =
+    try profileSource.load(configPath)
+    catch
+      case NonFatal(error) => Left(
+          Option(configPath)
+            .flatMap(raw => Try(Path.of(raw)).toOption)
+            .fold(ConfigLoadError.ParseFailed(Diagnostics.describe(error)))(path =>
+              ConfigLoadError.ReadFailed(path, Diagnostics.describe(error))
+            )
+        )
+
+  private def loadProfile(
+      profileInput: ProfileInput
+  ): Either[ConfigLoadError, BinaryDistributionProfile] =
+    try profileSource.load(profileInput)
+    catch
+      case NonFatal(error) => Left(profileInput match
+          case ProfileInput.File(path) if path != null =>
+            ConfigLoadError.ReadFailed(path, Diagnostics.describe(error))
+          case _ => ConfigLoadError.ParseFailed(Diagnostics.describe(error)))
 
   private def prepare(
-      loadedProfile: Either[
-        binstaller.config.ConfigLoadError,
-        binstaller.config.BinaryDistributionProfile
-      ],
+      loadedProfile: Either[ConfigLoadError, BinaryDistributionProfile],
       selection: ToolSelection
   ): Either[ResolvePlanError, PreparedPlan] = loadedProfile match
     case Left(error)    => Left(ResolvePlanError.ConfigLoadFailed(error))
@@ -191,36 +205,15 @@ private[core] final class ResolvingBinaryInstallerService(
           plan
         )
 
-  private def validateLockOutputPath(path: Path): Either[LockCommandError.InvalidPath, Path] =
-    if path == null then Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
-    else
-      val normalized = path.toAbsolutePath.normalize()
-      if Option(normalized.getFileName).isEmpty then
-        Left(LockCommandError.InvalidPath(path.toString, "path must name a file"))
-      else Right(normalized)
-
-  private def writeLock(
-      prepared: PreparedPlan,
-      normalizedPath: Path
-  ): Either[LockCommandError, LockReport] = buildLock(prepared).flatMap: lockFile =>
-    // Absent or unreadable, the old file has nothing to keep and is replaced, as it always was.
-    val existing = lockFileStore.load(normalizedPath).toOption
-    saveLock(normalizedPath, LockFileMerge.merge(lockFile, existing, prepared.profile.spec.plan))
-
-  private def buildLock(prepared: PreparedPlan): Either[LockCommandError, LockFile] =
-    LockFileBuilder
-      .build(prepared, metadataClient)
-      .left
-      .map(error => LockCommandError.InspectionFailed(error.toolName, error.message))
-
-  private def saveLock(
-      normalizedPath: Path,
-      merged: MergedLockFile
-  ): Either[LockCommandError, LockReport] = lockFileStore
-    .save(normalizedPath, merged.lockFile)
-    .left
-    .map(LockCommandError.SaveFailed.apply)
-    .map(_ => LockReport(normalizedPath, merged.lockFile, merged.keptEntries))
+  private def runLock(
+      validatedOutputPath: Either[LockCommandError.InvalidPath, Path],
+      resolvePlan: => Either[ResolvePlanError, PreparedPlan]
+  ): Either[LockCommandError, LockReport] =
+    for
+      outputPath <- validatedOutputPath
+      prepared   <- resolvePlan.left.map(LockCommandError.ResolutionFailed.apply)
+      report     <- LockFileBuilder.writeLock(prepared, outputPath, metadataClient, lockFileStore)
+    yield report
 
   // Checked before the lock gate, which downloads every selected artifact.
   private def validatedStatePath(
@@ -228,7 +221,7 @@ private[core] final class ResolvingBinaryInstallerService(
       plan: ResolvedPlan
   ): Either[ApplyStateError.InvalidPath, Option[String]] =
     StatePathResolver.selected(options, plan).fold(Right(None)): rawPath =>
-      StatePathResolver.resolve(rawPath, stateStore.cwd).map(_ => Some(rawPath))
+      StatePathResolver.resolveInStore(rawPath, stateStore).map(_ => Some(rawPath))
 
   private def renderStateError(error: ApplyStateError): InstallerResult = InstallerResult(
     Vector(ApplyStateError.render(error, resolutionOptions.redactions)),

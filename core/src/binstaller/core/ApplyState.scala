@@ -1,10 +1,12 @@
 package binstaller.core
 
+import binstaller.config.Diagnostics
 import binstaller.config.ToolName
 
 import java.nio.file.Path
 import java.nio.file.InvalidPathException
 import java.util.Objects
+import scala.util.control.NonFatal
 import upickle.default.*
 
 import binstaller.core.ToolNameCodec.given
@@ -143,6 +145,25 @@ object ApplyStateStore:
     val validDirectory = Objects.requireNonNull(directory, "state directory must not be null")
     NioApplyStateStore(validDirectory.toAbsolutePath.normalize())
 
+private[core] object ApplyStateStoreOps:
+
+  def load(
+      stateStore: ApplyStateStore,
+      path: Path
+  ): Either[ApplyStateError, Option[ApplyState]] =
+    try stateStore.load(path)
+    catch
+      case NonFatal(error) => Left(ApplyStateError.ReadFailed(path, Diagnostics.describe(error)))
+
+  def save(
+      stateStore: ApplyStateStore,
+      path: Path,
+      state: ApplyState
+  ): Either[ApplyStateError, Unit] =
+    try stateStore.save(path, state)
+    catch
+      case NonFatal(error) => Left(ApplyStateError.WriteFailed(path, Diagnostics.describe(error)))
+
 private[core] object StatePathResolver:
 
   /** The state file a run uses: `--state` when given, else the profile's `stateFile`. */
@@ -151,6 +172,24 @@ private[core] object StatePathResolver:
 
   def resolve(rawPath: String, cwd: Path): Either[ApplyStateError.InvalidPath, Path] =
     for
+      path     <- validateAndParse(rawPath)
+      resolved <- resolveInCwd(rawPath, path, cwd)
+    yield resolved
+
+  def resolveInStore(
+      rawPath: String,
+      stateStore: ApplyStateStore
+  ): Either[ApplyStateError.InvalidPath, Path] =
+    for
+      path <- validateAndParse(rawPath)
+      cwd  <-
+        try Right(stateStore.cwd)
+        catch case NonFatal(error) => invalid(rawPath, Diagnostics.describe(error))
+      resolved <- resolveInCwd(rawPath, path, cwd)
+    yield resolved
+
+  private def validateAndParse(rawPath: String): Either[ApplyStateError.InvalidPath, Path] =
+    for
       _ <- PathSyntaxRules.validate(rawPath).left
         .map(violation =>
           ApplyStateError.InvalidPath(
@@ -158,9 +197,8 @@ private[core] object StatePathResolver:
             s"state filename ${violation.message}"
           ): ApplyStateError.InvalidPath
         )
-      path     <- parsePath(rawPath)
-      resolved <- resolveInCwd(rawPath, path, cwd)
-    yield resolved
+      path <- parsePath(rawPath)
+    yield path
 
   private def parsePath(rawPath: String): Either[ApplyStateError.InvalidPath, Path] =
     try Right(Path.of(rawPath))
@@ -174,11 +212,14 @@ private[core] object StatePathResolver:
     if path.isAbsolute then invalid(rawPath, "absolute state paths are not allowed")
     else if rawPath.contains('/') || path.getNameCount != 1 then
       invalid(rawPath, "state path must be a filename in the current working directory")
+    else if cwd == null then invalid(rawPath, "state store working directory must not be null")
     else
-      val normalizedCwd = cwd.toAbsolutePath.normalize()
-      val resolved      = normalizedCwd.resolve(path).normalize()
-      if resolved.getParent == normalizedCwd then Right(resolved)
-      else invalid(rawPath, "state path must stay in the current working directory")
+      try
+        val normalizedCwd = cwd.toAbsolutePath.normalize()
+        val resolved      = normalizedCwd.resolve(path).normalize()
+        if resolved.getParent == normalizedCwd then Right(resolved)
+        else invalid(rawPath, "state path must stay in the current working directory")
+      catch case NonFatal(error) => invalid(rawPath, Diagnostics.describe(error))
 
   private def invalid(
       path: String,
@@ -200,5 +241,5 @@ private[core] final class NioApplyStateStore(val cwd: Path) extends ApplyStateSt
     else if state == null then
       Left(ApplyStateError.WriteFailed(path, "apply state must not be null"))
     else
-      PersistedJson.writeAtomically(path, write(state, indent = 2))
+      PersistedJson.writeJsonAtomically(path, state)
         .left.map(message => ApplyStateError.WriteFailed(path, message))

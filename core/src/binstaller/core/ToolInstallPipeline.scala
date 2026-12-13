@@ -77,14 +77,16 @@ private[core] final class ToolInstallPipeline(
       eventContext: InstallerEventContext,
       redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, TerminalToolResult.Completed] =
-    downloadAndVerify(tool, eventContext, redactions, ToolPreparationTracker.noop): artifact =>
-      stageAndPrepare(
-        policy.appsDir,
-        tool,
-        artifact,
-        eventContext,
-        ToolPreparationTracker.noop
-      ).map(_ -> artifact.provenance)
+    val options = ToolPrepareOptions(
+      appsDir = policy.appsDir,
+      verboseOutput = VerboseOutput.Disabled,
+      redactions = redactions,
+      eventContext = eventContext,
+      forceInstalled = ForceInstalled.Enabled,
+      tracker = ToolPreparationTracker.noop
+    )
+    downloadAndVerify(tool, options): artifact =>
+      stageAndPrepare(tool, artifact, options).map(_ -> artifact.provenance)
     .flatMap:
       case (staged, provenance) =>
         completePreparedTool(policy, tool, staged, provenance, eventContext, redactions)
@@ -152,31 +154,18 @@ private[core] final class ToolInstallPipeline(
   private def prepareDownloadedBinaryOrArchive(
       tool: ResolvedTool,
       options: ToolPrepareOptions
-  ): Either[ToolInstallError, PreparedArtifact] =
-    downloadAndVerify(tool, options.eventContext, options.redactions, options.tracker): artifact =>
-      if shouldSkipPostDownload(tool, artifact.sha256, options.forceInstalled) then
-        Right(PreparedArtifact.Skipped(ApplyEventAdapter.alreadyInstalledReason(tool)))
-      else
-        stageAndPrepare(
-          options.appsDir,
-          tool,
-          artifact,
-          options.eventContext,
-          options.tracker
-        ).map(staged => PreparedArtifact.Staged(staged, artifact.provenance))
+  ): Either[ToolInstallError, PreparedArtifact] = downloadAndVerify(tool, options): artifact =>
+    if shouldSkipPostDownload(tool, artifact.sha256, options) then
+      Right(PreparedArtifact.Skipped(ApplyEventAdapter.alreadyInstalledReason(tool)))
+    else
+      stageAndPrepare(tool, artifact, options)
+        .map(staged => PreparedArtifact.Staged(staged, artifact.provenance))
 
   private def downloadAndVerify[A](
       tool: ResolvedTool,
-      eventContext: InstallerEventContext,
-      redactions: SensitiveValueRedactions,
-      tracker: ToolPreparationTracker
+      options: ToolPrepareOptions
   )(onVerified: BinaryDownloadArtifact => Either[ToolInstallError, A])
-      : Either[ToolInstallError, A] = download(
-    tool,
-    eventContext,
-    redactions,
-    tracker
-  ).flatMap: artifact =>
+      : Either[ToolInstallError, A] = download(tool, options).flatMap: artifact =>
     // The downloaded temp file must be deleted on every exit, including a throw out of staging or
     // out of an event observer. prepareTool deliberately catches NonFatal and turns such a throw
     // into a Failed result, so without `finally` the throw would skip the discard and silently
@@ -184,7 +173,7 @@ private[core] final class ToolInstallPipeline(
     try
       // Integrity is checked before staging/replacement so a bad artifact cannot overwrite a
       // previously working install.
-      withPhase(tool, InstallerPhase.VerifyingChecksum, eventContext)(
+      withPhase(tool, InstallerPhase.VerifyingChecksum, options.eventContext)(
         verifyChecksum(tool, artifact.sha256)
       ).flatMap(_ => onVerified(artifact))
     finally artifact.discard()
@@ -192,35 +181,39 @@ private[core] final class ToolInstallPipeline(
   private def shouldSkipPostDownload(
       tool: ResolvedTool,
       artifactSha256: Sha256Digest,
-      forceInstalled: ForceInstalled
-  ): Boolean = forceInstalled == ForceInstalled.Disabled &&
+      options: ToolPrepareOptions
+  ): Boolean = options.forceInstalled == ForceInstalled.Disabled &&
     tool.version.isDynamicLatestUrl &&
     tool.download.checksum.isEmpty &&
-    InstalledToolProbe.isPostDownloadUpToDate(tool, artifactSha256, fileSystem)
+    InstalledToolProbe.isPostDownloadUpToDate(
+      tool,
+      artifactSha256,
+      fileSystem,
+      appsDir = Some(Path.of(options.appsDir))
+    )
 
   private def stageAndPrepare(
-      appsDir: String,
       tool: ResolvedTool,
       artifact: BinaryDownloadArtifact,
-      eventContext: InstallerEventContext,
-      tracker: ToolPreparationTracker
+      options: ToolPrepareOptions
   ): Either[ToolInstallError, StagedInstall] =
-    withPhase(tool, InstallerPhase.Staging, eventContext)(stage(appsDir, tool, artifact.path))
-      .flatMap: staged =>
-        tracker.onStageCreated(staged)
-        var prepared = false
-        try
-          val result =
-            for
-              _ <- prepareStagedInstall(tool, staged, eventContext)
-              _ <- writeMetadata(tool, staged, artifact.sha256)
-            yield staged
-          prepared = result.isRight
-          result
-        finally
-          // Covers both Left results and abrupt/cancellation exits during executable verification,
-          // mode application, or metadata hashing/writing (including on the synchronous path).
-          if !prepared then discardOwnedStage(staged)
+    withPhase(tool, InstallerPhase.Staging, options.eventContext)(
+      stage(options.appsDir, tool, artifact.path)
+    ).flatMap: staged =>
+      options.tracker.onStageCreated(staged)
+      var prepared = false
+      try
+        val result =
+          for
+            _ <- prepareStagedInstall(tool, staged, options.eventContext)
+            _ <- writeMetadata(tool, staged, artifact.sha256)
+          yield staged
+        prepared = result.isRight
+        result
+      finally
+        // Covers both Left results and abrupt/cancellation exits during executable verification,
+        // mode application, or metadata hashing/writing (including on the synchronous path).
+        if !prepared then discardOwnedStage(staged)
 
   private def writeMetadata(
       tool: ResolvedTool,
@@ -250,13 +243,11 @@ private[core] final class ToolInstallPipeline(
 
   private def download(
       tool: ResolvedTool,
-      eventContext: InstallerEventContext,
-      redactions: SensitiveValueRedactions,
-      tracker: ToolPreparationTracker
+      options: ToolPrepareOptions
   ): Either[ToolInstallError, BinaryDownloadArtifact] =
     val progressObserver =
-      ApplyEventAdapter.downloadProgressObserver(tool, eventContext, redactions)
-    tracker.onDownloadStarted(tool.name)
+      ApplyEventAdapter.downloadProgressObserver(tool, options.eventContext, options.redactions)
+    options.tracker.onDownloadStarted(tool.name)
     val result =
       try downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver)
       catch
@@ -267,11 +258,11 @@ private[core] final class ToolInstallPipeline(
     // Fatal interruption/cancellation during the download itself escapes above, keeping the tool
     // tracked as active so OrderedToolPreparer emits onDownloadCancelled exclusively for genuinely
     // in-flight downloads.
-    tracker.onDownloadFinished(tool.name)
+    options.tracker.onDownloadFinished(tool.name)
     result.left.map: error =>
-      val safeUrl     = RenderSafety.display(error.url, redactions)
-      val safeMessage = RenderSafety.display(error.message, redactions)
-      eventContext.emitDownloadFailed(tool.name, safeUrl, safeMessage)
+      val safeUrl     = RenderSafety.display(error.url, options.redactions)
+      val safeMessage = RenderSafety.display(error.message, options.redactions)
+      options.eventContext.emitDownloadFailed(tool.name, safeUrl, safeMessage)
       ToolInstallError.DownloadFailed(
         tool.name,
         safeUrl,
@@ -312,30 +303,40 @@ private[core] final class ToolInstallPipeline(
     ToolInstallError.StagingFailed(tool.name, _)
   ).flatMap: _ =>
     tool.download.archive match
-      case Some(archive) =>
-        isolateFileSystem(ToolInstallError.ArchiveExtractionFailed(tool.name, _)):
-          fileSystem
-            .stageArchiveFromFile(
-              Path.of(tool.installDir),
-              tool.createDirectories,
-              archive,
-              artifact
-            )
-            .left
-            .map(error => ToolInstallError.ArchiveExtractionFailed(tool.name, error.message))
-      case None => tool.executables.headOption match
-          case None => Left(ToolInstallError.MissingExecutable(tool.name, "<none>"))
-          case Some(firstExecutable) =>
-            isolateFileSystem(ToolInstallError.StagingFailed(tool.name, _)):
-              fileSystem
-                .stageDirectBinaryFromFile(
-                  Path.of(tool.installDir),
-                  tool.createDirectories,
-                  firstExecutable.path,
-                  artifact
-                )
-                .left
-                .map(error => ToolInstallError.StagingFailed(tool.name, error.message))
+      case Some(archive) => stageArchive(tool, archive, artifact)
+      case None          => stageDirectBinary(tool, artifact)
+
+  private def stageArchive(
+      tool: ResolvedTool,
+      archive: ResolvedArchive,
+      artifact: Path
+  ): Either[ToolInstallError, StagedInstall] =
+    isolateFileSystem(ToolInstallError.ArchiveExtractionFailed(tool.name, _)):
+      fileSystem
+        .stageArchiveFromFile(
+          Path.of(tool.installDir),
+          tool.createDirectories,
+          archive,
+          artifact
+        )
+        .left
+        .map(error => ToolInstallError.ArchiveExtractionFailed(tool.name, error.message))
+
+  private def stageDirectBinary(
+      tool: ResolvedTool,
+      artifact: Path
+  ): Either[ToolInstallError, StagedInstall] = tool.executables.headOption match
+    case None                  => Left(ToolInstallError.MissingExecutable(tool.name, "<none>"))
+    case Some(firstExecutable) => isolateFileSystem(ToolInstallError.StagingFailed(tool.name, _)):
+        fileSystem
+          .stageDirectBinaryFromFile(
+            Path.of(tool.installDir),
+            tool.createDirectories,
+            firstExecutable.path,
+            artifact
+          )
+          .left
+          .map(error => ToolInstallError.StagingFailed(tool.name, error.message))
 
   private def applyModes(
       tool: ResolvedTool,
@@ -371,15 +372,12 @@ private[core] final class ToolInstallPipeline(
       tool: ResolvedTool
   )(onFailure: String => ToolInstallError): Either[ToolInstallError, Unit] =
     isolateFileSystem(onFailure):
-      val appsRoot               = Path.of(appsDir).toAbsolutePath.normalize()
-      val installRoot            = Path.of(tool.installDir).toAbsolutePath.normalize()
-      val hasIntermediateSymlink = installRoot != appsRoot &&
-        installRoot.startsWith(appsRoot) &&
-        Option(installRoot.getParent).exists: parent =>
-          parent != appsRoot &&
-            SafePaths.hasSymlinkSegmentWith(appsRoot, parent, fileSystem.isSymbolicLink)
-      if hasIntermediateSymlink then
-        Left(onFailure("install directory parent traverses a symbolic link inside appsDir"))
+      if SafePaths.hasIntermediateSymlinkUnder(
+          Path.of(appsDir),
+          Path.of(tool.installDir),
+          fileSystem.isSymbolicLink
+        )
+      then Left(onFailure("install directory parent traverses a symbolic link inside appsDir"))
       else Right(())
 
   private def isolateFileSystem[A](

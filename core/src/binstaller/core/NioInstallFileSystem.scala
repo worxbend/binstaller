@@ -98,7 +98,7 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
       artifact: Path
   ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
     staged(installDir, createDirectories): stagedInstall =>
-      resolveInside(stagedInstall.stagingDir, executablePath)
+      SafePaths.resolveInside(stagedInstall.stagingDir, executablePath)
         .flatMap(path => copyBinary(artifact, path))
         .left.map(InstallFileSystemError.StagingFailed.apply)
 
@@ -220,7 +220,7 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
       createDirectories: Vector[String]
   ): Either[InstallFileSystemError.StagingFailed, Unit] = createDirectories.iterator
     .map: directory =>
-      resolveInside(stagedInstall.stagingDir, directory).flatMap: path =>
+      SafePaths.resolveInside(stagedInstall.stagingDir, directory).flatMap: path =>
         Try(Files.createDirectories(path)) match
           case Success(_)     => Right(())
           case Failure(error) => Left(Diagnostics.describe(error))
@@ -234,38 +234,35 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
       executable: ExecutableModeRequest
   ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
     val normalizedStaging = stagedInstall.stagingDir.toAbsolutePath.normalize()
+    setStagedExecutableMode(normalizedStaging, executable).left.map: message =>
+      InstallFileSystemError.ModeApplicationFailed(
+        executable.path,
+        executable.mode.octal,
+        message
+      )
+
+  private def setStagedExecutableMode(
+      normalizedStaging: Path,
+      executable: ExecutableModeRequest
+  ): Either[String, Unit] =
     // Mode changes are confined to regular files inside the staged tree, never the staging root
     // itself, symlinks, or the previous live install.
-    resolveInside(normalizedStaging, executable.path)
-      .left.map[InstallFileSystemError.ModeApplicationFailed](message =>
-        InstallFileSystemError.ModeApplicationFailed(
-          executable.path,
-          executable.mode.octal,
-          message
-        )
+    for
+      executablePath <- SafePaths.resolveInside(normalizedStaging, executable.path)
+      _              <- Either.cond(
+        isStagedRegularFile(normalizedStaging, executablePath),
+        (),
+        "executable path must be a regular file inside staging directory"
       )
-      .flatMap: executablePath =>
-        if !Files.isDirectory(normalizedStaging, LinkOption.NOFOLLOW_LINKS) ||
-          SafePaths.hasSymlinkSegment(normalizedStaging, executablePath) ||
-          !Files.isRegularFile(executablePath, LinkOption.NOFOLLOW_LINKS)
-        then
-          Left(InstallFileSystemError.ModeApplicationFailed(
-            executable.path,
-            executable.mode.octal,
-            "executable path must be a regular file inside staging directory"
-          ))
-        else
-          Try(
-            Files.setPosixFilePermissions(executablePath, executable.mode.permissions.asJava)
-          ) match
-            case Success(_)     => Right(())
-            case Failure(error) => Left(
-                InstallFileSystemError.ModeApplicationFailed(
-                  executable.path,
-                  executable.mode.octal,
-                  Diagnostics.describe(error)
-                )
-              )
+      _ <- Try(
+        Files.setPosixFilePermissions(executablePath, executable.mode.permissions.asJava)
+      ).toEither.left.map(Diagnostics.describe)
+    yield ()
+
+  private def isStagedRegularFile(normalizedStaging: Path, executablePath: Path): Boolean =
+    Files.isDirectory(normalizedStaging, LinkOption.NOFOLLOW_LINKS) &&
+      !SafePaths.hasSymlinkSegment(normalizedStaging, executablePath) &&
+      Files.isRegularFile(executablePath, LinkOption.NOFOLLOW_LINKS)
 
   private def copyBinary(source: Path, target: Path): Either[String, Unit] =
     if Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) then
@@ -277,9 +274,6 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
       match
         case Success(_)     => Right(())
         case Failure(error) => Left(Diagnostics.describe(error))
-
-  private def resolveInside(root: Path, relative: String): Either[String, Path] =
-    SafePaths.resolveInside(root, relative)
 
 private[core] object NioInstallFileSystem
     extends NioInstallFileSystemImpl(message => System.err.println(message))

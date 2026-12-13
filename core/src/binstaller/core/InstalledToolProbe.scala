@@ -5,6 +5,7 @@ import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Path
 import scala.collection.mutable
+import scala.util.control.NonFatal
 
 /**
  * Shared probe for verifying installed executables, symlinks, and persisted metadata.
@@ -56,14 +57,6 @@ private[core] object InstalledToolProbe:
           case Left(error) => error
         .toLeft(())
 
-  /** Whether every declared executable exists as a regular file under `tool.installDir`. */
-  def executablesPresent(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
-    verifyExecutablesUnderNormalized(tool, normalizedInstallRoot(tool), fileSystem).isRight
-
-  /** Whether every declared `createDirectories` entry exists as a non-symlink directory. */
-  def createDirectoriesPresent(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
-    createDirectoriesPresentUnder(tool, normalizedInstallRoot(tool), fileSystem)
-
   /** Whether every declared symlink resolves to its expected target under `tool.installDir`. */
   def symlinksMatch(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
     symlinksMatchUnder(tool, normalizedInstallRoot(tool), fileSystem)
@@ -91,16 +84,10 @@ private[core] object InstalledToolProbe:
    */
   def isPreDownloadUpToDate(
       tool: ResolvedTool,
-      fileSystem: InstallPathProbe & InstalledMetadataPort
+      fileSystem: InstallPathProbe & InstalledMetadataPort,
+      appsDir: Option[Path] = None
   ): Boolean = preDownloadExpectedVersion(tool).exists: expectedVersion =>
-    val installDir = normalizedInstallRoot(tool)
-    metadataMatches(
-      tool,
-      installDir,
-      expectedVersion,
-      fileSystem,
-      beforeFullCheck = artifactsAndLinksPresent(tool, installDir, fileSystem)
-    )(configuredChecksumMatches(tool, _))
+    isUpToDate(tool, expectedVersion, fileSystem, appsDir)(configuredChecksumMatches(tool, _))
 
   /**
    * Whether `tool` is already installed and matches a freshly downloaded artifact digest.
@@ -111,17 +98,14 @@ private[core] object InstalledToolProbe:
   def isPostDownloadUpToDate(
       tool: ResolvedTool,
       artifactSha256: Sha256Digest,
-      fileSystem: InstallPathProbe & InstalledMetadataPort
-  ): Boolean =
-    val expectedVersion = ResolvedVersion.render(tool.version)
-    val installDir      = normalizedInstallRoot(tool)
-    metadataMatches(
-      tool,
-      installDir,
-      expectedVersion,
-      fileSystem,
-      beforeFullCheck = artifactsAndLinksPresent(tool, installDir, fileSystem)
-    )(_.artifactSha256 == artifactSha256)
+      fileSystem: InstallPathProbe & InstalledMetadataPort,
+      appsDir: Option[Path] = None
+  ): Boolean = isUpToDate(
+    tool,
+    ResolvedVersion.render(tool.version),
+    fileSystem,
+    appsDir
+  )(_.artifactSha256 == artifactSha256)
 
   /**
    * Whether `tool`'s installed files, directories, symlinks, and metadata satisfy state-resume skip
@@ -130,9 +114,11 @@ private[core] object InstalledToolProbe:
   def isStatefulInstallPresent(
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort,
-      metadataVerification: MetadataVerification
-  ): Boolean =
+      metadataVerification: MetadataVerification,
+      appsDir: Option[Path] = None
+  ): Boolean = failClosedProbe:
     val installDir = normalizedInstallRoot(tool)
+    !hasIntermediateSymlink(appsDir, installDir, fileSystem) &&
     artifactsAndLinksPresent(tool, installDir, fileSystem) &&
     verifyMetadata(tool, installDir, fileSystem, metadataVerification)
 
@@ -161,6 +147,33 @@ private[core] object InstalledToolProbe:
       fileSystem: InstallPathProbe & InstalledMetadataPort
   ): Boolean =
     verifyMetadata(tool, normalizedInstallRoot(tool), fileSystem, MetadataVerification.IfPresent)
+
+  private def isUpToDate(
+      tool: ResolvedTool,
+      expectedVersion: String,
+      fileSystem: InstallPathProbe & InstalledMetadataPort,
+      appsDir: Option[Path]
+  )(checksumMatches: InstalledMetadata => Boolean): Boolean = failClosedProbe:
+    val installDir = normalizedInstallRoot(tool)
+    !hasIntermediateSymlink(appsDir, installDir, fileSystem) &&
+    metadataMatches(
+      tool,
+      installDir,
+      expectedVersion,
+      fileSystem,
+      beforeFullCheck = artifactsAndLinksPresent(tool, installDir, fileSystem)
+    )(checksumMatches)
+
+  private def hasIntermediateSymlink(
+      appsDir: Option[Path],
+      normalizedInstallDir: Path,
+      fileSystem: InstallPathProbe
+  ): Boolean = appsDir.exists: root =>
+    SafePaths.hasIntermediateSymlinkUnder(root, normalizedInstallDir, fileSystem.isSymbolicLink)
+
+  private def failClosedProbe(check: => Boolean): Boolean =
+    try check
+    catch case NonFatal(_) => false
 
   private def normalizedInstallRoot(tool: ResolvedTool): Path =
     Path.of(tool.installDir).toAbsolutePath.normalize()

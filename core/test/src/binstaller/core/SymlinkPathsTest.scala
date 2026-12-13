@@ -378,3 +378,99 @@ object SymlinkPathsTest extends TestSuite with CoreTestSupport:
       )
       assert(commands.commands.isEmpty)
       assert(creds.requests.isEmpty)
+
+    test(
+      "DisjointPathTracker handles exact, enclosing, strict-descendant, and multi-owner predicate lookups"
+    ):
+      val tracker = DisjointPathTracker[String]()
+      assert(tracker.exactOwner(Path.of("/apps/shared")).isEmpty)
+      assert(tracker.enclosingOwner(Path.of("/apps/shared")).isEmpty)
+      assert(tracker.nestedConflictOwner(Path.of("/apps/shared")).isEmpty)
+      assert(tracker.conflictOwnerWhere(Path.of("/apps/shared"))(_ => true).isEmpty)
+
+      // Record two distinct sibling owners under `/apps/shared`, with duplicate owner entries for
+      // `alpha` to verify deduplication and preserved first-recorded order.
+      tracker.record(Path.of("/apps/shared/a"), "alpha")
+      tracker.record(Path.of("/apps/shared/a2"), "alpha")
+      tracker.record(Path.of("/apps/shared/b"), "beta")
+      tracker.record(Path.of("/apps/shared/c"), "gamma")
+
+      // Exact lookups
+      assert(tracker.exactOwner(Path.of("/apps/shared/a")) == Some("alpha"))
+      assert(tracker.exactOwner(Path.of("/apps/shared")) == None)
+      assert(tracker.exactOwnerWhere(Path.of("/apps/shared/a"))(_ != "alpha") == None)
+      assert(tracker.exactOwnerWhere(Path.of("/apps/shared/a"))(_ != "beta") == Some("alpha"))
+
+      // Enclosing lookups (strict ancestors only)
+      assert(tracker.enclosingOwner(Path.of("/apps/shared/a/deep/leaf")) == Some("alpha"))
+      assert(tracker.enclosingOwner(Path.of("/apps/shared/a")) == None)
+      assert(tracker.enclosingOwner(Path.of("/apps/shared")) == None)
+
+      // Unfiltered strict-descendant & nested lookups preserve first-recorded owner order.
+      assert(tracker.nestedConflictOwner(Path.of("/apps/shared")) == Some("alpha"))
+      assert(tracker.nestedConflictOwner(Path.of("/apps")) == Some("alpha"))
+      assert(tracker.nestedConflictOwner(Path.of("/apps/shared/a/leaf")) == Some("alpha"))
+      assert(tracker.nestedConflictOwner(Path.of("/apps/other")) == None)
+
+      // Predicate-filtered lookup finds a matching sibling even when a non-matching sibling was
+      // recorded first under the same ancestor, and preserves order among matching owners.
+      assert(tracker.nestedConflictOwnerWhere(Path.of("/apps/shared"))(_ != "alpha") ==
+        Some("beta"))
+      assert(tracker.conflictOwnerWhere(Path.of("/apps/shared"))(_ != "alpha") == Some("beta"))
+      assert(tracker.nestedConflictOwnerWhere(Path.of("/apps"))(_ != "alpha") == Some("beta"))
+      assert(tracker.conflictOwnerWhere(Path.of("/apps"))(_ != "alpha") == Some("beta"))
+      assert(
+        tracker.nestedConflictOwnerWhere(Path.of("/apps/shared"))(_ == "gamma") == Some("gamma")
+      )
+      assert(tracker.nestedConflictOwnerWhere(Path.of("/apps/shared"))(_ == "delta") == None)
+      assert(tracker.conflictOwnerWhere(Path.of("/apps/shared"))(_ == "delta") == None)
+
+      // Enclosing owner fallback when exact or closer enclosing owner does not satisfy predicate.
+      tracker.record(Path.of("/nested"), "outer")
+      tracker.record(Path.of("/nested/sub"), "inner")
+      assert(tracker.conflictOwnerWhere(Path.of("/nested/sub"))(_ == "inner") == Some("inner"))
+      assert(tracker.conflictOwnerWhere(Path.of("/nested/sub"))(_ == "outer") == Some("outer"))
+      assert(
+        tracker.nestedConflictOwnerWhere(Path.of("/nested/sub/leaf"))(_ == "outer") == Some("outer")
+      )
+
+    test("PathOwnerIndex preserves deterministic ordering and supports covariance"):
+      val empty: PathOwnerIndex[String] = PathOwnerIndex.fromOrdered(Vector.empty)
+      assert(empty.isEmpty)
+      assert(empty.ownersAtOrAbove(Path.of("/apps/alpha")).isEmpty)
+      assert(empty.ownersStrictlyBelow(Path.of("/apps")).isEmpty)
+
+      val index: PathOwnerIndex[String] = PathOwnerIndex.build(Vector(
+        (Path.of("/apps/suite/alpha"), "alpha", 10),
+        (Path.of("/apps/suite"), "suite", 2),
+        (Path.of("/apps/suite/beta"), "beta", 5)
+      ))
+      assert(!index.isEmpty)
+      assert(
+        index.ownersAtOrAbove(Path.of("/apps/suite/alpha/bin")).toVector == Vector(
+          OrderedPathOwner("alpha", 10),
+          OrderedPathOwner("suite", 2)
+        )
+      )
+      assert(
+        index.ownersStrictlyBelow(Path.of("/apps/suite")).toVector == Vector(
+          OrderedPathOwner("alpha", 10),
+          OrderedPathOwner("beta", 5)
+        )
+      )
+
+      val ordered: PathOwnerIndex[String] = PathOwnerIndex.fromOrdered(Vector(
+        Path.of("/apps/a") -> "first",
+        Path.of("/apps/b") -> "second"
+      ))
+      val widened: PathOwnerIndex[CharSequence] = ordered
+      assert(
+        widened.ownersAtOrAbove(Path.of("/apps/a/bin")).toVector ==
+          Vector(OrderedPathOwner[CharSequence]("first", 0))
+      )
+      assert(
+        widened.ownersStrictlyBelow(Path.of("/apps")).toVector == Vector(
+          OrderedPathOwner[CharSequence]("first", 0),
+          OrderedPathOwner[CharSequence]("second", 1)
+        )
+      )

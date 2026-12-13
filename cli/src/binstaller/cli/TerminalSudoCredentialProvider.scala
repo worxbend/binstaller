@@ -1,13 +1,11 @@
 package binstaller.cli
 
 import binstaller.config.Diagnostics
-import binstaller.core.CommandEnvironment
 import binstaller.core.RenderSafety
 import binstaller.core.SudoCredentialError
 import binstaller.core.SudoCredentialProvider
 import binstaller.core.SudoCredentialRequest
 import binstaller.core.SudoPassword
-import binstaller.core.TrustedExecutables
 
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -18,85 +16,97 @@ import java.io.PrintWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
-import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.control.NonFatal
 
-private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
-    extends SudoCredentialProvider:
+private[cli] trait TerminalSudoIO:
+  def consolePasswordReader(): Option[String => Array[Char]]
+  def isDevTtyAvailable: Boolean
+  def openDevTtyInput(): InputStream
+  def openDevTtyOutput(): OutputStream
+  def setDevTtyEcho(enabled: Boolean): Either[String, Unit]
+
+private[cli] object TerminalSudoIO:
+
+  val system: TerminalSudoIO = new TerminalSudoIO:
+    override def consolePasswordReader(): Option[String => Array[Char]] =
+      Option(System.console()).map(console => prompt => console.readPassword("%s", prompt))
+
+    override def isDevTtyAvailable: Boolean = Files.isReadable(TtyEchoControl.devTtyPath) &&
+      Files.isWritable(TtyEchoControl.devTtyPath)
+
+    override def openDevTtyInput(): InputStream = FileInputStream(TtyEchoControl.devTtyPath.toFile)
+
+    override def openDevTtyOutput(): OutputStream =
+      FileOutputStream(TtyEchoControl.devTtyPath.toFile)
+
+    override def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+      TtyEchoControl.setDevTtyEcho(enabled)
+
+private[cli] final class TerminalSudoCredentialProvider(
+    err: PrintWriter,
+    io: TerminalSudoIO = TerminalSudoIO.system
+) extends SudoCredentialProvider:
 
   def requestSudoPassword(
       request: SudoCredentialRequest
   ): Either[SudoCredentialError, SudoPassword] =
     val safeOperation = RenderSafety.terminalLine(request.operation)
-    Option(System.console()) match
-      case None          => requestFromDevTty(safeOperation)
-      case Some(console) => TerminalSudoCredentialProvider.readPasswordFromConsole(
-          safeOperation,
-          err,
-          prompt => console.readPassword("%s", prompt)
-        )
+    io.consolePasswordReader() match
+      case None         => requestFromDevTty(safeOperation)
+      case Some(reader) =>
+        TerminalSudoCredentialProvider.readPasswordFromConsole(safeOperation, err, reader)
 
   private def requestFromDevTty(operation: String): Either[SudoCredentialError, SudoPassword] =
-    val tty = Path.of("/dev/tty")
-    if !Files.isReadable(tty) || !Files.isWritable(tty) then
+    if !io.isDevTtyAvailable then
       Left(SudoCredentialError.Unavailable(
         "sudo credentials required, but no interactive terminal is available"
       ))
     else
       TerminalSudoCredentialProvider.withDevTtyStreams(
-        openInput = () => FileInputStream(tty.toFile),
-        openOutput = () => FileOutputStream(tty.toFile)
+        openInput = () => io.openDevTtyInput(),
+        openOutput = () => io.openDevTtyOutput()
       )((input, output) =>
         TerminalSudoCredentialProvider.readPasswordWithEchoToggle(
           operation,
           input,
           output,
-          setDevTtyEcho
+          io.setDevTtyEcho
         )
       )
-
-  /**
-   * Turn terminal echo on or off, reporting why it failed rather than only that it did.
-   *
-   * Turning echo *off* is a precondition for reading a password, so its failure reason reaches the
-   * user. Turning it back *on* is best-effort cleanup and its result is deliberately discarded —
-   * there is nothing useful to do about a failure there, and throwing would mask the real error.
-   */
-  private def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
-    val mode = if enabled then "echo" else "-echo"
-    TerminalSudoCredentialProvider.runBoundedProcess(
-      argv = Vector(TerminalSudoCredentialProvider.resolveSttyExecutable(), mode),
-      inputFile = Some(Path.of("/dev/tty")),
-      timeoutMillis = TerminalSudoCredentialProvider.sttyTimeoutMillis
-    )
 
 private[cli] object TerminalSudoCredentialProvider:
 
   /** Hard cap on interactive password length; bounds the caller-owned read buffer. */
   private[cli] val maxPasswordBytes: Int = 4096
 
-  /** Bounded timeout for `stty` so a wedged PTY or SIGTTOU cannot hang prompts or JVM shutdown. */
-  private[cli] val sttyTimeoutMillis: Long = 5_000L
+  private[cli] val sttyTimeoutMillis: Long = TtyEchoControl.sttyTimeoutMillis
 
-  /** Brief bounded wait after `destroyForcibly` to reap a timed-out or interrupted child. */
-  private val reapTimeoutMillis: Long = 200L
-
-  private[cli] val trustedSttyPaths: Vector[String] = Vector("/bin/stty", "/usr/bin/stty")
+  private[cli] val trustedSttyPaths: Vector[String] = TtyEchoControl.trustedSttyPaths
 
   private[cli] def resolveSttyExecutable(
       candidates: Vector[String] = trustedSttyPaths
-  ): String = TrustedExecutables.resolve(candidates, "stty")
+  ): String = TtyEchoControl.resolveSttyExecutable(candidates)
 
   private[cli] def minimalEnvironment(
       env: Map[String, String] = sys.env
-  ): Map[String, String] = CommandEnvironment.baselineFor(env)
+  ): Map[String, String] = TtyEchoControl.minimalEnvironment(env)
 
   private[cli] def withDeferredInterrupt[A](body: => A): A =
-    val wasInterrupted = Thread.interrupted()
-    try body
-    finally if wasInterrupted then Thread.currentThread().interrupt()
+    TtyEchoControl.withDeferredInterrupt(body)
+
+  private[cli] def withEchoRestoreHook[A](
+      setEcho: Boolean => Either[String, Unit],
+      registerShutdownHook: Thread => Unit,
+      unregisterShutdownHook: Thread => Unit
+  )(body: => A): A =
+    TtyEchoControl.withEchoRestoreHook(setEcho, registerShutdownHook, unregisterShutdownHook)(body)
+
+  private[cli] def runBoundedProcess(
+      argv: Vector[String],
+      inputFile: Option[Path],
+      timeoutMillis: Long
+  ): Either[String, Unit] = TtyEchoControl.runBoundedProcess(argv, inputFile, timeoutMillis)
 
   private[cli] def withDevTtyStreams(
       openInput: () => InputStream,
@@ -124,32 +134,11 @@ private[cli] object TerminalSudoCredentialProvider:
     case Left(reason) => Left(SudoCredentialError.Unavailable(
         s"sudo credentials required, but terminal password input is unavailable ($reason)"
       ))
-    case Right(()) => withEchoRestoreHook(
+    case Right(()) => TtyEchoControl.withEchoRestoreHook(
         setEcho,
         Runtime.getRuntime.addShutdownHook,
         hook => { val _ = Runtime.getRuntime.removeShutdownHook(hook) }
       )(readPasswordFromStream(operation, input, output))
-
-  private[cli] def withEchoRestoreHook[A](
-      setEcho: Boolean => Either[String, Unit],
-      registerShutdownHook: Thread => Unit,
-      unregisterShutdownHook: Thread => Unit
-  )(body: => A): A =
-    def restoreEchoBestEffort(): Unit =
-      try
-        val _ = withDeferredInterrupt(setEcho(true))
-      catch case NonFatal(_) => ()
-    val restoreHook = Thread(() => restoreEchoBestEffort(), "restore-tty-echo")
-    try
-      // Register the hook inside the try so a shutdown-in-progress IllegalStateException cannot
-      // skip the finally that re-enables echo and leaves the terminal wedged.
-      try registerShutdownHook(restoreHook)
-      catch case _: IllegalStateException => ()
-      body
-    finally
-      restoreEchoBestEffort()
-      try unregisterShutdownHook(restoreHook)
-      catch case _: IllegalStateException => ()
 
   private[cli] def readPasswordFromConsole(
       operation: String,
@@ -190,64 +179,6 @@ private[cli] object TerminalSudoCredentialProvider:
       output.flush()
       readResult.flatMap(length => passwordFromBytes(buffer, length))
     finally java.util.Arrays.fill(buffer, 0.toByte)
-
-  private[cli] def runBoundedProcess(
-      argv: Vector[String],
-      inputFile: Option[Path],
-      timeoutMillis: Long
-  ): Either[String, Unit] =
-    val label = argv.mkString(" ")
-    if Thread.currentThread().isInterrupted then Left(s"$label interrupted")
-    else
-      try
-        val process = startIsolatedProcess(argv, inputFile)
-        awaitBoundedProcess(process, label, timeoutMillis)
-      catch case NonFatal(error) => Left(s"$label failed (${Diagnostics.describe(error)})")
-
-  private def startIsolatedProcess(argv: Vector[String], inputFile: Option[Path]): Process =
-    val builder = ProcessBuilder(argv.asJava)
-    inputFile.foreach: path =>
-      val _ = builder.redirectInput(path.toFile)
-    val _   = builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
-    val _   = builder.redirectError(ProcessBuilder.Redirect.DISCARD)
-    val env = builder.environment()
-    // Isolate from inherited shell/linker variables (ENV, BASH_ENV, LD_PRELOAD, etc.).
-    env.clear()
-    minimalEnvironment().foreach:
-      case (name, value) => val _ = env.put(name, value)
-    builder.start()
-
-  private def awaitBoundedProcess(
-      process: Process,
-      label: String,
-      timeoutMillis: Long
-  ): Either[String, Unit] =
-    try
-      val completed = process.waitFor(timeoutMillis.max(1L), TimeUnit.MILLISECONDS)
-      if !completed then
-        terminateAndReap(process)
-        Left(s"$label timed out")
-      else
-        process.exitValue() match
-          case 0    => Right(())
-          case code => Left(s"$label exited with status $code")
-    catch
-      case _: InterruptedException =>
-        terminateAndReap(process)
-        Thread.currentThread().interrupt()
-        Left(s"$label interrupted")
-    finally
-      if process.isAlive then terminateAndReap(process)
-      val _ = Try(process.getOutputStream.close())
-      val _ = Try(process.getInputStream.close())
-      val _ = Try(process.getErrorStream.close())
-
-  private def terminateAndReap(process: Process): Unit =
-    val _ = process.destroyForcibly()
-    withDeferredInterrupt:
-      try
-        val _ = process.waitFor(reapTimeoutMillis, TimeUnit.MILLISECONDS)
-      catch case _: InterruptedException => Thread.currentThread().interrupt()
 
   private def readPasswordBytes(
       input: InputStream,

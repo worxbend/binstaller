@@ -9,7 +9,7 @@ import scala.collection.mutable
  */
 private[core] final class DisjointPathTracker[A]:
   private val byPath          = mutable.HashMap.empty[Path, A]
-  private val strictAncestors = mutable.HashMap.empty[Path, A]
+  private val strictAncestors = mutable.HashMap.empty[Path, mutable.ArrayBuffer[A]]
 
   def exactOwner(path: Path): Option[A] = byPath.get(path)
 
@@ -24,7 +24,7 @@ private[core] final class DisjointPathTracker[A]:
    * First recorded owner whose path is either a strict ancestor or a strict descendant of `path`.
    */
   def nestedConflictOwner(path: Path): Option[A] =
-    enclosingOwner(path).orElse(strictAncestors.get(path))
+    enclosingOwner(path).orElse(strictAncestors.get(path).flatMap(_.headOption))
 
   /**
    * First recorded owner matching `predicate` whose path is either a strict ancestor or a strict
@@ -34,7 +34,7 @@ private[core] final class DisjointPathTracker[A]:
     .strictAncestors(path)
     .flatMap(byPath.get)
     .find(predicate)
-    .orElse(strictAncestors.get(path).filter(predicate))
+    .orElse(strictAncestors.get(path).flatMap(_.find(predicate)))
 
   /**
    * First recorded owner matching `predicate` whose path equals, encloses, or is nested under
@@ -43,11 +43,15 @@ private[core] final class DisjointPathTracker[A]:
   def conflictOwnerWhere(path: Path)(predicate: A => Boolean): Option[A] =
     exactOwnerWhere(path)(predicate).orElse(nestedConflictOwnerWhere(path)(predicate))
 
-  /** Record `path` and every strict ancestor under `owner`, preserving first-recorded owners. */
+  /**
+   * Record `path` and every strict ancestor under `owner`, preserving first-recorded owner order.
+   */
   def record(path: Path, owner: A): Unit =
     val _ = byPath.getOrElseUpdate(path, owner)
     SafePaths.strictAncestors(path).foreach: ancestor =>
-      val _ = strictAncestors.getOrElseUpdate(ancestor, owner)
+      val owners = strictAncestors.getOrElseUpdate(ancestor, mutable.ArrayBuffer.empty)
+      if !owners.contains(owner) then
+        val _ = owners += owner
 
 /** An owner recorded in a [[PathOwnerIndex]] together with its stable reporting order. */
 private[core] final case class OrderedPathOwner[+A](owner: A, order: Int)
@@ -56,7 +60,7 @@ private[core] final case class OrderedPathOwner[+A](owner: A, order: Int)
  * Immutable multi-owner path hierarchy index unifying exact/enclosing and strict-descendant lookups
  * with deterministic ordering across `InstallDirectoryValidator` and `SymlinkOwnershipValidator`.
  */
-private[core] final class PathOwnerIndex[A] private (
+private[core] final class PathOwnerIndex[+A] private (
     byPath: Map[Path, Vector[OrderedPathOwner[A]]],
     underAncestor: Map[Path, Vector[OrderedPathOwner[A]]]
 ):

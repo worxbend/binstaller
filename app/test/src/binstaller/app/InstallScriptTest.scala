@@ -2,6 +2,8 @@ package binstaller.app
 
 import utest.*
 
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -14,7 +16,9 @@ import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
+import scala.util.Using
 
 object InstallScriptTest extends TestSuite:
 
@@ -71,10 +75,16 @@ object InstallScriptTest extends TestSuite:
   private def abort(message: String): Nothing = throw java.lang.AssertionError(message)
 
   private def installScriptPath: Path =
-    val candidates = sys.props.get("binstaller.repoRoot").iterator.map(Path.of(_).toAbsolutePath) ++
-      Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null)
-    candidates
-      .map(_.resolve("scripts/install.sh"))
+    val directCandidate = sys.props
+      .get("binstaller.installScript")
+      .filter(_.nonEmpty)
+      .iterator
+      .map(Path.of(_).toAbsolutePath)
+    val repoCandidates =
+      (sys.props.get("binstaller.repoRoot").iterator.map(Path.of(_).toAbsolutePath) ++
+        Iterator.iterate(Path.of("").toAbsolutePath)(_.getParent).takeWhile(_ != null))
+        .map(_.resolve("scripts/install.sh"))
+    (directCandidate ++ repoCandidates)
       .find(Files.exists(_))
       .getOrElse(abort("could not locate scripts/install.sh"))
 
@@ -162,18 +172,85 @@ object InstallScriptTest extends TestSuite:
     )
     fakeBin
 
+  private val processReapMillis = 200L
+  private val readerJoinMillis  = 2000L
+
+  private def drainStream(stream: InputStream, buffer: ByteArrayOutputStream): Unit =
+    val chunk = new Array[Byte](8192)
+    try
+      var read = stream.read(chunk)
+      while read != -1 do
+        buffer.write(chunk, 0, read)
+        read = stream.read(chunk)
+    catch
+      // Stream closure on timeout or process teardown unblocks the reader cleanly.
+      case _: java.io.IOException => ()
+
+  private def terminateProcessTree(process: Process): Unit =
+    val handle      = process.toHandle
+    val descendants = Try:
+      Using.resource(handle.descendants())(_.iterator().asScala.toVector)
+    .getOrElse(Vector.empty)
+    if process.isAlive || descendants.nonEmpty then
+      descendants.reverseIterator.foreach: descendant =>
+        val _ = Try(descendant.destroyForcibly())
+      val _ = Try(handle.destroyForcibly())
+      if process.isAlive then
+        val wasInterrupted = Thread.interrupted()
+        try
+          val _ = process.waitFor(processReapMillis, TimeUnit.MILLISECONDS)
+        catch case _: InterruptedException => Thread.currentThread().interrupt()
+        finally if wasInterrupted then Thread.currentThread().interrupt()
+
+  private def closeProcessStreams(process: Process): Unit =
+    val _ = Try(process.getOutputStream.close())
+    val _ = Try(process.getInputStream.close())
+    val _ = Try(process.getErrorStream.close())
+
+  private def joinReader(reader: Thread): Unit = if reader.isAlive then
+    val wasInterrupted = Thread.interrupted()
+    try reader.join(readerJoinMillis)
+    catch case _: InterruptedException => Thread.currentThread().interrupt()
+    finally if wasInterrupted then Thread.currentThread().interrupt()
+
+  private def runBoundedProcess(
+      pb: ProcessBuilder,
+      timeoutSeconds: Long,
+      label: String
+  ): ScriptResult =
+    val _            = pb.redirectErrorStream(true)
+    val process      = pb.start()
+    val outputBuffer = ByteArrayOutputStream()
+    val reader       = Thread
+      .ofVirtual()
+      .name(s"install-script-reader-$label")
+      .start(() => drainStream(process.getInputStream, outputBuffer))
+    try
+      val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+      if !finished then
+        terminateProcessTree(process)
+        closeProcessStreams(process)
+        joinReader(reader)
+        val partialOutput = outputBuffer.toString(StandardCharsets.UTF_8)
+        abort(s"$label timed out after ${timeoutSeconds}s; partial output:\n$partialOutput")
+      joinReader(reader)
+      ScriptResult(process.exitValue(), outputBuffer.toString(StandardCharsets.UTF_8))
+    finally
+      terminateProcessTree(process)
+      closeProcessStreams(process)
+      joinReader(reader)
+
   private def createTarGz(stagingRoot: Path, entryName: String, archiveOut: Path): Unit =
-    val process = ProcessBuilder(
+    val pb = ProcessBuilder(
       "tar",
       "-C",
       stagingRoot.toAbsolutePath.toString,
       "-czf",
       archiveOut.toAbsolutePath.toString,
       entryName
-    ).redirectErrorStream(true).start()
-    val out = String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
-    assert(process.waitFor(10, TimeUnit.SECONDS))
-    if process.exitValue() != 0 then abort(s"tar failed (exit=${process.exitValue()}): $out")
+    )
+    val result = runBoundedProcess(pb, timeoutSeconds = 10L, label = "tar")
+    if result.exitCode != 0 then abort(s"tar failed (exit=${result.exitCode}): ${result.output}")
 
   private def runInstallScript(
       cwd: Path,
@@ -184,7 +261,6 @@ object InstallScriptTest extends TestSuite:
     val shPath = findSystemTool("sh").getOrElse(Path.of("/bin/sh"))
     val pb     = ProcessBuilder(shPath.toString, installScriptPath.toAbsolutePath.toString)
     val _      = pb.directory(cwd.toFile)
-    val _      = pb.redirectErrorStream(true)
     val env    = pb.environment()
     env.clear()
     val _ = env.put("PATH", fakeBin.toAbsolutePath.toString)
@@ -193,10 +269,7 @@ object InstallScriptTest extends TestSuite:
     val _ = env.put("BINSTALLER_INSTALL_DIR", installDir)
     extraEnv.foreach: (key, value) =>
       val _ = env.put(key, value)
-    val process = pb.start()
-    val output  = String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
-    assert(process.waitFor(15, TimeUnit.SECONDS))
-    ScriptResult(process.exitValue(), output)
+    runBoundedProcess(pb, timeoutSeconds = 15L, label = "install.sh")
 
   private def buildValidArchive(
       root: Path,
@@ -569,11 +642,9 @@ object InstallScriptTest extends TestSuite:
       val evalEnv = evalPb.environment()
       evalEnv.clear()
       val _       = evalEnv.put("PATH", "/usr/bin")
-      val evalRun = evalPb.redirectErrorStream(true).start()
-      val evalOut = String(evalRun.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
-      assert(evalRun.waitFor(10, TimeUnit.SECONDS))
-      assert(evalRun.exitValue() == 0)
-      assert(evalOut == s"${installDir.toAbsolutePath}:/usr/bin")
+      val evalRes = runBoundedProcess(evalPb, timeoutSeconds = 10L, label = "posix-eval")
+      assert(evalRes.exitCode == 0)
+      assert(evalRes.output == s"${installDir.toAbsolutePath}:/usr/bin")
 
       // Second run is idempotent on .bashrc and still does not create .zshrc.
       val secondUpdate = runInstallScript(
@@ -668,3 +739,25 @@ object InstallScriptTest extends TestSuite:
           s"expected cosign-verified install to succeed, got exit=${succeeded.exitCode}: ${succeeded.output}"
         )
       assert(Files.isRegularFile(okInstallDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+    test("runBoundedProcess enforces timeout, captures partial output, and kills descendants"):
+      val shPath    = findSystemTool("sh").getOrElse(Path.of("/bin/sh"))
+      val sleepPath = findSystemTool("sleep").getOrElse(abort("sleep not found in PATH"))
+      val pb        = ProcessBuilder(
+        shPath.toString,
+        "-c",
+        s"${shellSingleQuote(sleepPath.toString)} 30 & pid=$$!; printf 'partial-pid=%s\\n' \"$$pid\"; wait"
+      )
+      val error = assertThrows[java.lang.AssertionError]:
+        val _ = runBoundedProcess(pb, timeoutSeconds = 1L, label = "timeout-probe")
+      val message = Option(error.getMessage).getOrElse("")
+      assert(message.contains("timeout-probe timed out after 1s"))
+      val descendantPid = """partial-pid=(\d+)""".r.findFirstMatchIn(message) match
+        case Some(matched) => matched.group(1).toLong
+        case None          => abort(s"expected partial output with descendant pid, got: $message")
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+      while
+        ProcessHandle.of(descendantPid).map(_.isAlive).orElse(false) &&
+        System.nanoTime() < deadline
+      do Thread.sleep(20L)
+      assert(!ProcessHandle.of(descendantPid).map(_.isAlive).orElse(false))

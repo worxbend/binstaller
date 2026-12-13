@@ -64,6 +64,26 @@ private[core] object SafePaths:
       found
 
   /**
+   * Whether any intermediate directory strictly between `appsRoot` and `installRoot` satisfies
+   * `isSymbolicLink`.
+   *
+   * Allows `appsRoot` itself to be a symlink and leaves leaf-symlink checks on `installRoot` to the
+   * caller.
+   */
+  private[core] def hasIntermediateSymlinkUnder(
+      appsRoot: Path,
+      installRoot: Path,
+      isSymbolicLink: Path => Boolean
+  ): Boolean =
+    val normalizedApps    = appsRoot.toAbsolutePath.normalize()
+    val normalizedInstall = installRoot.toAbsolutePath.normalize()
+    normalizedInstall != normalizedApps &&
+    normalizedInstall.startsWith(normalizedApps) &&
+    Option(normalizedInstall.getParent).exists: parent =>
+      parent != normalizedApps &&
+        hasSymlinkSegmentWith(normalizedApps, parent, isSymbolicLink)
+
+  /**
    * Whether any parent directory strictly between `normalizedRoot` and already-normalized
    * `normalizedResolved` is a symbolic link, memoizing verified non-symlink parents.
    *
@@ -79,23 +99,37 @@ private[core] object SafePaths:
     if !normalizedResolved.startsWith(normalizedRoot) then true
     else if normalizedResolved == normalizedRoot then false
     else
-      var parent = normalizedResolved.getParent
+      val parent = normalizedResolved.getParent
       if parent == null || parent == normalizedRoot || verifiedNonSymlinkDirs.contains(parent) then
         false
+      else scanUnverifiedParents(parent, normalizedRoot, verifiedNonSymlinkDirs)
+
+  private def scanUnverifiedParents(
+      firstParent: Path,
+      normalizedRoot: Path,
+      verifiedNonSymlinkDirs: mutable.HashSet[Path]
+  ): Boolean =
+    val pending = Vector.newBuilder[Path]
+    var parent  = firstParent
+    var found   = false
+    while !found && isUnverifiedStrictDescendant(parent, normalizedRoot, verifiedNonSymlinkDirs) do
+      if Files.isSymbolicLink(parent) then found = true
       else
-        val pending = Vector.newBuilder[Path]
-        var found   = false
-        while parent != null && parent != normalizedRoot && parent.startsWith(normalizedRoot) &&
-          !verifiedNonSymlinkDirs.contains(parent) && !found
-        do
-          if Files.isSymbolicLink(parent) then found = true
-          else
-            val _ = pending += parent
-            parent = parent.getParent
-        if found then true
-        else
-          verifiedNonSymlinkDirs ++= pending.result()
-          false
+        val _ = pending += parent
+        parent = parent.getParent
+    if found then true
+    else
+      verifiedNonSymlinkDirs ++= pending.result()
+      false
+
+  private def isUnverifiedStrictDescendant(
+      candidate: Path,
+      normalizedRoot: Path,
+      verifiedNonSymlinkDirs: mutable.HashSet[Path]
+  ): Boolean = candidate != null &&
+    candidate != normalizedRoot &&
+    candidate.startsWith(normalizedRoot) &&
+    !verifiedNonSymlinkDirs.contains(candidate)
 
   /** Parent directory of `path`, or the normalized current working directory when it has none. */
   def parentOrCwd(path: Path): Path =
@@ -138,20 +172,19 @@ private[core] object SafePaths:
     else
       val residue = Vector.newBuilder[Path]
       val visitor = new SimpleFileVisitor[Path]:
-        override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
-          if Try(Files.deleteIfExists(file)).isFailure then
-            val _ = residue += file
+        private def deleteOrRecord(target: Path): FileVisitResult =
+          if Try(Files.deleteIfExists(target)).isFailure then
+            val _ = residue += target
           FileVisitResult.CONTINUE
+
+        override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
+          deleteOrRecord(file)
 
         override def visitFileFailed(file: Path, exc: IOException): FileVisitResult =
-          if Try(Files.deleteIfExists(file)).isFailure then
-            val _ = residue += file
-          FileVisitResult.CONTINUE
+          deleteOrRecord(file)
 
         override def postVisitDirectory(dir: Path, exc: IOException): FileVisitResult =
-          if Try(Files.deleteIfExists(dir)).isFailure then
-            val _ = residue += dir
-          FileVisitResult.CONTINUE
+          deleteOrRecord(dir)
 
       val walk      = Try(Files.walkFileTree(path, visitor))
       val collected = residue.result()

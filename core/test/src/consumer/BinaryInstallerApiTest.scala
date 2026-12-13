@@ -1552,6 +1552,111 @@ object BinaryInstallerApiTest extends TestSuite:
       assertNullRejected(ExecutableInstallMode.fromConfig(null))
       assertNullRejected(ExecutableInstallMode.fromConfig(Some(null)))
 
+    test(
+      "VersionSummaryRow.layoutFor(rows, redactions) preserves alignment and hides secret lengths"
+    ):
+      val shortSecret     = "s123"
+      val longSecret      = "very-long-secret-token-value-12345"
+      val shortRedactions = SensitiveValueRedactions(Vector(shortSecret))
+      val longRedactions  = SensitiveValueRedactions(Vector(longSecret))
+      val plainRow        = VersionSummaryRow("alpha", "2.0.0", NewerVersionStatus.UpToDate)
+
+      val shortRows = Vector(
+        VersionSummaryRow.header,
+        VersionSummaryRow(
+          packageName = s"pkg-$shortSecret",
+          version = s"1-$shortSecret",
+          newer = NewerVersionStatus.Available(s"2-$shortSecret")
+        ),
+        plainRow
+      )
+      val longRows = Vector(
+        VersionSummaryRow.header,
+        VersionSummaryRow(
+          packageName = s"pkg-$longSecret",
+          version = s"1-$longSecret",
+          newer = NewerVersionStatus.Available(s"2-$longSecret")
+        ),
+        plainRow
+      )
+
+      val shortLayout = VersionSummaryRow.layoutFor(shortRows, shortRedactions)
+      val longLayout  = VersionSummaryRow.layoutFor(longRows, longRedactions)
+      assert(shortLayout ==
+        VersionSummaryRow.Layout("pkg-<redacted>".length, "1-<redacted>".length))
+      assert(longLayout == shortLayout)
+
+      val shortRendered =
+        shortRows.map(VersionSummaryRow.renderPlainRow(_, shortLayout, shortRedactions))
+      val longRendered =
+        longRows.map(VersionSummaryRow.renderPlainRow(_, longLayout, longRedactions))
+      assert(shortRendered == longRendered)
+      assert(shortRendered.forall(line =>
+        !line.contains(shortSecret) && !line.contains(longSecret)
+      ))
+
+      val headerLine = shortRendered(0)
+      val secretLine = shortRendered(1)
+      val plainLine  = shortRendered(2)
+      assert(headerLine.indexOf("version") == secretLine.indexOf("1-<redacted>"))
+      assert(headerLine.indexOf("version") == plainLine.indexOf("2.0.0"))
+      assert(headerLine.indexOf("newer version") == secretLine.indexOf("2-<redacted>"))
+      assert(headerLine.indexOf("newer version") == plainLine.lastIndexOf("-"))
+
+      assert(
+        VersionSummaryRow.layoutFor(Vector.empty, shortRedactions) == VersionSummaryRow.Layout(0, 0)
+      )
+      assert(VersionSummaryRow.layoutFor(shortRows, null) == VersionSummaryRow.layoutFor(shortRows))
+
+      val nullRows1 = assertThrows[NullPointerException]:
+        val _ = VersionSummaryRow.layoutFor(null)
+      assert(Option(nullRows1.getMessage).exists(_.contains("rows must not be null")))
+      val nullRows2 = assertThrows[NullPointerException]:
+        val _ = VersionSummaryRow.layoutFor(null, shortRedactions)
+      assert(Option(nullRows2.getMessage).exists(_.contains("rows must not be null")))
+      val nullEntryRows = Vector[VersionSummaryRow](null)
+      val nullEntry     = assertThrows[NullPointerException]:
+        val _ = VersionSummaryRow.layoutFor(nullEntryRows, shortRedactions)
+      assert(Option(nullEntry.getMessage).exists(_.contains("rows must not contain null entries")))
+
+    test(
+      "ResolutionOptions validation fails fast across config, service factories, and PlanResolver"
+    ):
+      val profile = ConfigModule.loadString(profileYaml) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected load error: $error")
+      val validOpts = ResolutionOptions(Map.empty, HostPlatform("linux", "amd64"))
+      val http      = ThrowingHttpTextClient()
+      val direct    = DirectBinaryInstaller(NoDownloadClient(), InstallFileSystem.nio)
+      val cfg       = BinaryInstallerConfig.default
+
+      val malformedCases: Vector[(String, ResolutionOptions)] = Vector(
+        ".runtimeVariables must not be null"           -> validOpts.copy(runtimeVariables = null),
+        ".redactions must not be null"                 -> validOpts.copy(redactions = null),
+        ".hostPlatform must not be null"               -> validOpts.copy(hostPlatform = null),
+        ".runtimeVariables must not contain null keys" ->
+          validOpts.copy(runtimeVariables = Map((null: String) -> "val")),
+        ".runtimeVariables must not contain null values" ->
+          validOpts.copy(runtimeVariables = Map("KEY" -> (null: String)))
+      )
+
+      def assertNpeMessage(expectedMessage: String)(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains(expectedMessage)))
+
+      malformedCases.foreach: (suffix, badOpts) =>
+        val resMsg = s"resolutionOptions$suffix"
+        val optMsg = s"options$suffix"
+
+        assertNpeMessage(resMsg)(cfg.withResolutionOptions(badOpts))
+        assertNpeMessage(resMsg)(BinaryInstaller.useWith(resolutionOptions = badOpts)(_ => ()))
+        assertNpeMessage(resMsg)(BinaryInstallerService.resolving(http, badOpts))
+        assertNpeMessage(resMsg)(
+          BinaryInstallerService.resolving(http, direct, resolutionOptions = badOpts)
+        )
+        assertNpeMessage(optMsg)(PlanResolver.resolve(profile, badOpts, http))
+        assertNpeMessage(optMsg)(PlanResolver.resolve(profile, badOpts, http, ToolSelection.all))
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),

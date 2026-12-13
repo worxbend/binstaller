@@ -4,6 +4,7 @@ import utest.*
 
 import java.nio.file.Files
 import java.nio.file.Path
+import scala.collection.immutable.VectorMap
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
@@ -1264,6 +1265,121 @@ object ConfigModuleTest extends TestSuite:
         ).forall(errs.contains)
       ))
 
+    test("duplicate tool names are reported in first-occurrence order, skipping placeholders"):
+      val base    = exampleProfile
+      val entries = base.spec.plan
+      val zeta    = entries(0)
+      val alpha   = entries(1)
+      val unique  = entries(2)
+      // `alpha` repeats at index 3 before `zeta` repeats at index 4, but `zeta` appeared first.
+      val orderedPlan = Vector(zeta, alpha, unique, alpha, zeta, alpha)
+      val errors      = profileValidationErrors(base, base.spec.copy(plan = orderedPlan))
+      assert(
+        errors == Vector(
+          ValidationError("spec.plan", s"duplicate tool name '${zeta.name}'"),
+          ValidationError("spec.plan", s"duplicate tool name '${alpha.name}'")
+        )
+      )
+
+      // Placeholder entries at failed decoder paths are ignored even when their sentinel repeats.
+      val sentinel         = zeta.copy(name = ToolName.invalidSentinel)
+      val withPlaceholders = base.copy(
+        spec = base.spec.copy(plan = Vector(sentinel, zeta, sentinel, alpha, zeta))
+      )
+      val validated = ProfileValidator.validate(
+        withPlaceholders,
+        failedDecoderPaths = Set("spec.plan[0].name", "spec.plan[2].name")
+      )
+      assert(validated ==
+        Vector(ValidationError("spec.plan", s"duplicate tool name '${zeta.name}'")))
+
+    test("unknown fields within one mapping are reported in sorted key order"):
+      val yaml = policyModeYaml("").replace(
+        "metadata:\n  name: policy-mode",
+        "metadata:\n  zExtra: 1\n  name: policy-mode\n  aExtra: 2\n  mExtra: 3"
+      )
+      val errors = validationErrors(yaml)
+      assert(
+        errors == Vector(
+          ValidationError("metadata.aExtra", "unknown field 'aExtra'"),
+          ValidationError("metadata.mExtra", "unknown field 'mExtra'"),
+          ValidationError("metadata.zExtra", "unknown field 'zExtra'")
+        )
+      )
+
+    test(
+      "YamlDecode optionalStringList and optionalStringMap handle empty, wrong-typed, and mixed entries"
+    ):
+      assert(YamlDecode.optionalStringList(Map.empty, "dirs", "p") ==
+        DecodeResult.valid(Vector.empty))
+      assert(
+        YamlDecode.optionalStringList(
+          Map("dirs" -> YamlValue.Sequence(Vector.empty)),
+          "dirs",
+          "p"
+        ) ==
+          DecodeResult.valid(Vector.empty)
+      )
+      assert(
+        YamlDecode.optionalStringList(Map("dirs" -> YamlValue.Str("oops")), "dirs", "p") ==
+          DecodeResult.invalid(Vector.empty, "p", "value must be a list")
+      )
+
+      val mixedList = YamlDecode.optionalStringList(
+        Map(
+          "dirs" -> YamlValue.Sequence(Vector(
+            YamlValue.Str("bin"),
+            YamlValue.Num(42),
+            YamlValue.Str("lib"),
+            YamlValue.Bool(true)
+          ))
+        ),
+        "dirs",
+        "spec.dirs"
+      )
+      assert(mixedList.value == Vector("bin", "", "lib", ""))
+      assert(
+        mixedList.issues == Vector(
+          DecodeIssue.PlaceholderFailure(ValidationError("spec.dirs[1]", "value must be a string")),
+          DecodeIssue.PlaceholderFailure(ValidationError("spec.dirs[3]", "value must be a string"))
+        )
+      )
+
+      assert(YamlDecode.optionalStringMap(Map.empty, "vars", "p") == DecodeResult.valid(Map.empty))
+      assert(
+        YamlDecode.optionalStringMap(Map("vars" -> YamlValue.Mapping(Map.empty)), "vars", "p") ==
+          DecodeResult.valid(Map.empty)
+      )
+      assert(
+        YamlDecode.optionalStringMap(
+          Map("vars" -> YamlValue.Sequence(Vector.empty)),
+          "vars",
+          "p"
+        ) ==
+          DecodeResult.invalid(Map.empty, "p", "value must be a map")
+      )
+
+      val orderedEntries = VectorMap(
+        "z" -> YamlValue.Str("1"),
+        "a" -> YamlValue.Num(2),
+        "m" -> YamlValue.Str("3"),
+        "b" -> YamlValue.Bool(false),
+        "q" -> YamlValue.Str("5")
+      )
+      val mixedMap = YamlDecode.optionalStringMap(
+        Map("vars" -> YamlValue.Mapping(orderedEntries)),
+        "vars",
+        "spec.vars"
+      )
+      assert(mixedMap.value.keys.toVector == Vector("z", "a", "m", "b", "q"))
+      assert(mixedMap.value == VectorMap("z" -> "1", "a" -> "", "m" -> "3", "b" -> "", "q" -> "5"))
+      assert(
+        mixedMap.issues == Vector(
+          DecodeIssue.PlaceholderFailure(ValidationError("spec.vars.a", "value must be a string")),
+          DecodeIssue.PlaceholderFailure(ValidationError("spec.vars.b", "value must be a string"))
+        )
+      )
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors
@@ -1336,10 +1452,15 @@ object ConfigModuleTest extends TestSuite:
     case Right(value) => value
     case Left(error)  => abort(s"invalid test digest: $error")
 
-  private def exampleConfigPath: Path = repoRootCandidates
-    .map(_.resolve("config.example.yaml"))
-    .find(Files.exists(_))
-    .getOrElse(abort("could not locate config.example.yaml"))
+  private def exampleConfigPath: Path =
+    val directCandidate = sys.props
+      .get("binstaller.exampleConfig")
+      .filter(_.nonEmpty)
+      .iterator
+      .map(Path.of(_).toAbsolutePath)
+    (directCandidate ++ repoRootCandidates.map(_.resolve("config.example.yaml")))
+      .find(Files.exists(_))
+      .getOrElse(abort("could not locate config.example.yaml"))
 
   private def repoRootCandidates: Iterator[Path] =
     sys.props.get("binstaller.repoRoot").iterator.map(Path.of(_).toAbsolutePath) ++

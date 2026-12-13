@@ -1,14 +1,51 @@
 package binstaller.core
 
+import binstaller.config.ChecksumAlgorithm
 import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
 
+import java.nio.file.Path
 import scala.util.control.NonFatal
 
 private[core] final case class LockBuildError(toolName: ToolName, message: String)
 
 private[core] object LockFileBuilder:
+
+  def validateOutputPath(path: Path): Either[LockCommandError.InvalidPath, Path] =
+    if path == null then Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
+    else
+      val normalized = path.toAbsolutePath.normalize()
+      if Option(normalized.getFileName).isEmpty then
+        Left(LockCommandError.InvalidPath(path.toString, "path must name a file"))
+      else Right(normalized)
+
+  def parseOutputPath(rawPath: String): Either[LockCommandError.InvalidPath, Path] =
+    LegacyPathParser
+      .parse(rawPath)
+      .left
+      .map(invalid =>
+        LockCommandError.InvalidPath(invalid.path, invalid.message): LockCommandError.InvalidPath
+      )
+      .flatMap(validateOutputPath)
+
+  def writeLock(
+      prepared: PreparedPlan,
+      normalizedPath: Path,
+      metadataClient: BinaryMetadataClient,
+      lockFileStore: LockFileStore
+  ): Either[LockCommandError, LockReport] = build(prepared, metadataClient)
+    .left
+    .map(error => LockCommandError.InspectionFailed(error.toolName, error.message))
+    .flatMap: lockFile =>
+      // Absent or unreadable, the old file has nothing to keep and is replaced, as it always was.
+      val existing = LockFileStoreOps.load(lockFileStore, normalizedPath).toOption
+      val merged   = LockFileMerge.merge(lockFile, existing, prepared.profile.spec.plan)
+      LockFileStoreOps
+        .save(lockFileStore, normalizedPath, merged.lockFile)
+        .left
+        .map(LockCommandError.SaveFailed.apply)
+        .map(_ => LockReport(normalizedPath, merged.lockFile, merged.keptEntries))
 
   def inspectMetadata(
       metadataClient: BinaryMetadataClient,
@@ -63,7 +100,7 @@ private[core] object LockFileBuilder:
       tool: ResolvedTool,
       actual: Sha256Digest
   ): Either[LockBuildError, LockFileChecksum] = tool.download.checksum match
-    case None => Right(LockFileChecksum.inspected("sha256", actual.value))
+    case None => Right(LockFileChecksum.inspected(ChecksumAlgorithm.Sha256.value, actual.value))
     case Some(configured) if configured.value == actual =>
       Right(LockFileChecksum.fromResolved(configured))
     case Some(configured) => Left(LockBuildError(

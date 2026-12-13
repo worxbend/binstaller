@@ -2040,3 +2040,290 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       )
       assert(!InstalledToolProbe.isPreDownloadUpToDate(directWithSha, InstallFileSystem.nio))
       assert(InstalledToolProbe.isPreDownloadUpToDate(directWithSha, nonPosixFs))
+
+    test(
+      "SafePaths.hasIntermediateSymlinkUnder and InstalledToolProbe reject intermediate symlinks under appsDir while allowing symlinked appsDir root"
+    ):
+      val tempRoot   = tempDirectory("probe-intermediate-symlink")
+      val appsDir    = Files.createDirectory(tempRoot.resolve("apps"))
+      val realGroup  = Files.createDirectory(tempRoot.resolve("real-group"))
+      val linkGroup  = Files.createSymbolicLink(appsDir.resolve("group"), realGroup)
+      val installDir = Files.createDirectories(linkGroup.resolve("alpha"))
+      val binFile    = Files.createDirectories(installDir.resolve("bin")).resolve("alpha")
+      val bytes      = "alpha-sym-parent".getBytes(StandardCharsets.UTF_8)
+      Files.write(binFile, bytes)
+      val _ = Files.setPosixFilePermissions(binFile, PosixFilePermissions.fromString("rwxr-xr-x"))
+      val artifactSha = digest(sha256(bytes))
+      val _ = NioInstalledMetadataStore.writeToStagingDir(installDir, "1.0.0", artifactSha)
+        .getOrElse(abort("expected metadata write"))
+
+      val nestedTool = directTool(installDir).copy(
+        download = ResolvedDownload(
+          "https://example.invalid/alpha-1.0.0",
+          "alpha",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          None
+        )
+      )
+
+      assert(SafePaths.hasIntermediateSymlinkUnder(appsDir, installDir, Files.isSymbolicLink))
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(
+        nestedTool,
+        InstallFileSystem.nio,
+        appsDir = Some(appsDir)
+      ))
+      assert(!InstalledToolProbe.isPostDownloadUpToDate(
+        nestedTool,
+        artifactSha,
+        InstallFileSystem.nio,
+        appsDir = Some(appsDir)
+      ))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        nestedTool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.Required,
+        appsDir = Some(appsDir)
+      ))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        nestedTool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        appsDir = Some(appsDir)
+      ))
+
+      // Symlinked appsDir root itself remains allowed when no intermediate segment beneath it is a symlink.
+      val realApps       = Files.createDirectory(tempRoot.resolve("real-apps"))
+      val symApps        = Files.createSymbolicLink(tempRoot.resolve("sym-apps"), realApps)
+      val rootInstallDir = Files.createDirectories(symApps.resolve("alpha"))
+      val rootBin        = Files.createDirectories(rootInstallDir.resolve("bin")).resolve("alpha")
+      Files.write(rootBin, bytes)
+      val _ = Files.setPosixFilePermissions(rootBin, PosixFilePermissions.fromString("rwxr-xr-x"))
+      val _ = NioInstalledMetadataStore.writeToStagingDir(rootInstallDir, "1.0.0", artifactSha)
+        .getOrElse(abort("expected metadata write"))
+      val rootTool = nestedTool.copy(installDir = rootInstallDir.toString)
+
+      assert(!SafePaths.hasIntermediateSymlinkUnder(symApps, rootInstallDir, Files.isSymbolicLink))
+      assert(InstalledToolProbe.isPreDownloadUpToDate(
+        rootTool,
+        InstallFileSystem.nio,
+        appsDir = Some(symApps)
+      ))
+      assert(InstalledToolProbe.isPostDownloadUpToDate(
+        rootTool,
+        artifactSha,
+        InstallFileSystem.nio,
+        appsDir = Some(symApps)
+      ))
+      assert(InstalledToolProbe.isStatefulInstallPresent(
+        rootTool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.Required,
+        appsDir = Some(symApps)
+      ))
+
+      // Verify SafePaths.hasSymlinkParent caches non-symlink parents and catches symlink parents.
+      val cacheRoot =
+        Files.createDirectory(tempRoot.resolve("cache-root")).toAbsolutePath.normalize()
+      val cleanChild = Files.createDirectories(cacheRoot.resolve("a/b"))
+      val cleanLeaf  = cleanChild.resolve("file").toAbsolutePath.normalize()
+      val cache      = scala.collection.mutable.HashSet.empty[Path]
+      assert(!SafePaths.hasSymlinkParent(cacheRoot, cleanLeaf, cache))
+      assert(cache.contains(cleanChild.toAbsolutePath.normalize()))
+      assert(!SafePaths.hasSymlinkParent(cacheRoot, cleanLeaf, cache))
+      val symParent = Files.createSymbolicLink(cacheRoot.resolve("linked"), cleanChild)
+      assert(SafePaths.hasSymlinkParent(
+        cacheRoot,
+        symParent.resolve("file").toAbsolutePath.normalize(),
+        cache
+      ))
+
+    test(
+      "throwing read-only InstallFileSystem probes fail closed in InstalledToolProbe and VersionTransition while InterruptedException propagates"
+    ):
+      val tempRoot    = tempDirectory("probe-throwing-fs")
+      val appsDir     = Files.createDirectory(tempRoot.resolve("apps"))
+      val installDir  = Files.createDirectories(appsDir.resolve("alpha"))
+      val artifactSha = Sha256Digest.trusted("a" * 64)
+      val tool        = directTool(installDir).copy(
+        download = ResolvedDownload(
+          "https://example.invalid/alpha-1.0.0",
+          "alpha",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          None
+        )
+      )
+
+      def throwingFs(makeError: () => Throwable): InstallFileSystem =
+        new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def isSymbolicLink(path: Path): Boolean                    = throw makeError()
+          override def isRegularFile(path: Path): Boolean                     = throw makeError()
+          override def hasInstalledMetadata(installDir: Path): Boolean        = throw makeError()
+          override def readInstalledVersion(installDir: Path): Option[String] = throw makeError()
+          override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+            throw makeError()
+          override def verifyInstalledChecksums(
+              installDir: Path,
+              metadata: InstalledMetadata
+          ): Boolean = throw makeError()
+
+      val nonFatalFs = throwingFs(() => new IllegalStateException("probe boom"))
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, nonFatalFs, Some(appsDir)))
+      assert(!InstalledToolProbe.isPostDownloadUpToDate(
+        tool,
+        artifactSha,
+        nonFatalFs,
+        Some(appsDir)
+      ))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        nonFatalFs,
+        InstalledToolProbe.MetadataVerification.Required,
+        Some(appsDir)
+      ))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        nonFatalFs,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      assert(VersionTransition.readPreviousVersion(
+        tool,
+        nonFatalFs,
+        SensitiveValueRedactions.empty
+      ).isEmpty)
+
+      val interruptFs = throwingFs(() => new InterruptedException("probe interrupted"))
+      val preInt      = assertThrows[InterruptedException]:
+        val _ = InstalledToolProbe.isPreDownloadUpToDate(tool, interruptFs, Some(appsDir))
+      assert(preInt.getMessage == "probe interrupted")
+
+      val postInt = assertThrows[InterruptedException]:
+        val _ =
+          InstalledToolProbe.isPostDownloadUpToDate(tool, artifactSha, interruptFs, Some(appsDir))
+      assert(postInt.getMessage == "probe interrupted")
+
+      val statefulInt = assertThrows[InterruptedException]:
+        val _ = InstalledToolProbe.isStatefulInstallPresent(
+          tool,
+          interruptFs,
+          InstalledToolProbe.MetadataVerification.Required,
+          Some(appsDir)
+        )
+      assert(statefulInt.getMessage == "probe interrupted")
+
+      val versionInt = assertThrows[InterruptedException]:
+        val _ = VersionTransition.readPreviousVersion(
+          tool,
+          interruptFs,
+          SensitiveValueRedactions.empty
+        )
+      assert(versionInt.getMessage == "probe interrupted")
+
+    test(
+      "pre-download and post-download skip paths refuse an install beneath an intermediate symlink inside appsDir"
+    ):
+      val tempRoot   = tempDirectory("meta-intermediate-symlink-e2e")
+      val preAppsDir = tempRoot.resolve("pre-apps")
+      val preYaml    = s"""apiVersion: binstaller.io/v1alpha1
+                          |kind: BinaryDistributionProfile
+                          |metadata:
+                          |  name: nested-symlink-pre-skip
+                          |spec:
+                          |  policy:
+                          |    appsDir: "$preAppsDir"
+                          |  vars: {}
+                          |  versions:
+                          |    alpha: "1.0.0"
+                          |  plan:
+                          |    - name: alpha
+                          |      kind: binary-tool
+                          |      spec:
+                          |        versionRef: alpha
+                          |        installDir: "$preAppsDir/group/alpha"
+                          |        download:
+                          |          url: https://example.invalid/alpha-1.0.0
+                          |          filename: alpha
+                          |        executables:
+                          |          - path: bin/alpha
+                          |""".stripMargin
+      val preConfig    = Files.writeString(tempRoot.resolve("pre-skip.yaml"), preYaml)
+      val preBytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val preDownloads = CountingDownloadClient(_ => Right(preBytes))
+      val preService   = statefulService(tempRoot, preDownloads)
+
+      assert(preService.apply(applyOptions(preConfig)).status == InstallerRunStatus.Succeeded)
+      assert(preDownloads.downloadCount == 1)
+      val preCleanSkip = preService.apply(applyOptions(preConfig))
+      assert(preCleanSkip.status == InstallerRunStatus.Succeeded)
+      assert(preCleanSkip.skippedTools == 1)
+      assert(preDownloads.downloadCount == 1)
+
+      val preExternalGroup = tempRoot.resolve("pre-external-group")
+      val _                = Files.move(preAppsDir.resolve("group"), preExternalGroup)
+      val _                = Files.createSymbolicLink(preAppsDir.resolve("group"), preExternalGroup)
+
+      val preSymlinkResult = preService.apply(applyOptions(preConfig))
+      assert(preSymlinkResult.status == InstallerRunStatus.Failed)
+      assert(preSymlinkResult.skippedTools == 0)
+      assert(preDownloads.downloadCount == 2)
+      assert(preSymlinkResult.lines.exists(_.contains(
+        "install directory parent traverses a symbolic link inside appsDir"
+      )))
+
+      val postAppsDir = tempRoot.resolve("post-apps")
+      val postYaml    = s"""apiVersion: binstaller.io/v1alpha1
+                           |kind: BinaryDistributionProfile
+                           |metadata:
+                           |  name: nested-symlink-post-skip
+                           |spec:
+                           |  policy:
+                           |    appsDir: "$postAppsDir"
+                           |  vars: {}
+                           |  versions:
+                           |    beta:
+                           |      dynamic:
+                           |        type: latest-url
+                           |        note: upstream latest
+                           |  plan:
+                           |    - name: beta
+                           |      kind: binary-tool
+                           |      spec:
+                           |        versionRef: beta
+                           |        installDir: "$postAppsDir/group/beta"
+                           |        download:
+                           |          url: https://example.invalid/latest/beta
+                           |          filename: beta
+                           |        executables:
+                           |          - path: bin/beta
+                           |""".stripMargin
+      val postConfig    = Files.writeString(tempRoot.resolve("post-skip.yaml"), postYaml)
+      val postBytes     = "beta-latest".getBytes(StandardCharsets.UTF_8)
+      val postDownloads = CountingDownloadClient(_ => Right(postBytes))
+      val postService   = statefulService(tempRoot, postDownloads)
+
+      assert(postService.apply(applyOptions(postConfig)).status == InstallerRunStatus.Succeeded)
+      assert(postDownloads.downloadCount == 1)
+      val postCleanSkip = postService.apply(applyOptions(postConfig))
+      assert(postCleanSkip.status == InstallerRunStatus.Succeeded)
+      assert(postCleanSkip.skippedTools == 1)
+      assert(postDownloads.downloadCount == 2)
+
+      val postExternalGroup = tempRoot.resolve("post-external-group")
+      val _                 = Files.move(postAppsDir.resolve("group"), postExternalGroup)
+      val _ = Files.createSymbolicLink(postAppsDir.resolve("group"), postExternalGroup)
+
+      val postSymlinkResult = postService.apply(applyOptions(postConfig))
+      assert(postSymlinkResult.status == InstallerRunStatus.Failed)
+      assert(postSymlinkResult.skippedTools == 0)
+      assert(postDownloads.downloadCount == 3)
+      assert(postSymlinkResult.lines.exists(_.contains(
+        "install directory parent traverses a symbolic link inside appsDir"
+      )))

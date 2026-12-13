@@ -116,12 +116,20 @@ enum CommandInput:
     if output == null then null
     else
       this match
-        case CommandInput.Empty => output
-        case _                  =>
-          val redactedStdout = redact(output.stdout)
-          val redactedStderr = redact(output.stderr)
-          if (redactedStdout eq output.stdout) && (redactedStderr eq output.stderr) then output
-          else CommandOutput(redactedStdout, redactedStderr)
+        case CommandInput.Empty              => output
+        case CommandInput.SecretLine(secret) =>
+          if secret == null then output
+          else
+            val redactedStdout = secret.redact(output.stdout)
+            val redactedStderr = secret.redact(output.stderr)
+            if (redactedStdout eq output.stdout) && (redactedStderr eq output.stderr) then output
+            else CommandOutput(redactedStdout, redactedStderr)
+
+/** Command-input helpers. */
+object CommandInput:
+
+  private[core] def forSpec(spec: CommandSpec): CommandInput =
+    if spec == null || spec.input == null then CommandInput.Empty else spec.input
 
 /** Structured process invocation. `argv` is passed directly, never through shell text. */
 final case class CommandSpec(
@@ -132,7 +140,7 @@ final case class CommandSpec(
 ):
 
   override def toString: String =
-    val effectiveInput                = if input == null then CommandInput.Empty else input
+    val effectiveInput                = CommandInput.forSpec(this)
     def redact(value: String): String =
       if value == null then "<null>"
       else RenderSafety.terminalLine(effectiveInput.redact(value))
@@ -140,18 +148,8 @@ final case class CommandSpec(
       if argv == null then "null"
       else argv.map(redact).mkString("Vector(", ", ", ")")
     val safeCwd = if cwd == null then "null" else redact(cwd.toString)
-    val safeEnv =
-      if env == null then "null"
-      else
-        env.toVector
-          .sortBy((name, _) => Option(name).getOrElse(""))
-          .map: (name, value) =>
-            val safeName = redact(name)
-            val safeVal  =
-              if name == null then RenderSafety.redactedPlaceholder
-              else RenderSafety.envValue(name, effectiveInput.redact(value))
-            s"$safeName -> $safeVal"
-          .mkString("Map(", ", ", ")")
+    val safeEnv = RenderSafety.formatSortedMap(env): (name, value) =>
+      s"${redact(name)} -> ${RenderSafety.envValue(name, effectiveInput.redact(value))}"
     s"CommandSpec(argv=$safeArgv, cwd=$safeCwd, env=$safeEnv, input=$input)"
 
 /** Captured stdout and stderr from a bounded process execution. */
@@ -175,10 +173,9 @@ final case class CommandExecutionError(
 ):
 
   override def toString: String =
-    val effectiveInput =
-      if spec == null || spec.input == null then CommandInput.Empty else spec.input
-    val safeMessage = RenderSafety.terminalLine(effectiveInput.redact(message))
-    val safeOutput  =
+    val effectiveInput = CommandInput.forSpec(spec)
+    val safeMessage    = RenderSafety.terminalLine(effectiveInput.redact(message))
+    val safeOutput     =
       if output == null then "null"
       else
         val safeStdout = RenderSafety.terminalLine(effectiveInput.redact(output.stdout))

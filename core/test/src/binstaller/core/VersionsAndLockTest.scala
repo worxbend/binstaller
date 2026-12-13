@@ -1,6 +1,7 @@
 package binstaller.core
 
 import binstaller.config.ChecksumAlgorithm
+import binstaller.config.ConfigLoadError
 import binstaller.config.ConfigModule
 import binstaller.config.Sha256Digest
 import utest.*
@@ -2155,3 +2156,247 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       )
       assert(!Files.exists(tempRoot.resolve("apps")))
       assert(!Files.exists(tempRoot.resolve("lock.state.json")))
+
+    test(
+      "NioLockFileStore.save returns Left(WriteFailed) instead of throwing on malformed null-field LockFile"
+    ):
+      val tempRoot   = tempDirectory("core-lock-save-malformed")
+      val lockPath   = tempRoot.resolve("malformed.lock.json")
+      val normalized = lockPath.toAbsolutePath.normalize()
+      val malformed  = Vector(
+        LockFile(LockFile.schemaVersion, "profile", "fp", null),
+        LockFile(LockFile.schemaVersion, "profile", "fp", Vector(null)),
+        LockFile(
+          LockFile.schemaVersion,
+          "profile",
+          "fp",
+          Vector(LockFileTool(
+            name = null,
+            resolvedVersion = Some("1.0.0"),
+            versionProvenance = None,
+            downloadProvenance = UrlProvenance.direct("https://example.invalid/alpha"),
+            sizeBytes = Some(1L),
+            checksum = None,
+            dynamicSource = false
+          ))
+        ),
+        LockFile(
+          LockFile.schemaVersion,
+          "profile",
+          "fp",
+          Vector(LockFileTool(
+            name = toolName("alpha"),
+            resolvedVersion = Some("1.0.0"),
+            versionProvenance = None,
+            downloadProvenance = null,
+            sizeBytes = Some(1L),
+            checksum = None,
+            dynamicSource = false
+          ))
+        )
+      )
+
+      malformed.foreach: badLock =>
+        LockFileStore.nio.save(lockPath, badLock) match
+          case Left(LockFileError.WriteFailed(path, message)) =>
+            assert(path == normalized)
+            assert(message.nonEmpty && message != "null")
+          case other => abort(s"expected WriteFailed, got $other")
+
+      assert(!Files.exists(lockPath))
+
+    test(
+      "throwing LockFileStore load and save are isolated as typed errors while InterruptedException propagates"
+    ):
+      val tempRoot = tempDirectory("core-lock-store-throws")
+      val config   = writeConfig(tempRoot, lockYaml(tempRoot))
+      val lockPath = tempRoot.resolve("store-throws.lock.json")
+      val metadata = lockMetadataClient(Some(33L))
+
+      def serviceWith(store: LockFileStore): BinaryInstaller = testResolvingService(
+        httpTextClient = LockHttpTextClient("2.0.0", betaVersionProvenance),
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("must not download"),
+          InstallFileSystem.nio
+        ),
+        stateStore = ApplyStateStore.nio(tempRoot),
+        metadataClient = metadata,
+        lockFileStore = store
+      )
+
+      val saved             = java.util.concurrent.atomic.AtomicReference[LockFile]()
+      val throwingLoadStore = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] =
+          throw new IllegalStateException("existing lock boom")
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+          saved.set(lockFile)
+          Right(())
+
+      // Best-effort merge during lock treats throwing load as unreadable and still writes the new lock.
+      val lockRequest = LockRequest(ProfileInput.File(config), lockPath)
+      val writeReport = serviceWith(throwingLoadStore).lock(lockRequest)
+      writeReport match
+        case Right(report) =>
+          assert(report.keptEntries == 0)
+          assert(saved.get() == report.lockFile)
+        case Left(other) => abort(s"expected lock write success, got $other")
+
+      // During --locked plan/apply, throwing load returns ReadFailed and emits Summary.
+      val lockedOpts = applyOptions(config).copy(
+        lockPath = lockPath.toString,
+        lockedApply = LockedApplyMode.Enabled
+      )
+      val planObserver  = RecordingInstallerEventObserver()
+      val applyObserver = RecordingInstallerEventObserver()
+      val lockedPlan    = serviceWith(throwingLoadStore).planWithEvents(lockedOpts, planObserver)
+      val lockedApply   = serviceWith(throwingLoadStore).applyWithEvents(lockedOpts, applyObserver)
+      assert(lockedPlan.status == InstallerRunStatus.Failed)
+      assert(lockedPlan.lines.exists(_.contains("existing lock boom")))
+      assert(planObserver.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+      assert(lockedApply.status == InstallerRunStatus.Failed)
+      assert(lockedApply.lines.exists(_.contains("existing lock boom")))
+      assert(applyObserver.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+
+      val throwingSaveStore = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] = Left(LockFileError.Missing(path))
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+          throw new IllegalStateException("lock save boom")
+
+      val saveService = serviceWith(throwingSaveStore)
+      saveService.lock(lockRequest) match
+        case Left(LockCommandError.SaveFailed(LockFileError.WriteFailed(_, msg))) =>
+          assert(msg.contains("lock save boom"))
+        case other => abort(s"expected SaveFailed(WriteFailed), got $other")
+      val cliLockResult = saveService.lock(applyOptions(config), LockOptions(lockPath.toString))
+      assert(cliLockResult.status == InstallerRunStatus.Failed)
+      assert(cliLockResult.lines.exists(_.contains("lock save boom")))
+
+      val interruptLoadStore = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] =
+          throw new InterruptedException("lock load interrupted")
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] = Right(())
+
+      val interruptLoadService = serviceWith(interruptLoadStore)
+      val loadIntLock          = assertThrows[InterruptedException]:
+        val _ = interruptLoadService.lock(lockRequest)
+      assert(loadIntLock.getMessage == "lock load interrupted")
+      val loadIntPlan = assertThrows[InterruptedException]:
+        val _ = interruptLoadService.plan(lockedOpts)
+      assert(loadIntPlan.getMessage == "lock load interrupted")
+
+      val interruptSaveStore = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] = Left(LockFileError.Missing(path))
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+          throw new InterruptedException("lock save interrupted")
+
+      val interruptSaveService = serviceWith(interruptSaveStore)
+      val saveIntReq           = assertThrows[InterruptedException]:
+        val _ = interruptSaveService.lock(lockRequest)
+      assert(saveIntReq.getMessage == "lock save interrupted")
+      val cliOpts    = applyOptions(config)
+      val lockOpts   = LockOptions(lockPath.toString)
+      val saveIntCli = assertThrows[InterruptedException]:
+        val _ = interruptSaveService.lock(cliOpts, lockOpts)
+      assert(saveIntCli.getMessage == "lock save interrupted")
+
+    test(
+      "throwing ProfileSource is isolated across plan, lock, versions, and applyWithEvents while InterruptedException propagates"
+    ):
+      val tempRoot = tempDirectory("core-profile-source-throws")
+      val config   = tempRoot.resolve("profile.yaml")
+      val lockPath = tempRoot.resolve("out.lock.json")
+
+      val throwingSource: ProfileSource = _ => throw new IllegalStateException("profile boom")
+      val service                       = testResolvingService(
+        stateStore = ApplyStateStore.nio(tempRoot),
+        profileSource = throwingSource
+      )
+
+      service.plan(PlanRequest(ProfileInput.File(config))) match
+        case Left(ResolvePlanError.ConfigLoadFailed(ConfigLoadError.ReadFailed(path, msg))) =>
+          assert(path == config)
+          assert(msg.contains("profile boom"))
+        case other => abort(s"expected ReadFailed for File input, got $other")
+
+      service.plan(PlanRequest(ProfileInput.File(null))) match
+        case Left(ResolvePlanError.ConfigLoadFailed(ConfigLoadError.ParseFailed(msg))) =>
+          assert(msg.contains("profile boom"))
+        case other => abort(s"expected ParseFailed for null File path, got $other")
+
+      service.plan(PlanRequest(ProfileInput.Yaml("kind: BinaryDistributionProfile"))) match
+        case Left(ResolvePlanError.ConfigLoadFailed(ConfigLoadError.ParseFailed(msg))) =>
+          assert(msg.contains("profile boom"))
+        case other => abort(s"expected ParseFailed for Yaml input, got $other")
+
+      service.lock(LockRequest(ProfileInput.File(config), lockPath)) match
+        case Left(LockCommandError.ResolutionFailed(
+              ResolvePlanError.ConfigLoadFailed(ConfigLoadError.ReadFailed(path, msg))
+            )) =>
+          assert(path == config)
+          assert(msg.contains("profile boom"))
+        case other => abort(s"expected ResolutionFailed(ReadFailed), got $other")
+
+      val opts        = applyOptions(config)
+      val cliLock     = service.lock(opts, LockOptions(lockPath.toString))
+      val cliVersions = service.versions(opts)
+      assert(cliLock.status == InstallerRunStatus.Failed)
+      assert(cliLock.lines.exists(line =>
+        line.contains("config read failed") && line.contains("profile boom")
+      ))
+      assert(cliVersions.status == InstallerRunStatus.Failed)
+      assert(cliVersions.lines.exists(line =>
+        line.contains("config read failed") && line.contains("profile boom")
+      ))
+
+      val planObserver  = RecordingInstallerEventObserver()
+      val applyObserver = RecordingInstallerEventObserver()
+      val planResult    = service.planWithEvents(opts, planObserver)
+      val applyResult   = service.applyWithEvents(opts, applyObserver)
+      assert(planResult.status == InstallerRunStatus.Failed)
+      assert(planResult.lines.exists(_.contains("profile boom")))
+      assert(planObserver.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+      assert(applyResult.status == InstallerRunStatus.Failed)
+      assert(applyResult.lines.exists(_.contains("profile boom")))
+      assert(applyObserver.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Failed, 0, 0, 0, None, _, _) => true
+        case _                                                                      => false)
+
+      val throwingStringSource = new ProfileSource:
+        override def load(configPath: String) = throw new IllegalStateException("string load boom")
+        def load(input: ProfileInput)         = throw new IllegalStateException("input load boom")
+      val badPathService = testResolvingService(
+        stateStore = ApplyStateStore.nio(tempRoot),
+        profileSource = throwingStringSource
+      )
+      val badPathRes = badPathService.versions(opts.copy(configPath = "bad\u0000path"))
+      assert(badPathRes.status == InstallerRunStatus.Failed)
+      assert(badPathRes.lines.exists(line =>
+        line.contains("config parse failed") && line.contains("string load boom")
+      ))
+
+      val interruptSource: ProfileSource = _ =>
+        throw new InterruptedException("profile interrupted")
+      val interruptService = testResolvingService(
+        stateStore = ApplyStateStore.nio(tempRoot),
+        profileSource = interruptSource
+      )
+      val planRequest = PlanRequest(ProfileInput.File(config))
+      val lockRequest = LockRequest(ProfileInput.File(config), lockPath)
+      val planInt     = assertThrows[InterruptedException]:
+        val _ = interruptService.plan(planRequest)
+      assert(planInt.getMessage == "profile interrupted")
+      val lockInt = assertThrows[InterruptedException]:
+        val _ = interruptService.lock(lockRequest)
+      assert(lockInt.getMessage == "profile interrupted")
+      val versionsInt = assertThrows[InterruptedException]:
+        val _ = interruptService.versions(opts)
+      assert(versionsInt.getMessage == "profile interrupted")
+      val applyInt = assertThrows[InterruptedException]:
+        val _ = interruptService.applyWithEvents(opts, InstallerEventObserver.none)
+      assert(applyInt.getMessage == "profile interrupted")

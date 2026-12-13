@@ -1,5 +1,7 @@
 package binstaller.core
 
+import java.util.Objects
+
 /**
  * One row of the `versions` table, as data rather than as a padded string.
  *
@@ -27,10 +29,26 @@ object VersionSummaryRow:
   final case class Layout(packageWidth: Int, versionWidth: Int)
 
   /** Compute the widths both core's plain table and the CLI's styled one align their columns to. */
-  def layoutFor(rows: Vector[VersionSummaryRow]): Layout = Layout(
-    rows.map(row => RenderSafety.terminalLine(row.packageName).length).maxOption.getOrElse(0),
-    rows.map(row => RenderSafety.terminalLine(row.version).length).maxOption.getOrElse(0)
-  )
+  def layoutFor(rows: Vector[VersionSummaryRow]): Layout =
+    layoutFor(rows, SensitiveValueRedactions.empty)
+
+  /**
+   * Compute the widths both core's plain table and the CLI's styled one align their columns to,
+   * with redactions and single-line terminal scrubbing applied before measuring each cell.
+   */
+  def layoutFor(
+      rows: Vector[VersionSummaryRow],
+      redactions: SensitiveValueRedactions
+  ): Layout =
+    val validRows                    = Objects.requireNonNull(rows, "rows must not be null")
+    val (packageWidth, versionWidth) = validRows.foldLeft((0, 0)):
+      case ((maxPackage, maxVersion), row) =>
+        val validRow = Objects.requireNonNull(row, "rows must not contain null entries")
+        (
+          math.max(maxPackage, RenderSafety.terminalLine(validRow.packageName, redactions).length),
+          math.max(maxVersion, RenderSafety.terminalLine(validRow.version, redactions).length)
+        )
+    Layout(packageWidth, versionWidth)
 
   /** Render one row of the plain versions table using the computed column widths. */
   def renderPlainRow(row: VersionSummaryRow, layout: Layout): String =

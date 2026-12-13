@@ -33,29 +33,40 @@ private[config] object YamlDecode:
       map: YamlMap,
       key: String,
       path: String
-  ): DecodeResult[Vector[String]] =
-    val list    = optionalList(map, key, path)
-    val decoded = list.value.zipWithIndex.map:
-      case (YamlValue.Str(value), _) => DecodeResult.valid(value)
-      case (_, index) => DecodeResult.invalid("", s"$path[$index]", "value must be a string")
-    DecodeResult(decoded.map(_.value), list.issues ++ decoded.flatMap(_.issues))
+  ): DecodeResult[Vector[String]] = map.get(key) match
+    case None                                             => DecodeResult.valid(Vector.empty)
+    case Some(YamlValue.Sequence(items)) if items.isEmpty => DecodeResult.valid(Vector.empty)
+    case Some(YamlValue.Sequence(items))                  =>
+      val values = Vector.newBuilder[String]
+      val issues = Vector.newBuilder[DecodeIssue]
+      var index  = 0
+      while index < items.length do
+        items(index) match
+          case YamlValue.Str(value) => val _ = values += value
+          case _                    =>
+            val _ = values += ""
+            val _ = issues += nonStringIssue(s"$path[$index]")
+        index += 1
+      DecodeResult(values.result(), issues.result())
+    case Some(_) => invalidList(path)
 
   def optionalStringMap(
       map: YamlMap,
       key: String,
       path: String
   ): DecodeResult[Map[String, String]] = map.get(key) match
-    case None        => DecodeResult.valid(Map.empty)
-    case Some(value) =>
-      val child   = asMap(value, path)
-      val decoded = child.value.toVector.map:
-        case (childKey, YamlValue.Str(scalar)) => childKey -> DecodeResult.valid(scalar)
-        case (childKey, _)                     => childKey ->
-            DecodeResult.invalid("", s"$path.$childKey", "value must be a string")
-      DecodeResult(
-        VectorMap.from(decoded.map((childKey, result) => childKey -> result.value)),
-        child.issues ++ decoded.flatMap((_, result) => result.issues)
-      )
+    case None                                                => DecodeResult.valid(Map.empty)
+    case Some(YamlValue.Mapping(entries)) if entries.isEmpty => DecodeResult.valid(Map.empty)
+    case Some(YamlValue.Mapping(entries))                    =>
+      val values = VectorMap.newBuilder[String, String]
+      val issues = Vector.newBuilder[DecodeIssue]
+      entries.foreach:
+        case (childKey, YamlValue.Str(scalar)) => val _ = values += (childKey -> scalar)
+        case (childKey, _)                     =>
+          val _ = values += (childKey -> "")
+          val _ = issues += nonStringIssue(s"$path.$childKey")
+      DecodeResult(values.result(), issues.result())
+    case Some(_) => invalidMap(path)
 
   def requiredString(map: YamlMap, key: String, path: String): DecodeResult[String] =
     map.get(key) match
@@ -72,7 +83,7 @@ private[config] object YamlDecode:
   ): DecodeResult[Option[String]] = map.get(key) match
     case None                       => DecodeResult.valid(None)
     case Some(YamlValue.Str(value)) => DecodeResult.valid(Some(value))
-    case Some(_)                    => DecodeResult.invalid(None, path, "value must be a string")
+    case Some(_)                    => DecodeResult.invalid(None, path, stringValueMessage)
 
   def optionalBoolean(
       map: YamlMap,
@@ -86,11 +97,11 @@ private[config] object YamlDecode:
 
   def asMap(value: YamlValue, path: String): DecodeResult[YamlMap] = value match
     case YamlValue.Mapping(map) => DecodeResult.valid(map)
-    case _                      => DecodeResult.invalid(Map.empty, path, "value must be a map")
+    case _                      => invalidMap(path)
 
   def asList(value: YamlValue, path: String): DecodeResult[Vector[YamlValue]] = value match
     case YamlValue.Sequence(list) => DecodeResult.valid(list)
-    case _ => DecodeResult.invalid(Vector.empty, path, "value must be a list")
+    case _                        => invalidList(path)
 
   def enumValue[A](
       input: DecodeResult[String],
@@ -119,9 +130,12 @@ private[config] object YamlDecode:
       map: YamlMap,
       path: String,
       allowed: Set[String]
-  ): Vector[DecodeIssue] = map.keySet.diff(allowed).toVector.sorted.map: key =>
-    val fieldPath = if path == "$" then key else s"$path.$key"
-    DecodeIssue.NonPlaceholder(ValidationError(fieldPath, s"unknown field '$key'"))
+  ): Vector[DecodeIssue] =
+    if map.keysIterator.forall(allowed) then Vector.empty
+    else
+      map.keysIterator.filterNot(allowed).toVector.sorted.map: key =>
+        val fieldPath = if path == "$" then key else s"$path.$key"
+        DecodeIssue.NonPlaceholder(ValidationError(fieldPath, s"unknown field '$key'"))
 
   /**
    * Decode an optional nested block, rejecting unknown keys inside it.
@@ -164,6 +178,17 @@ private[config] object YamlDecode:
             itemAcc.reportIssues(unknownKeyErrors(item, itemPath, allowed))
             decodeItem(item, itemPath, itemAcc)
           acc(decoded)
+
+  private val stringValueMessage = "value must be a string"
+
+  private def nonStringIssue(path: String): DecodeIssue =
+    DecodeIssue.PlaceholderFailure(ValidationError(path, stringValueMessage))
+
+  private def invalidMap(path: String): DecodeResult[Map[String, Nothing]] =
+    DecodeResult.invalid(Map.empty, path, "value must be a map")
+
+  private def invalidList(path: String): DecodeResult[Vector[Nothing]] =
+    DecodeResult.invalid(Vector.empty, path, "value must be a list")
 
   private def matchEnum[A](
       value: String,

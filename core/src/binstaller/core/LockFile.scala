@@ -1,8 +1,10 @@
 package binstaller.core
 
+import binstaller.config.Diagnostics
 import binstaller.config.ToolName
 
 import java.nio.file.Path
+import scala.util.control.NonFatal
 import upickle.default.*
 
 import binstaller.core.ToolNameCodec.given
@@ -182,6 +184,24 @@ object LockFileStore:
   /** NIO-backed lock-file storage. */
   def nio: LockFileStore = NioLockFileStore
 
+private[core] object LockFileStoreOps:
+
+  def load(lockFileStore: LockFileStore, normalized: Path): Either[LockFileError, LockFile] =
+    try lockFileStore.load(normalized)
+    catch
+      case NonFatal(error) =>
+        Left(LockFileError.ReadFailed(normalized, Diagnostics.describe(error)))
+
+  def save(
+      lockFileStore: LockFileStore,
+      normalized: Path,
+      lockFile: LockFile
+  ): Either[LockFileError, Unit] =
+    try lockFileStore.save(normalized, lockFile)
+    catch
+      case NonFatal(error) =>
+        Left(LockFileError.WriteFailed(normalized, Diagnostics.describe(error)))
+
 private[core] object NioLockFileStore extends LockFileStore:
 
   def load(path: Path): Either[LockFileError, LockFile] =
@@ -203,5 +223,5 @@ private[core] object NioLockFileStore extends LockFileStore:
       if lockFile == null then
         Left(LockFileError.WriteFailed(normalized, "lock file must not be null"))
       else
-        PersistedJson.writeAtomically(normalized, write(lockFile, indent = 2))
+        PersistedJson.writeJsonAtomically(normalized, lockFile)
           .left.map(message => LockFileError.WriteFailed(normalized, message))

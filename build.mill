@@ -21,6 +21,10 @@ object Deps:
   val collectionCompat: mill.javalib.Dep = mvn"org.scala-lang.modules::scala-collection-compat:2.14.0"
   val scala3Library: mill.javalib.Dep = mvn"org.scala-lang::scala3-library:${Versions.scala}"
 
+def exampleConfigFixture: T[PathRef] = Task.Source(os.sub / "config.example.yaml")
+
+def installScriptFixture: T[PathRef] = Task.Source(os.sub / "scripts" / "install.sh")
+
 trait BinstallerModule extends ScalaModule:
   def depManagement: T[Seq[mill.javalib.Dep]] = Task {
     Seq(
@@ -58,6 +62,20 @@ trait BinstallerModule extends ScalaModule:
     Seq.empty[String]
   }
 
+  /**
+   * Additional JVM arguments (such as tracked fixture paths) forwarded to forked test JVMs.
+   */
+  def testFixtureForkArgs: T[Seq[String]] = Task {
+    Seq.empty[String]
+  }
+
+  // Include `fixture.sig` alongside `.path` so Mill's value-based cache invalidation re-runs
+  // `testCached` when a tracked root fixture's contents change even though its path is unchanged.
+  protected def fixtureForkArgs(property: String, fixture: PathRef): Seq[String] = Seq(
+    s"-D$property=${fixture.path}",
+    s"-D$property.sig=${fixture.sig}"
+  )
+
   object test extends ScalaTests:
     def mvnDeps: T[Seq[mill.javalib.Dep]] = Task {
       Seq(Deps.utest)
@@ -68,7 +86,9 @@ trait BinstallerModule extends ScalaModule:
     }
 
     def forkArgs: T[Seq[String]] = Task {
-      super.forkArgs() ++ Seq(s"-Dbinstaller.repoRoot=${mill.api.BuildCtx.workspaceRoot}")
+      super.forkArgs() ++
+        Seq(s"-Dbinstaller.repoRoot=${mill.api.BuildCtx.workspaceRoot}") ++
+        testFixtureForkArgs()
     }
 
     def testForkGrouping: T[Seq[Seq[String]]] = Task {
@@ -86,6 +106,10 @@ object config extends BinstallerModule:
     Seq("binstaller.config.ConfigModuleTest")
   }
 
+  override def testFixtureForkArgs: T[Seq[String]] = Task {
+    fixtureForkArgs("binstaller.exampleConfig", exampleConfigFixture())
+  }
+
 object core extends BinstallerModule:
   def moduleDeps: Seq[JavaModule] = Seq(config)
   def mvnDeps: T[Seq[mill.javalib.Dep]] = Task {
@@ -96,6 +120,10 @@ object core extends BinstallerModule:
     Seq("binstaller.core.NetworkGuardTest")
   }
 
+  override def testFixtureForkArgs: T[Seq[String]] = Task {
+    fixtureForkArgs("binstaller.exampleConfig", exampleConfigFixture())
+  }
+
 object cli extends BinstallerModule:
   def moduleDeps: Seq[JavaModule] = Seq(core)
   def mvnDeps: T[Seq[mill.javalib.Dep]] = Task {
@@ -104,6 +132,10 @@ object cli extends BinstallerModule:
 
   override def isolatedTestClasses: T[Seq[String]] = Task {
     Seq("binstaller.cli.CliModuleTest")
+  }
+
+  override def testFixtureForkArgs: T[Seq[String]] = Task {
+    fixtureForkArgs("binstaller.exampleConfig", exampleConfigFixture())
   }
 
   /** Version printed by `--version`. The release workflow sets BINSTALLER_VERSION. */
@@ -133,6 +165,10 @@ object app extends BinstallerModule, NativeImageModule:
   def moduleDeps: Seq[JavaModule] = Seq(cli)
   def mainClass: T[Option[String]] = Task {
     Some("binstaller.app.Main")
+  }
+
+  override def testFixtureForkArgs: T[Seq[String]] = Task {
+    fixtureForkArgs("binstaller.installScript", installScriptFixture())
   }
 
   def nativeImageOptions: T[Seq[String]] = Task {

@@ -1213,6 +1213,57 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
           s"PAX record $label"
         )
 
+    test(
+      "archive fan-out duplicate target refuses overwriting a pre-created directory in staging"
+    ):
+      val tempRoot     = tempDirectory("core-archive-dup-existing-dir")
+      val installDir   = tempRoot.resolve("alpha")
+      val existingFile = installDir.resolve("bin/alpha")
+      Files.createDirectories(existingFile.getParent)
+      Files.writeString(existingFile, "existing")
+
+      // Both tar.gz and zip fan out "pkg/tool" to primary "bin/alpha" and duplicate "share/tool".
+      // Pre-creating "share/tool" via createDirectories must fail cleanly instead of silently
+      // deleting the empty directory via REPLACE_EXISTING.
+      val archiveCases = Vector(
+        (ArchiveType.TarGz, tarGzArchive(Vector("pkg/tool" -> "tool-bytes"))),
+        (ArchiveType.Zip, zipArchive(Vector("pkg/tool" -> "tool-bytes")))
+      )
+      archiveCases.foreach: (archiveType, payload) =>
+        val installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.success(payload),
+          InstallFileSystem.nio
+        )
+        val tool = archiveTool(
+          installDir,
+          archiveType,
+          files = Vector("pkg/tool" -> "bin/alpha"),
+          directories = Vector("pkg" -> "share")
+        ).copy(createDirectories = Vector("share/tool"))
+
+        val result = installer.installTool(tool)
+
+        assertArchiveExtractionFailed(result, "archive target path is an existing directory")
+        assert(Files.readString(existingFile) == "existing")
+        assert(!hasStagedInstall(tempRoot, "alpha"))
+
+      // Direct ArchiveExtractor.extractFile preserves the pre-created empty directory on disk.
+      val directStage = Files.createDirectory(tempRoot.resolve("direct-stage"))
+      val preDir      = Files.createDirectories(directStage.resolve("share/tool"))
+      val artifact    = tempRoot.resolve("fanout.tar.gz")
+      Files.write(artifact, tarGzArchive(Vector("pkg/tool" -> "tool-bytes")))
+      val archive = archiveTool(
+        installDir,
+        ArchiveType.TarGz,
+        files = Vector("pkg/tool" -> "bin/alpha"),
+        directories = Vector("pkg" -> "share")
+      ).download.archive.get
+
+      val directResult = ArchiveExtractor.extractFile(archive, artifact, directStage)
+
+      assert(directResult.left.exists(_.contains("archive target path is an existing directory")))
+      assert(Files.isDirectory(preDir, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+
   private def freshTarBudget(): ExtractedByteBudget =
     ExtractedByteBudget(ArchiveExtractionLimits(1024L, 4096L, 64, 10_000L))
 

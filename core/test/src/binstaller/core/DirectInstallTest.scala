@@ -524,25 +524,27 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val executor  = CommandExecutor.processWithTimeout(Duration.ofSeconds(1))
       val startedAt = System.nanoTime()
 
-      val result = executor.run(CommandSpec(
-        Vector(
-          "sh",
-          "-c",
-          "sleep 30 & child=$!; printf '%s\\n' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait"
-        ),
-        tempRoot,
-        Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
-      ))
-      val elapsed = Duration.ofNanos(System.nanoTime() - startedAt)
-      if !Files.exists(childFile) then
-        abort(
-          s"expected child.pid to be created before timeout (elapsed=${elapsed.toMillis}ms, result=$result)"
-        )
-      val childPid = Files.readString(childFile).trim.toLong
+      try
+        val result = executor.run(CommandSpec(
+          Vector(
+            "sh",
+            "-c",
+            "sleep 30 & child=$!; printf '%s\\n' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait"
+          ),
+          tempRoot,
+          CommandEnvironment.baseline
+        ))
+        val elapsed = Duration.ofNanos(System.nanoTime() - startedAt)
+        if !Files.exists(childFile) then
+          abort(
+            s"expected child.pid to be created before timeout (elapsed=${elapsed.toMillis}ms, result=$result)"
+          )
+        val childPid = Files.readString(childFile).trim.toLong
 
-      assert(result.left.exists(_.message.contains("timed out")))
-      assert(elapsed.compareTo(Duration.ofSeconds(10)) < 0)
-      assert(processIsDead(childPid))
+        assert(result.left.exists(_.message.contains("timed out")))
+        assert(elapsed.compareTo(Duration.ofSeconds(10)) < 0)
+        assert(processIsDead(childPid))
+      finally destroyRecordedPid(childFile)
 
     test("cancelling process execution propagates interruption and destroys descendants"):
       val tempRoot  = tempDirectory("core-process-cancel")
@@ -555,20 +557,22 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           "sleep 30 & child=$!; printf '%s\\n' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait"
         ),
         tempRoot,
-        Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
+        CommandEnvironment.baseline
       )
-      var cancelStartedAt = 0L
-      val cancelled       = unsupervised:
-        val running = forkCancellable(executor.run(spec))
-        assert(eventually(Duration.ofSeconds(5))(Files.exists(childFile)))
-        cancelStartedAt = System.nanoTime()
-        running.cancel()
-      val elapsed  = Duration.ofNanos(System.nanoTime() - cancelStartedAt)
-      val childPid = Files.readString(childFile).trim.toLong
+      try
+        var cancelStartedAt = 0L
+        val cancelled       = unsupervised:
+          val running = forkCancellable(executor.run(spec))
+          assert(eventually(Duration.ofSeconds(5))(Files.exists(childFile)))
+          cancelStartedAt = System.nanoTime()
+          running.cancel()
+        val elapsed  = Duration.ofNanos(System.nanoTime() - cancelStartedAt)
+        val childPid = Files.readString(childFile).trim.toLong
 
-      assert(cancelled.left.exists(_.isInstanceOf[InterruptedException]))
-      assert(elapsed.compareTo(Duration.ofSeconds(10)) < 0)
-      assert(processIsDead(childPid))
+        assert(cancelled.left.exists(_.isInstanceOf[InterruptedException]))
+        assert(elapsed.compareTo(Duration.ofSeconds(10)) < 0)
+        assert(processIsDead(childPid))
+      finally destroyRecordedPid(childFile)
 
     test("process command executor captures stdout and stderr on failure"):
       val tempRoot = tempDirectory("core-process-output")
@@ -577,7 +581,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val result = executor.run(CommandSpec(
         Vector("sh", "-c", "printf 'stdout-line\\n'; printf 'stderr-line\\n' >&2; exit 7"),
         tempRoot,
-        Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
+        CommandEnvironment.baseline
       ))
 
       result match
@@ -2054,10 +2058,70 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(!hasStagedInstall(appsDir2, "alpha"))
       assert(Files.readString(appsDir2.resolve("beta/bin/beta")) == "beta-bin")
 
-  private def eventually(timeout: Duration)(condition: => Boolean): Boolean =
-    val deadline = System.nanoTime() + timeout.toNanos
-    while !condition && System.nanoTime() < deadline do Thread.sleep(10L)
-    condition
+    test(
+      "StagedReplacement.restoreBackup moves partial installDir to corrupt aside, restores backup, and cleans aside"
+    ):
+      val tempRoot    = tempDirectory("core-restore-corrupt-aside")
+      val installDir  = tempRoot.resolve("alpha")
+      val partialFile = installDir.resolve("bin/alpha")
+      Files.createDirectories(partialFile.getParent)
+      Files.writeString(partialFile, "partial-corrupt")
 
-  private def processIsDead(pid: Long): Boolean = eventually(Duration.ofSeconds(2)):
-    ProcessHandle.of(pid).map(handle => !handle.isAlive).orElse(true)
+      val backupDir  = tempRoot.resolve(".alpha.backup-existing")
+      val backupFile = backupDir.resolve("bin/alpha")
+      Files.createDirectories(backupFile.getParent)
+      Files.writeString(backupFile, "previous-good")
+
+      val warnings    = Vector.newBuilder[String]
+      val replacement = StagedReplacement(warning => warnings += warning)
+
+      val restoreError = replacement.restoreBackup(installDir, Some(backupDir))
+
+      assert(restoreError.isEmpty)
+      assert(Files.readString(installDir.resolve("bin/alpha")) == "previous-good")
+      assert(!Files.exists(backupDir, LinkOption.NOFOLLOW_LINKS))
+      val remainingCorrupt = Using.resource(Files.list(tempRoot)): stream =>
+        stream.iterator().asScala
+          .filter(_.getFileName.toString.startsWith(".alpha.corrupt-"))
+          .toVector
+      assert(remainingCorrupt.isEmpty)
+      assert(warnings.result().isEmpty)
+
+      // Missing or absent backup is a no-op that leaves installDir intact.
+      assert(replacement.restoreBackup(installDir, None).isEmpty)
+      assert(replacement.restoreBackup(installDir, Some(tempRoot.resolve("no-backup"))).isEmpty)
+      assert(Files.readString(installDir.resolve("bin/alpha")) == "previous-good")
+
+    test(
+      "StagedReplacement.restoreBackup returns diagnostic without losing backup or corrupt aside on rollback failure"
+    ):
+      val tempRoot  = tempDirectory("core-restore-rollback-failure")
+      val backupDir = tempRoot.resolve("backup-root")
+      val goodFile  = backupDir.resolve("bin/alpha")
+      Files.createDirectories(goodFile.getParent)
+      Files.writeString(goodFile, "previous-good")
+
+      // Placing installDir inside backupDir lets moveToFreshSibling move installDir to a
+      // .corrupt-* sibling while making the subsequent move of backupDir into its own descendant
+      // fail deterministically on POSIX regardless of user privileges.
+      val nestedParent = Files.createDirectories(backupDir.resolve("nested"))
+      val installDir   = nestedParent.resolve("alpha")
+      val partialFile  = installDir.resolve("bin/alpha")
+      Files.createDirectories(partialFile.getParent)
+      Files.writeString(partialFile, "partial-corrupt")
+
+      val warnings    = Vector.newBuilder[String]
+      val replacement = StagedReplacement(warning => warnings += warning)
+
+      val restoreError = replacement.restoreBackup(installDir, Some(backupDir))
+
+      assert(restoreError.exists(_.nonEmpty))
+      assert(Files.readString(backupDir.resolve("bin/alpha")) == "previous-good")
+      assert(!Files.exists(installDir, LinkOption.NOFOLLOW_LINKS))
+      val corruptAsides = Using.resource(Files.list(nestedParent)): stream =>
+        stream.iterator().asScala
+          .filter(_.getFileName.toString.startsWith(".alpha.corrupt-"))
+          .toVector
+      assert(corruptAsides.size == 1)
+      assert(Files.readString(corruptAsides.head.resolve("bin/alpha")) == "partial-corrupt")
+      assert(warnings.result().isEmpty)

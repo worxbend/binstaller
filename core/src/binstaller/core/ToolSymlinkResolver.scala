@@ -17,9 +17,9 @@ private[core] final class ToolSymlinkResolver(
     installDir: String,
     targets: InstallTargetPaths
 ):
-  private val installRoot    = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
-  private val collisionIndex = installRoot.map(SymlinkPaths.collisionIndex(_, targets))
-  private val seenLinks      = DisjointPathTracker[String]()
+  private val installRoot         = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
+  private lazy val collisionIndex = installRoot.map(SymlinkPaths.collisionIndex(_, targets))
+  private val seenLinks           = DisjointPathTracker[String]()
 
   def resolveAll(symlinks: Vector[SymlinkSpec]): ResolvedValue[Vector[ResolvedSymlink]] =
     val resolved = symlinks.zipWithIndex.map: (symlink, index) =>

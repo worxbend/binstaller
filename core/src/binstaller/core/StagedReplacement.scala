@@ -82,7 +82,7 @@ private[core] final class StagedReplacement(onWarning: String => Unit):
   private def resetAge(moved: Path): Unit = if !Files.isSymbolicLink(moved) then
     val _ = Try(Files.setLastModifiedTime(moved, FileTime.from(Instant.now())))
 
-  private def restoreBackup(
+  private[core] def restoreBackup(
       installDir: Path,
       backupDir: Option[Path]
   ): Option[String] = backupDir.filter(Files.exists(_, LinkOption.NOFOLLOW_LINKS)) match

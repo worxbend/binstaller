@@ -97,7 +97,7 @@ object BinaryInstallerService:
     val validHttpTextClient =
       Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
     val validResolutionOptions =
-      Objects.requireNonNull(resolutionOptions, "resolutionOptions must not be null")
+      PlanResolver.requireValidOptions(resolutionOptions, "resolutionOptions")
     resolving(
       validHttpTextClient,
       DirectBinaryInstaller.default,
@@ -141,7 +141,7 @@ object BinaryInstallerService:
       profileSource: ProfileSource = ProfileSource.yamlFile
   ): BinaryInstaller = ResolvingBinaryInstallerService(
     Objects.requireNonNull(httpTextClient, "httpTextClient must not be null"),
-    Objects.requireNonNull(resolutionOptions, "resolutionOptions must not be null"),
+    PlanResolver.requireValidOptions(resolutionOptions, "resolutionOptions"),
     Objects.requireNonNull(installer, "installer must not be null"),
     Objects.requireNonNull(stateStore, "stateStore must not be null"),
     Objects.requireNonNull(metadataClient, "metadataClient must not be null"),

@@ -16,7 +16,7 @@ private[core] object CommandFailureDetails:
       output: CommandOutput
   ): String =
     val safeContext = if context == null then "command" else context
-    val safeInput   = if spec == null || spec.input == null then CommandInput.Empty else spec.input
+    val safeInput   = CommandInput.forSpec(spec)
     val command     = renderArgv(if spec == null then null else spec.argv, safeInput)
     val cwd         =
       if spec == null || spec.cwd == null then "<null>"
@@ -43,13 +43,10 @@ private[core] object CommandFailureDetails:
   private def renderEnv(env: Map[String, String], input: CommandInput): Vector[String] =
     if env == null || env.isEmpty then Vector("  env: <empty>")
     else
-      val rendered = env.toVector
-        .sortBy((name, _) => Option(name).getOrElse(""))
-        .map: (name, value) =>
-          val safeName =
-            if name == null then "<null>" else RenderSafety.terminalLine(input.redact(name))
-          s"$safeName=${RenderSafety.envValue(name, input.redact(value))}"
-        .mkString(", ")
+      val rendered = RenderSafety.formatSortedEntries(env): (name, value) =>
+        val safeName =
+          if name == null then "<null>" else RenderSafety.terminalLine(input.redact(name))
+        s"$safeName=${RenderSafety.envValue(name, input.redact(value))}"
       Vector(s"  env: $rendered")
 
   private def renderOutputTail(label: String, text: String): Vector[String] =

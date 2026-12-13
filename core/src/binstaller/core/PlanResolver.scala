@@ -47,26 +47,28 @@ object PlanResolver:
     val validOptions    = requireValidOptions(options)
     val validHttpClient = Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
     val validSelection  = requireValidSelection(selection)
-    ToolSelector.select(validProfile.spec.plan, validOptions.hostPlatform, validSelection).flatMap:
-      selected =>
-        val selectedIndexes = selected.map(_.manifestIndex).toSet
-        val bystanders      = ToolSelector.hostEntries(
-          validProfile.spec.plan,
-          validOptions.hostPlatform
-        ).filterNot(indexed => selectedIndexes(indexed.manifestIndex))
+    ToolSelector
+      .partitionForHost(validProfile.spec.plan, validOptions.hostPlatform, validSelection)
+      .flatMap: (selected, bystanders) =>
         validated(
           ResolutionBuilder(validProfile, validOptions, validHttpClient)
             .resolve(selected, bystanders)
         )
 
-  private def requireValidOptions(options: ResolutionOptions): ResolutionOptions =
-    val valid = Objects.requireNonNull(options, "options must not be null")
-    val _     = Objects.requireNonNull(
+  private[core] def requireValidOptions(
+      options: ResolutionOptions,
+      label: String = "options"
+  ): ResolutionOptions =
+    val valid = Objects.requireNonNull(options, s"$label must not be null")
+    val vars  = Objects.requireNonNull(
       valid.runtimeVariables,
-      "options.runtimeVariables must not be null"
+      s"$label.runtimeVariables must not be null"
     )
-    val _ = Objects.requireNonNull(valid.redactions, "options.redactions must not be null")
-    val _ = Objects.requireNonNull(valid.hostPlatform, "options.hostPlatform must not be null")
+    vars.foreach: (key, value) =>
+      val _ = Objects.requireNonNull(key, s"$label.runtimeVariables must not contain null keys")
+      val _ = Objects.requireNonNull(value, s"$label.runtimeVariables must not contain null values")
+    val _ = Objects.requireNonNull(valid.redactions, s"$label.redactions must not be null")
+    val _ = Objects.requireNonNull(valid.hostPlatform, s"$label.hostPlatform must not be null")
     valid
 
   private[core] def requireValidSelection(

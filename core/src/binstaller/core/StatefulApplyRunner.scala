@@ -1,6 +1,9 @@
 package binstaller.core
 
+import binstaller.config.ToolName
+
 import java.nio.file.Path
+import scala.collection.mutable
 
 private[core] object StatefulApplyRunner:
 
@@ -58,12 +61,12 @@ private[core] object StatefulApplyRunner:
       // State files are intentionally CWD-local filenames only; this prevents a profile or CLI
       // option from writing outside the working directory or targeting an install path, and
       // NioApplyStateStore.load enforces `followLinks = false` so symlinks are rejected on read.
-      path  <- StatePathResolver.resolve(rawPath, stateStore.cwd)
+      path  <- StatePathResolver.resolveInStore(rawPath, stateStore)
       state <- resetState match
         case ResetState.Enabled => Right(
             ApplyState.empty(prepared.profileName, prepared.manifestFingerprint)
           )
-        case ResetState.Disabled => stateStore.load(path).flatMap:
+        case ResetState.Disabled => ApplyStateStoreOps.load(stateStore, path).flatMap:
             case None => Right(ApplyState.empty(prepared.profileName, prepared.manifestFingerprint))
             case Some(state) => validateState(path, state, prepared)
     yield path -> state
@@ -115,7 +118,8 @@ private[core] object StatefulApplyRunner:
       session: StatefulRunSession,
       safeStatePath: String
   ) extends ApplyLifecycleHooks:
-    private var currentState = session.initialState
+    private val (initialToolsByName, toolState) = MutableToolState.from(session.initialState)
+    private val appsDir: Path                   = Path.of(session.prepared.plan.policy.appsDir)
 
     private var persistenceState: PersistenceState =
       if session.options.resetState == ResetState.Enabled then PersistenceState.Dirty
@@ -127,12 +131,11 @@ private[core] object StatefulApplyRunner:
         tool: ResolvedTool,
         fileSystem: InstallPathProbe & InstalledMetadataPort
     ): Option[String] =
-      if completedAndPresent(session.initialState, tool, fileSystem, session.options.lockedApply)
-      then Some("already completed in state")
+      if completedAndPresent(tool, fileSystem) then Some("already completed in state")
       else None
 
     override def onVerifiedSkip(tool: ResolvedTool): Unit =
-      val existing         = currentState.tools.find(_.name == tool.name)
+      val existing         = toolState.find(tool.name)
       val alreadyCompleted = existing.exists: saved =>
         saved.status == ApplyStateToolStatus.Completed &&
           saved.installDir.contains(tool.installDir) &&
@@ -142,10 +145,7 @@ private[core] object StatefulApplyRunner:
           .flatMap(_.download)
           .filter(_.initialUrl == tool.download.url)
           .orElse(Some(UrlProvenance.direct(tool.download.url)))
-        currentState = updateState(
-          currentState,
-          TerminalToolResult.Completed(tool.name, tool.installDir, download)
-        )
+        toolState.update(TerminalToolResult.Completed(tool.name, tool.installDir, download))
         if persistenceState == PersistenceState.Clean then
           persistenceState = PersistenceState.Dirty
 
@@ -158,8 +158,8 @@ private[core] object StatefulApplyRunner:
         InstallerPhase.SavingState,
         _
       ))
-      currentState = updateState(currentState, terminal)
-      session.stateStore.save(session.path, currentState) match
+      toolState.update(terminal)
+      ApplyStateStoreOps.save(session.stateStore, session.path, toolState.snapshot()) match
         case Right(()) =>
           if persistenceState != PersistenceState.Failed then
             persistenceState = PersistenceState.Clean
@@ -172,34 +172,40 @@ private[core] object StatefulApplyRunner:
     // already installed (including after an earlier tool failed under continueOnError) unless a
     // prior state-store save already failed.
     override def finish(): Option[ApplyStateError] = persistenceState match
-      case PersistenceState.Dirty =>
-        session.stateStore.save(session.path, currentState).left.toOption
+      case PersistenceState.Dirty => ApplyStateStoreOps.save(
+          session.stateStore,
+          session.path,
+          toolState.snapshot()
+        ).left.toOption
       case PersistenceState.Clean | PersistenceState.Failed => None
 
-  /**
-   * Whether a tool recorded as completed is still actually installed.
-   *
-   * This is a business rule — "may apply skip this tool?" — so it asks the injected filesystem
-   * ports rather than `java.nio.file.Files` directly.
-   */
-  private def completedAndPresent(
-      state: ApplyState,
-      tool: ResolvedTool,
-      fileSystem: InstallPathProbe & InstalledMetadataPort,
-      lockedApply: LockedApplyMode
-  ): Boolean = state.tools
-    .find(_.name == tool.name)
-    .exists: saved =>
-      val metadataVerification =
-        if requiresVerifiedMetadata(tool, lockedApply) then
-          InstalledToolProbe.MetadataVerification.Required
-        else InstalledToolProbe.MetadataVerification.IfPresent
-      saved.status == ApplyStateToolStatus.Completed &&
-      saved.installDir.contains(tool.installDir) &&
-      // The manifest fingerprint does not move when a version resolver starts returning a new
-      // release, but the resolved URL does. A row without a recorded download keeps skipping.
-      saved.download.forall(_.initialUrl == tool.download.url) &&
-      InstalledToolProbe.isStatefulInstallPresent(tool, fileSystem, metadataVerification)
+    /**
+     * Whether a tool recorded as completed is still actually installed.
+     *
+     * This is a business rule — "may apply skip this tool?" — so it asks the injected filesystem
+     * ports rather than `java.nio.file.Files` directly.
+     */
+    private def completedAndPresent(
+        tool: ResolvedTool,
+        fileSystem: InstallPathProbe & InstalledMetadataPort
+    ): Boolean = initialToolsByName
+      .get(tool.name)
+      .exists: saved =>
+        val metadataVerification =
+          if requiresVerifiedMetadata(tool, session.options.lockedApply) then
+            InstalledToolProbe.MetadataVerification.Required
+          else InstalledToolProbe.MetadataVerification.IfPresent
+        saved.status == ApplyStateToolStatus.Completed &&
+        saved.installDir.contains(tool.installDir) &&
+        // The manifest fingerprint does not move when a version resolver starts returning a new
+        // release, but the resolved URL does. A row without a recorded download keeps skipping.
+        saved.download.forall(_.initialUrl == tool.download.url) &&
+        InstalledToolProbe.isStatefulInstallPresent(
+          tool,
+          fileSystem,
+          metadataVerification,
+          appsDir = Some(appsDir)
+        )
 
   private def requiresVerifiedMetadata(
       tool: ResolvedTool,
@@ -209,18 +215,54 @@ private[core] object StatefulApplyRunner:
       case ResolvedChecksumSource.Locked(_) | _: ResolvedChecksumSource.Discovered => true
       case ResolvedChecksumSource.Configured                                       => false)
 
-  private def updateState(state: ApplyState, result: TerminalToolResult): ApplyState =
-    val updatedTool = result match
-      case TerminalToolResult.Completed(toolName, installDir, download) => ApplyStateTool(
-          toolName,
-          ApplyStateToolStatus.Completed,
-          Some(installDir),
-          None,
-          download.map(_.withoutRedirectQueries)
-        )
-      case TerminalToolResult.Failed(toolName, message) =>
-        ApplyStateTool(toolName, ApplyStateToolStatus.Failed, None, Some(message))
-    state.copy(tools = replaceTool(state.tools, updatedTool))
+  private final class MutableToolState private (
+      baseState: ApplyState,
+      distinctTools: Option[mutable.LinkedHashMap[ToolName, ApplyStateTool]],
+      private var fallbackTools: Vector[ApplyStateTool]
+  ):
+
+    def find(name: ToolName): Option[ApplyStateTool] = distinctTools match
+      case Some(map) => map.get(name)
+      case None      => fallbackTools.find(_.name == name)
+
+    def update(result: TerminalToolResult): Unit =
+      val updated = toApplyStateTool(result)
+      distinctTools match
+        case Some(map) =>
+          val _ = map.remove(updated.name)
+          map.update(updated.name, updated)
+        case None => fallbackTools = replaceTool(fallbackTools, updated)
+
+    def snapshot(): ApplyState =
+      val tools = distinctTools match
+        case Some(map) => map.valuesIterator.toVector
+        case None      => fallbackTools
+      baseState.copy(tools = tools)
+
+  private object MutableToolState:
+
+    def from(initialState: ApplyState): (Map[ToolName, ApplyStateTool], MutableToolState) =
+      val ordered       = mutable.LinkedHashMap.empty[ToolName, ApplyStateTool]
+      var hasDuplicates = false
+      initialState.tools.foreach: tool =>
+        if ordered.contains(tool.name) then hasDuplicates = true
+        else ordered.update(tool.name, tool)
+      val initialByName = ordered.toMap
+      val state         =
+        if hasDuplicates then MutableToolState(initialState, None, initialState.tools)
+        else MutableToolState(initialState, Some(ordered), Vector.empty)
+      initialByName -> state
+
+  private def toApplyStateTool(result: TerminalToolResult): ApplyStateTool = result match
+    case TerminalToolResult.Completed(toolName, installDir, download) => ApplyStateTool(
+        toolName,
+        ApplyStateToolStatus.Completed,
+        Some(installDir),
+        None,
+        download.map(_.withoutRedirectQueries)
+      )
+    case TerminalToolResult.Failed(toolName, message) =>
+      ApplyStateTool(toolName, ApplyStateToolStatus.Failed, None, Some(message))
 
   private def replaceTool(
       tools: Vector[ApplyStateTool],

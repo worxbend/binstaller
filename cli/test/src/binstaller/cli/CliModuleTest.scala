@@ -2686,6 +2686,227 @@ object CliModuleTest extends TestSuite:
         val _ = Thread.interrupted()
 
     test(
+      "TerminalSudoCredentialProvider.requestSudoPassword handles console, /dev/tty echo toggle, unavailable tty, and echo failure"
+    ):
+      val request = SudoCredentialRequest(
+        toolName = ToolName.trusted("neovim"),
+        destinationPath = "/usr/local/bin/nvim",
+        targetPath = "/opt/apps/neovim/bin/nvim",
+        operation = "sudo ln -sfn \u001b[31m/opt/nvim\n/usr/local/bin/nvim"
+      )
+      val expectedOperationLine =
+        "sudo password required for sudo ln -sfn ?[31m/opt/nvim /usr/local/bin/nvim"
+
+      // 1) Console path: scrubs operation, passes prompt, zeroes char buffer, and bypasses /dev/tty.
+      val consoleErr   = StringWriter()
+      val consoleChars = "console-pass".toCharArray
+      var seenPrompt   = Option.empty[String]
+      val consoleIo    = new TerminalSudoIO:
+        override def consolePasswordReader(): Option[String => Array[Char]] = Some: prompt =>
+          seenPrompt = Some(prompt)
+          consoleChars
+        override def isDevTtyAvailable: Boolean =
+          throw java.lang.AssertionError("console path must not probe /dev/tty")
+        override def openDevTtyInput(): java.io.InputStream =
+          throw java.lang.AssertionError("console path must not open /dev/tty input")
+        override def openDevTtyOutput(): java.io.OutputStream =
+          throw java.lang.AssertionError("console path must not open /dev/tty output")
+        override def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+          throw java.lang.AssertionError(s"console path must not toggle /dev/tty echo ($enabled)")
+
+      val consoleProvider: SudoCredentialProvider =
+        TerminalSudoCredentialProvider(PrintWriter(consoleErr, true), consoleIo)
+      val consoleResult = consoleProvider.requestSudoPassword(request)
+      assert(consoleResult.isRight)
+      consoleResult.foreach(_.close())
+      assert(consoleChars.forall(_ == '\u0000'))
+      assert(seenPrompt.contains("sudo password: "))
+      assert(!consoleErr.toString.contains("\u001b["))
+      assert(consoleErr.toString.contains(expectedOperationLine))
+
+      val eofConsoleIo = new TerminalSudoIO:
+        override def consolePasswordReader(): Option[String => Array[Char]] = Some(_ => null)
+        override def isDevTtyAvailable: Boolean                             = false
+        override def openDevTtyInput(): java.io.InputStream                 =
+          throw java.lang.AssertionError("unexpected openDevTtyInput")
+        override def openDevTtyOutput(): java.io.OutputStream =
+          throw java.lang.AssertionError("unexpected openDevTtyOutput")
+        override def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+          throw java.lang.AssertionError(s"unexpected setDevTtyEcho($enabled)")
+
+      val eofProvider: SudoCredentialProvider =
+        TerminalSudoCredentialProvider(PrintWriter(StringWriter(), true), eofConsoleIo)
+      assert(eofProvider.requestSudoPassword(request) == Left(SudoCredentialError.Canceled))
+
+      // 2) /dev/tty echo-toggle path: disables echo, prompts on tty, restores echo, closes streams.
+      val ttyErr       = StringWriter()
+      val ttyInClosed  = java.util.concurrent.atomic.AtomicBoolean(false)
+      val ttyOutClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+      val ttyOutBuffer = ByteArrayOutputStream()
+      var ttyEchoCalls = Vector.empty[Boolean]
+      val ttyIo        = new TerminalSudoIO:
+        override def consolePasswordReader(): Option[String => Array[Char]] = None
+        override def isDevTtyAvailable: Boolean                             = true
+        override def openDevTtyInput(): java.io.InputStream                 =
+          new ByteArrayInputStream("tty-secret\n".getBytes(StandardCharsets.UTF_8)):
+            override def close(): Unit =
+              ttyInClosed.set(true)
+              super.close()
+        override def openDevTtyOutput(): java.io.OutputStream = new java.io.OutputStream:
+          override def write(b: Int): Unit                             = ttyOutBuffer.write(b)
+          override def write(b: Array[Byte], off: Int, len: Int): Unit =
+            ttyOutBuffer.write(b, off, len)
+          override def close(): Unit =
+            ttyOutClosed.set(true)
+            ttyOutBuffer.close()
+        override def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+          ttyEchoCalls = ttyEchoCalls :+ enabled
+          Right(())
+
+      val ttyProvider: SudoCredentialProvider =
+        TerminalSudoCredentialProvider(PrintWriter(ttyErr, true), ttyIo)
+      val ttyResult = ttyProvider.requestSudoPassword(request)
+      val ttyPrompt = ttyOutBuffer.toString(StandardCharsets.UTF_8)
+      assert(ttyResult.isRight)
+      ttyResult.foreach(_.close())
+      assert(ttyEchoCalls == Vector(false, true))
+      assert(ttyErr.toString.isEmpty)
+      assert(!ttyPrompt.contains("\u001b["))
+      assert(ttyPrompt.contains(s"$expectedOperationLine\n"))
+      assert(ttyPrompt.endsWith("sudo password: \n"))
+      assert(ttyInClosed.get())
+      assert(ttyOutClosed.get())
+
+      // 3) Unavailable /dev/tty path: fails cleanly without opening streams or toggling echo.
+      val unavailableIo = new TerminalSudoIO:
+        override def consolePasswordReader(): Option[String => Array[Char]] = None
+        override def isDevTtyAvailable: Boolean                             = false
+        override def openDevTtyInput(): java.io.InputStream                 =
+          throw java.lang.AssertionError("unavailable tty must not open input")
+        override def openDevTtyOutput(): java.io.OutputStream =
+          throw java.lang.AssertionError("unavailable tty must not open output")
+        override def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+          throw java.lang.AssertionError(s"unavailable tty must not toggle echo ($enabled)")
+
+      val unavailableProvider: SudoCredentialProvider =
+        TerminalSudoCredentialProvider(PrintWriter(StringWriter(), true), unavailableIo)
+      assert(
+        unavailableProvider.requestSudoPassword(request) ==
+          Left(SudoCredentialError.Unavailable(
+            "sudo credentials required, but no interactive terminal is available"
+          ))
+      )
+
+      // 4) Echo disable failure path: reports reason, skips prompt/read, does not re-enable echo,
+      //    and still closes both tty streams.
+      val echoFailInClosed  = java.util.concurrent.atomic.AtomicBoolean(false)
+      val echoFailOutClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+      val echoFailReadTried = java.util.concurrent.atomic.AtomicBoolean(false)
+      val echoFailOutBuf    = ByteArrayOutputStream()
+      var echoFailCalls     = Vector.empty[Boolean]
+      val echoFailIo        = new TerminalSudoIO:
+        override def consolePasswordReader(): Option[String => Array[Char]] = None
+        override def isDevTtyAvailable: Boolean                             = true
+        override def openDevTtyInput(): java.io.InputStream = new java.io.InputStream:
+          override def read(): Int =
+            echoFailReadTried.set(true)
+            -1
+          override def close(): Unit = echoFailInClosed.set(true)
+        override def openDevTtyOutput(): java.io.OutputStream = new java.io.OutputStream:
+          override def write(b: Int): Unit                             = echoFailOutBuf.write(b)
+          override def write(b: Array[Byte], off: Int, len: Int): Unit =
+            echoFailOutBuf.write(b, off, len)
+          override def close(): Unit = echoFailOutClosed.set(true)
+        override def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
+          echoFailCalls = echoFailCalls :+ enabled
+          Left("stty -echo exited with status 1")
+
+      val echoFailProvider: SudoCredentialProvider =
+        TerminalSudoCredentialProvider(PrintWriter(StringWriter(), true), echoFailIo)
+      val echoFailResult = echoFailProvider.requestSudoPassword(request)
+      assert(echoFailResult match
+        case Left(SudoCredentialError.Unavailable(msg)) =>
+          msg.contains("terminal password input is unavailable") &&
+          msg.contains("stty -echo exited with status 1")
+        case _ => false)
+      assert(echoFailCalls == Vector(false))
+      assert(!echoFailReadTried.get())
+      assert(echoFailOutBuf.size() == 0)
+      assert(echoFailInClosed.get())
+      assert(echoFailOutClosed.get())
+
+    test(
+      "readPasswordFromStream enforces exact maxPasswordBytes boundary, drains overflow through newline, and replaces malformed UTF-8"
+    ):
+      assert(TerminalSudoCredentialProvider.maxPasswordBytes == 4096)
+
+      // Exact 4096-byte password is accepted.
+      val exactBytes =
+        Array.fill[Byte](TerminalSudoCredentialProvider.maxPasswordBytes)('a'.toByte) :+ '\n'.toByte
+      val exactOut    = ByteArrayOutputStream()
+      val exactResult = TerminalSudoCredentialProvider.readPasswordFromStream(
+        "sudo symlink",
+        ByteArrayInputStream(exactBytes),
+        exactOut
+      )
+      assert(exactResult.isRight)
+      exactResult.foreach(_.close())
+      assert(exactOut.toString(StandardCharsets.UTF_8).endsWith("sudo password: \n"))
+
+      // Exact 4097-byte password is rejected as exceeding the supported length.
+      val oneOverBytes =
+        Array.fill[Byte](TerminalSudoCredentialProvider.maxPasswordBytes + 1)('a'.toByte) :+
+          '\n'.toByte
+      val oneOverOut    = ByteArrayOutputStream()
+      val oneOverResult = TerminalSudoCredentialProvider.readPasswordFromStream(
+        "sudo symlink",
+        ByteArrayInputStream(oneOverBytes),
+        oneOverOut
+      )
+      assert(oneOverResult match
+        case Left(SudoCredentialError.Unavailable(msg)) =>
+          msg.contains("exceeds the supported length")
+        case _ => false)
+      assert(oneOverOut.toString(StandardCharsets.UTF_8).endsWith("sudo password: \n"))
+
+      // Overflow drains through the terminating newline while leaving a trailing second line unread.
+      val overflowLine =
+        Array.fill[Byte](TerminalSudoCredentialProvider.maxPasswordBytes + 1)('b'.toByte) ++
+          "overflow-tail\n".getBytes(StandardCharsets.UTF_8)
+      val trailingLine = "next-shell-command\n"
+      val drainInput   =
+        ByteArrayInputStream(overflowLine ++ trailingLine.getBytes(StandardCharsets.UTF_8))
+      val drainOut    = ByteArrayOutputStream()
+      val drainResult = TerminalSudoCredentialProvider.readPasswordFromStream(
+        "sudo symlink",
+        drainInput,
+        drainOut
+      )
+      assert(drainResult match
+        case Left(SudoCredentialError.Unavailable(msg)) =>
+          msg.contains("exceeds the supported length")
+        case _ => false)
+      assert(String(drainInput.readAllBytes(), StandardCharsets.UTF_8) == trailingLine)
+
+      // Malformed UTF-8 bytes decode via CodingErrorAction.REPLACE without throwing.
+      val malformedUtf8 = Array[Byte](
+        0x80.toByte,
+        0xff.toByte,
+        0xc3.toByte,
+        0x28.toByte,
+        '\n'.toByte
+      )
+      val malformedOut    = ByteArrayOutputStream()
+      val malformedResult = TerminalSudoCredentialProvider.readPasswordFromStream(
+        "sudo symlink",
+        ByteArrayInputStream(malformedUtf8),
+        malformedOut
+      )
+      assert(malformedResult.isRight)
+      malformedResult.foreach(_.close())
+      assert(malformedOut.toString(StandardCharsets.UTF_8).endsWith("sudo password: \n"))
+
+    test(
       "fail-fast cancellation under sudo barrier retires cancelled ANSI progress rows before sudo prompt"
     ):
       val tempRoot = tempDirectory("cli-sudo-barrier-cancel-retire")
@@ -2999,12 +3220,19 @@ object CliModuleTest extends TestSuite:
        |$planBlock
        |""".stripMargin
 
-  private def findRepoFile(name: String): Path = repoRootCandidates
-    .map(_.resolve(name))
-    .find(Files.isRegularFile(_))
-    .getOrElse(
-      throw java.lang.AssertionError(s"could not find $name from ${Path.of("").toAbsolutePath}")
-    )
+  private def findExampleConfig(): Path =
+    val directCandidate = sys.props
+      .get("binstaller.exampleConfig")
+      .filter(_.nonEmpty)
+      .iterator
+      .map(Path.of(_).toAbsolutePath)
+    (directCandidate ++ repoRootCandidates.map(_.resolve("config.example.yaml")))
+      .find(Files.isRegularFile(_))
+      .getOrElse(
+        throw java.lang.AssertionError(
+          s"could not find config.example.yaml from ${Path.of("").toAbsolutePath}"
+        )
+      )
 
   private def repoRootCandidates: Iterator[Path] =
     sys.props.get("binstaller.repoRoot").iterator.map(Path.of(_).toAbsolutePath) ++
@@ -3012,7 +3240,7 @@ object CliModuleTest extends TestSuite:
 
   private val ToolHeading = """^\d+\. (\S+)$""".r
 
-  private val configExamplePath: Path = findRepoFile("config.example.yaml")
+  private val configExamplePath: Path = findExampleConfig()
 
   private val exampleResolutionOptions: ResolutionOptions = ResolutionOptions(
     Map("HOME" -> "/home/test"),

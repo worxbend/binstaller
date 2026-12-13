@@ -32,21 +32,15 @@ final case class ResolutionOptions(
   override def toString: String =
     val effectiveRedactions =
       if redactions == null then SensitiveValueRedactions.empty else redactions
-    val safeVars =
-      if runtimeVariables == null then "null"
-      else
-        runtimeVariables.toVector
-          .sortBy((name, _) => Option(name).getOrElse(""))
-          .map: (name, value) =>
-            val safeName =
-              if name == null then "<null>"
-              else RenderSafety.terminalLine(name, effectiveRedactions)
-            val rendered =
-              if name == null || SensitiveValueRedactions.isSensitiveName(name) then
-                RenderSafety.redactedPlaceholder
-              else RenderSafety.terminalLine(value, effectiveRedactions)
-            s"$safeName -> $rendered"
-          .mkString("Map(", ", ", ")")
+    val safeVars = RenderSafety.formatSortedMap(runtimeVariables): (name, value) =>
+      val safeName =
+        if name == null then "<null>"
+        else RenderSafety.terminalLine(name, effectiveRedactions)
+      val rendered =
+        if name == null || SensitiveValueRedactions.isSensitiveName(name) then
+          RenderSafety.redactedPlaceholder
+        else RenderSafety.terminalLine(value, effectiveRedactions)
+      s"$safeName -> $rendered"
     val safeHostPlatform =
       if hostPlatform == null then "null"
       else RenderSafety.terminalLine(hostPlatform.toString, effectiveRedactions)

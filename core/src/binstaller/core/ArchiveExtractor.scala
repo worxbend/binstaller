@@ -8,6 +8,7 @@ import java.io.BufferedInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
@@ -224,4 +225,6 @@ private[core] object ArchiveExtractor:
       run.checkDeadline()
       run.budget.writeCopy(bytes)
       run.ensureParent(target)
+      if Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) then
+        throw IllegalArgumentException(s"archive target path is an existing directory: $target")
       val _ = Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)

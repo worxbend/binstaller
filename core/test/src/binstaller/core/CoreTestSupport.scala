@@ -11,7 +11,9 @@ import utest.*
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Duration
 import scala.jdk.CollectionConverters.*
+import scala.util.Try
 import scala.util.Using
 
 private[core] trait CoreTestSupport
@@ -86,10 +88,15 @@ private[core] trait CoreTestSupport
     if index >= 0 then index
     else abort(s"event not found in ${events.mkString(", ")}")
 
-  protected def exampleConfigPath: Path = repoRootCandidates
-    .map(_.resolve("config.example.yaml"))
-    .find(Files.exists(_))
-    .getOrElse(abort("could not locate config.example.yaml"))
+  protected def exampleConfigPath: Path =
+    val directCandidate = sys.props
+      .get("binstaller.exampleConfig")
+      .filter(_.nonEmpty)
+      .iterator
+      .map(Path.of(_).toAbsolutePath)
+    (directCandidate ++ repoRootCandidates.map(_.resolve("config.example.yaml")))
+      .find(Files.exists(_))
+      .getOrElse(abort("could not locate config.example.yaml"))
 
   protected def repoRootCandidates: Iterator[Path] =
     sys.props.get("binstaller.repoRoot").iterator.map(Path.of(_).toAbsolutePath) ++
@@ -211,6 +218,24 @@ private[core] trait CoreTestSupport
       stream.iterator().asScala
         .filter(_.getFileName.toString.startsWith(s".${installDir.getFileName}.backup-"))
         .toVector
+
+  protected def eventually(timeout: Duration)(condition: => Boolean): Boolean =
+    val deadline = System.nanoTime() + timeout.toNanos
+    while !condition && System.nanoTime() < deadline do Thread.sleep(10L)
+    condition
+
+  protected def processIsDead(pid: Long): Boolean = eventually(Duration.ofSeconds(2)):
+    ProcessHandle.of(pid).map(handle => !handle.isAlive).orElse(true)
+
+  protected def destroyRecordedPid(pidFile: Path): Unit =
+    val _ = Try:
+      if Files.exists(pidFile) then
+        Files.readString(pidFile).trim.toLongOption.filter(_ > 0L).foreach: pid =>
+          ProcessHandle.of(pid).ifPresent: handle =>
+            Using.resource(handle.descendants()): stream =>
+              stream.iterator().asScala.foreach: descendant =>
+                val _ = descendant.destroyForcibly()
+            val _ = handle.destroyForcibly()
 
 /**
  * Per-suite temp directory tracker so concurrently running suites only delete their own paths.

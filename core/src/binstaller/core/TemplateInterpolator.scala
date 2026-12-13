@@ -2,6 +2,8 @@ package binstaller.core
 
 import binstaller.config.ValidationError
 
+import java.util.regex.Matcher
+import scala.collection.mutable
 import scala.util.matching.Regex
 
 private[core] object TemplateInterpolator:
@@ -15,15 +17,41 @@ private[core] object TemplateInterpolator:
       vars: Map[String, String]
   ): ResolvedValue[String] =
     // Only ${name} placeholders are recognized. Shell forms such as $(...) remain literal data.
-    val errors = variableNames(value).distinct.flatMap: name =>
-      if vars.contains(name) then Vector.empty
-      else Vector(ValidationError(path, s"unresolved variable '$name'"))
+    if value.indexOf("${") < 0 then ResolvedValue.valid(value)
+    else interpolateWithPlaceholders(value, path, vars)
 
-    val rendered = Variable.replaceAllIn(
-      value,
-      matched => Regex.quoteReplacement(vars.getOrElse(matched.group(1), matched.matched))
-    )
-    ResolvedValue(rendered, if errors.nonEmpty then errors else leftoverErrors(rendered, path))
+  private def interpolateWithPlaceholders(
+      value: String,
+      path: String,
+      vars: Map[String, String]
+  ): ResolvedValue[String] =
+    val matcher                                  = Variable.pattern.matcher(value)
+    var renderedBuilder: java.lang.StringBuilder = null
+    var seenMissing: mutable.HashSet[String]     = null
+    var missingErrors: mutable.Builder[ValidationError, Vector[ValidationError]] = null
+    while matcher.find() do
+      val name = matcher.group(1)
+      vars.get(name) match
+        case Some(replacement) =>
+          if renderedBuilder == null then
+            renderedBuilder = new java.lang.StringBuilder(value.length)
+          val _ = matcher.appendReplacement(renderedBuilder, Matcher.quoteReplacement(replacement))
+        case None =>
+          if seenMissing == null then
+            seenMissing = mutable.HashSet.empty[String]
+            missingErrors = Vector.newBuilder[ValidationError]
+          if seenMissing.add(name) then
+            val _ = missingErrors += ValidationError(path, s"unresolved variable '$name'")
+    val rendered =
+      if renderedBuilder == null then value
+      else
+        val _ = matcher.appendTail(renderedBuilder)
+        renderedBuilder.toString
+    val errors =
+      if missingErrors != null then missingErrors.result()
+      else if rendered.indexOf("${") >= 0 then leftoverErrors(rendered, path)
+      else Vector.empty
+    ResolvedValue(rendered, errors)
 
   // Checked only when every referenced name resolved: an unresolved name stays in the output and
   // is already reported. What remains is a name the pattern cannot match, such as `${linux-arch}`,
@@ -35,9 +63,6 @@ private[core] object TemplateInterpolator:
         s"placeholder '$placeholder' was not resolved: variable names use letters, digits and " +
           "'_', and a spec.vars entry cannot reference another entry that is itself a template"
       )
-
-  def variableNames(value: String): Vector[String] =
-    Variable.findAllMatchIn(value).map(_.group(1)).toVector
 
 private[core] final case class TemplateContext(
     vars: Map[String, String],
@@ -95,7 +120,7 @@ private[core] object PlanTemplates:
   ): Vector[ValidationError] = version match
     case ResolvedVersion.Concrete(resolved, _) if resolved.nonEmpty           => Vector.empty
     case ResolvedVersion.Concrete(_, _) | ResolvedVersion.DynamicLatestUrl(_) =>
-      if TemplateInterpolator.variableNames(rawTemplate).contains("version") then
+      if rawTemplate.contains("${version}") then
         Vector(ValidationError(
           path,
           "template references ${version}, but no concrete version is available"

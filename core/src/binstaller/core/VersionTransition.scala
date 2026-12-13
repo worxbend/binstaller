@@ -3,6 +3,7 @@ package binstaller.core
 import binstaller.config.ToolName
 
 import java.nio.file.Path
+import scala.util.control.NonFatal
 
 /** Outcome classification for a tool's version transition during an apply run. */
 enum VersionTransitionOutcome:
@@ -64,10 +65,12 @@ object VersionTransition:
       fileSystem: InstalledMetadataPort,
       redactions: SensitiveValueRedactions
   ): Option[String] =
-    fileSystem.readInstalledVersion(Path.of(tool.installDir)).map(RenderSafety.display(
-      _,
-      redactions
-    ))
+    try
+      fileSystem.readInstalledVersion(Path.of(tool.installDir)).map(RenderSafety.display(
+        _,
+        redactions
+      ))
+    catch case NonFatal(_) => None
 
   private[core] def skipped(
       tool: ResolvedTool,
