@@ -51,6 +51,23 @@ object InstallScriptTest extends TestSuite:
 
   private final case class ScriptResult(exitCode: Int, output: String)
 
+  private final case class FakeBinSpec(
+      os: String = "Darwin",
+      arch: String = "arm64",
+      getconfScript: Option[String] = None,
+      lddScript: Option[String] = None,
+      cosignScript: Option[String] = None,
+      tarScript: Option[String] = None,
+      latestRedirectUrl: Option[String] = None
+  )
+
+  private def shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+  private def writeExecutableShim(dir: Path, name: String, script: String): Unit =
+    val path = dir.resolve(name)
+    val _    = Files.writeString(path, script)
+    makeExecutable(path)
+
   private def abort(message: String): Nothing = throw java.lang.AssertionError(message)
 
   private def installScriptPath: Path =
@@ -75,15 +92,21 @@ object InstallScriptTest extends TestSuite:
       .map(dir => Path.of(dir, name))
       .find(p => Files.isRegularFile(p) && Files.isExecutable(p))
 
-  private def prepareFakeBin(root: Path, fixturesDir: Path): Path =
+  private def prepareFakeBin(
+      root: Path,
+      fixturesDir: Path,
+      spec: FakeBinSpec = FakeBinSpec()
+  ): Path =
     val fakeBin = Files.createDirectories(root.resolve("fake-bin"))
     val needed  =
-      Vector("tar", "gzip", "mktemp", "sed", "tr", "chmod", "cp", "mv", "rm", "mkdir", "grep")
+      Vector("gzip", "mktemp", "sed", "tr", "chmod", "cp", "mv", "rm", "mkdir", "grep") ++
+        (if spec.tarScript.isDefined then Vector.empty else Vector("tar"))
     needed.foreach: tool =>
       val targetTool = findSystemTool(tool).getOrElse(
         abort(s"required POSIX tool '$tool' not found in PATH")
       )
       val _ = Files.createSymbolicLink(fakeBin.resolve(tool), targetTool)
+    spec.tarScript.foreach(writeExecutableShim(fakeBin, "tar", _))
     findSystemTool("gunzip").foreach: tool =>
       val _ = Files.createSymbolicLink(fakeBin.resolve("gunzip"), tool)
 
@@ -93,39 +116,50 @@ object InstallScriptTest extends TestSuite:
       .getOrElse(abort("neither sha256sum nor shasum found in PATH"))
     val _ = Files.createSymbolicLink(fakeBin.resolve(hashTool._1), hashTool._2)
 
-    val mockUname = fakeBin.resolve("uname")
-    val _         = Files.writeString(
-      mockUname,
-      """#!/bin/sh
-        |case "$1" in
-        |  -s) printf 'Darwin\n' ;;
-        |  -m) printf 'arm64\n' ;;
-        |  *) exit 1 ;;
-        |esac
-        |""".stripMargin
+    writeExecutableShim(
+      fakeBin,
+      "uname",
+      s"""#!/bin/sh
+         |case "$$1" in
+         |  -s) printf '%s\\n' ${shellSingleQuote(spec.os)} ;;
+         |  -m) printf '%s\\n' ${shellSingleQuote(spec.arch)} ;;
+         |  *) exit 1 ;;
+         |esac
+         |""".stripMargin
     )
-    makeExecutable(mockUname)
 
-    val mockCurl = fakeBin.resolve("curl")
-    val _        = Files.writeString(
-      mockCurl,
+    spec.getconfScript.foreach(writeExecutableShim(fakeBin, "getconf", _))
+    spec.lddScript.foreach(writeExecutableShim(fakeBin, "ldd", _))
+    spec.cosignScript.foreach(writeExecutableShim(fakeBin, "cosign", _))
+
+    val redirectAction = spec.latestRedirectUrl match
+      case Some(url) => s"printf '%s' ${shellSingleQuote(url)}; exit 0"
+      case None      => "printf 'unexpected curl -w request\\n' >&2; exit 1"
+    val fixturesPrefix = shellSingleQuote(fixturesDir.toAbsolutePath.toString + "/")
+    writeExecutableShim(
+      fakeBin,
+      "curl",
       s"""#!/bin/sh
          |set -eu
          |out=""
          |url=""
+         |write_out=""
          |while [ "$$#" -gt 0 ]; do
          |  case "$$1" in
          |    -o) out="$$2"; shift 2 ;;
-         |    --proto|--tlsv1.2|--connect-timeout|--max-time|-w) shift 2 ;;
+         |    -w) write_out="$$2"; shift 2 ;;
+         |    --proto|--connect-timeout|--max-time) shift 2 ;;
          |    -*) shift ;;
          |    *) url="$$1"; shift ;;
          |  esac
          |done
+         |if [ "$${write_out}" = "%{url_effective}" ]; then
+         |  $redirectAction
+         |fi
          |file="$${url##*/}"
-         |cp -- '${fixturesDir.toAbsolutePath}/'"$${file}" "$${out}"
+         |cp -- $fixturesPrefix"$${file}" "$${out}"
          |""".stripMargin
     )
-    makeExecutable(mockCurl)
     fakeBin
 
   private def createTarGz(stagingRoot: Path, entryName: String, archiveOut: Path): Unit =
@@ -144,7 +178,8 @@ object InstallScriptTest extends TestSuite:
   private def runInstallScript(
       cwd: Path,
       fakeBin: Path,
-      installDir: String
+      installDir: String,
+      extraEnv: Map[String, String] = Map.empty
   ): ScriptResult =
     val shPath = findSystemTool("sh").getOrElse(Path.of("/bin/sh"))
     val pb     = ProcessBuilder(shPath.toString, installScriptPath.toAbsolutePath.toString)
@@ -152,23 +187,46 @@ object InstallScriptTest extends TestSuite:
     val _      = pb.redirectErrorStream(true)
     val env    = pb.environment()
     env.clear()
-    val _       = env.put("PATH", fakeBin.toAbsolutePath.toString)
-    val _       = env.put("HOME", cwd.toAbsolutePath.toString)
-    val _       = env.put("BINSTALLER_VERSION", version)
-    val _       = env.put("BINSTALLER_INSTALL_DIR", installDir)
+    val _ = env.put("PATH", fakeBin.toAbsolutePath.toString)
+    val _ = env.put("HOME", cwd.toAbsolutePath.toString)
+    val _ = env.put("BINSTALLER_VERSION", version)
+    val _ = env.put("BINSTALLER_INSTALL_DIR", installDir)
+    extraEnv.foreach: (key, value) =>
+      val _ = env.put(key, value)
     val process = pb.start()
     val output  = String(process.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
     assert(process.waitFor(15, TimeUnit.SECONDS))
     ScriptResult(process.exitValue(), output)
 
-  private def buildValidArchive(root: Path, fixtures: Path, content: String): Path =
+  private def buildValidArchive(
+      root: Path,
+      fixtures: Path,
+      content: String,
+      targetPlatform: String = target
+  ): Path =
+    val dirName = s"binstaller-$version-$targetPlatform"
+    val arcName = s"$dirName.tar.gz"
     val staging = Files.createDirectories(root.resolve("staging"))
-    val pkgDir  = Files.createDirectories(staging.resolve(packageDirName))
+    val pkgDir  = Files.createDirectories(staging.resolve(dirName))
     val bin     = pkgDir.resolve("binstaller")
     val _       = Files.writeString(bin, content)
     makeExecutable(bin)
-    val archive = fixtures.resolve(archiveName)
-    createTarGz(staging, packageDirName, archive)
+    val archive = fixtures.resolve(arcName)
+    createTarGz(staging, dirName, archive)
+    archive
+
+  private def buildValidRelease(
+      root: Path,
+      fixtures: Path,
+      content: String,
+      targetPlatform: String = target
+  ): Path =
+    val archive = buildValidArchive(root, fixtures, content, targetPlatform)
+    val arcName = archive.getFileName.toString
+    val _       = Files.writeString(
+      fixtures.resolve(s"$arcName.sha256"),
+      s"${sha256Hex(archive)}  $arcName\n"
+    )
     archive
 
   val tests: Tests = Tests:
@@ -292,3 +350,321 @@ object InstallScriptTest extends TestSuite:
       if result.exitCode == 0 then
         abort(s"expected newline cwd to be rejected, got exit=0: ${result.output}")
       assert(result.output.contains("must not contain newlines"))
+
+    test("install.sh gates Linux installs on glibc >= 2.39 via getconf and ldd fallback"):
+      val linuxTarget = "linux-amd64"
+      Vector(
+        (
+          "getconf-2.38-rejected",
+          FakeBinSpec(
+            os = "Linux",
+            arch = "x86_64",
+            getconfScript = Some("#!/bin/sh\nprintf 'glibc 2.38\\n'\n")
+          ),
+          Some("glibc 2.38 is too old; binstaller requires glibc 2.39 or newer")
+        ),
+        (
+          "getconf-2.39-accepted",
+          FakeBinSpec(
+            os = "Linux",
+            arch = "x86_64",
+            getconfScript = Some("#!/bin/sh\nprintf 'glibc 2.39\\n'\n")
+          ),
+          None
+        ),
+        (
+          "getconf-2.40-accepted",
+          FakeBinSpec(
+            os = "Linux",
+            arch = "x86_64",
+            getconfScript = Some("#!/bin/sh\nprintf 'glibc 2.40\\n'\n")
+          ),
+          None
+        ),
+        (
+          "ldd-fallback-2.39-accepted",
+          FakeBinSpec(
+            os = "Linux",
+            arch = "x86_64",
+            lddScript = Some("#!/bin/sh\nprintf 'ldd (Ubuntu GLIBC 2.39-0ubuntu8) 2.39\\n'\n")
+          ),
+          None
+        ),
+        (
+          "ldd-fallback-2.38-rejected",
+          FakeBinSpec(
+            os = "Linux",
+            arch = "x86_64",
+            lddScript = Some("#!/bin/sh\nprintf 'ldd (Debian GLIBC 2.38-1) 2.38\\n'\n")
+          ),
+          Some("glibc 2.38 is too old; binstaller requires glibc 2.39 or newer")
+        ),
+        (
+          "ldd-fallback-musl-rejected",
+          FakeBinSpec(
+            os = "Linux",
+            arch = "x86_64",
+            lddScript =
+              Some("#!/bin/sh\nprintf 'musl libc (x86_64)\\nVersion 1.2.5\\n' >&2\nexit 1\n")
+          ),
+          Some("unsupported C library: musl libc (x86_64)")
+        )
+      ).foreach: (label, spec, expectedError) =>
+        val root       = tempDirectory(s"install-glibc-$label")
+        val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+        val installDir = root.resolve("out-bin")
+        val _          = buildValidRelease(root, fixtures, s"#!/bin/sh\necho $label\n", linuxTarget)
+        val fakeBin    = prepareFakeBin(root, fixtures, spec)
+        val result     = runInstallScript(root, fakeBin, installDir.toAbsolutePath.toString)
+
+        expectedError match
+          case Some(fragment) =>
+            if result.exitCode == 0 then
+              abort(s"expected failure for $label, got exit=0: ${result.output}")
+            if !result.output.contains(fragment) then
+              abort(s"expected '$fragment' for $label, got: ${result.output}")
+            assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+          case None =>
+            if result.exitCode != 0 then
+              abort(s"expected success for $label, got exit=${result.exitCode}: ${result.output}")
+            val installed = installDir.resolve("binstaller")
+            assert(Files.isRegularFile(installed, LinkOption.NOFOLLOW_LINKS))
+            assert(Files.readString(installed).contains(label))
+
+    test("install.sh validates release versions and VERSION=latest redirect targets"):
+      val root     = tempDirectory("install-version-validation")
+      val fixtures = Files.createDirectories(root.resolve("fixtures"))
+      val fakeBin  = prepareFakeBin(root, fixtures)
+
+      Vector(
+        ("dotdot", "v1..0", "invalid release version: v1..0"),
+        ("missing-v", "0.3.0", "expected a tag starting with v"),
+        ("bare-v", "v", "invalid release version: v"),
+        ("slash", "v0.3.0/evil", "invalid release version: v0.3.0/evil")
+      ).foreach: (label, badVersion, expectedError) =>
+        val installDir = root.resolve(s"out-bad-$label")
+        val result     = runInstallScript(
+          root,
+          fakeBin,
+          installDir.toAbsolutePath.toString,
+          extraEnv = Map("BINSTALLER_VERSION" -> badVersion)
+        )
+        if result.exitCode == 0 then
+          abort(s"expected version '$badVersion' ($label) to fail, got exit=0: ${result.output}")
+        if !result.output.contains(expectedError) then
+          abort(s"expected '$expectedError' for $label, got: ${result.output}")
+        assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+      // Valid VERSION=latest resolution (both empty default and explicit 'latest').
+      Vector("default-empty" -> "", "explicit-latest" -> "latest").foreach: (label, envVer) =>
+        val caseRoot   = tempDirectory(s"install-latest-ok-$label")
+        val caseFix    = Files.createDirectories(caseRoot.resolve("fixtures"))
+        val installDir = caseRoot.resolve("out-bin")
+        val _          = buildValidRelease(caseRoot, caseFix, s"#!/bin/sh\necho $label\n")
+        val latestBin  = prepareFakeBin(
+          caseRoot,
+          caseFix,
+          FakeBinSpec(latestRedirectUrl =
+            Some(s"https://github.com/worxbend/binstaller/releases/tag/$version")
+          )
+        )
+        val result = runInstallScript(
+          caseRoot,
+          latestBin,
+          installDir.toAbsolutePath.toString,
+          extraEnv = Map("BINSTALLER_VERSION" -> envVer)
+        )
+        if result.exitCode != 0 then
+          abort(
+            s"expected latest install to succeed for $label, got exit=${result.exitCode}: ${result.output}"
+          )
+        assert(Files.isRegularFile(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+      // Invalid redirect targets and redirected invalid tags must be rejected.
+      Vector(
+        (
+          "unexpected-host",
+          "https://evil.example/worxbend/binstaller/releases/tag/v0.3.0",
+          "unexpected redirect:"
+        ),
+        (
+          "unexpected-path",
+          "https://github.com/worxbend/binstaller/releases",
+          "unexpected redirect:"
+        ),
+        (
+          "redirect-dotdot-tag",
+          "https://github.com/worxbend/binstaller/releases/tag/v1..0",
+          "invalid release version: v1..0"
+        ),
+        (
+          "redirect-missing-v",
+          "https://github.com/worxbend/binstaller/releases/tag/0.3.0",
+          "expected a tag starting with v"
+        )
+      ).foreach: (label, redirectUrl, expectedError) =>
+        val caseRoot   = tempDirectory(s"install-latest-bad-$label")
+        val caseFix    = Files.createDirectories(caseRoot.resolve("fixtures"))
+        val installDir = caseRoot.resolve("out-bin")
+        val latestBin  = prepareFakeBin(
+          caseRoot,
+          caseFix,
+          FakeBinSpec(latestRedirectUrl = Some(redirectUrl))
+        )
+        val result = runInstallScript(
+          caseRoot,
+          latestBin,
+          installDir.toAbsolutePath.toString,
+          extraEnv = Map("BINSTALLER_VERSION" -> "latest")
+        )
+        if result.exitCode == 0 then
+          abort(s"expected latest redirect '$label' to fail, got exit=0: ${result.output}")
+        if !result.output.contains(expectedError) then
+          abort(s"expected '$expectedError' for $label, got: ${result.output}")
+        assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+    test(
+      "install.sh quotes spaces/apostrophes and updates existing rc files idempotently when BINSTALLER_UPDATE_PATH=1"
+    ):
+      val root       = tempDirectory("install-rc-update")
+      val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+      val homeDir    = Files.createDirectories(root.resolve("home"))
+      val installDir = root.resolve("my 'quoted' dir/bin")
+      val _          = buildValidRelease(root, fixtures, "#!/bin/sh\necho rc\n")
+      val fakeBin    = prepareFakeBin(root, fixtures)
+
+      val bashrc = homeDir.resolve(".bashrc")
+      val zshrc  = homeDir.resolve(".zshrc")
+      val _      = Files.writeString(bashrc, "# existing bashrc\n")
+
+      val expectedLine =
+        s"""export PATH=${shellSingleQuote(installDir.toAbsolutePath.toString)}:"$$PATH""""
+
+      // Default (BINSTALLER_UPDATE_PATH unset) leaves existing rc files untouched.
+      val noUpdate = runInstallScript(
+        root,
+        fakeBin,
+        installDir.toAbsolutePath.toString,
+        extraEnv = Map("HOME" -> homeDir.toAbsolutePath.toString)
+      )
+      assert(noUpdate.exitCode == 0)
+      assert(Files.readString(bashrc) == "# existing bashrc\n")
+      assert(!Files.exists(zshrc, LinkOption.NOFOLLOW_LINKS))
+
+      // First run with BINSTALLER_UPDATE_PATH=1 updates existing .bashrc and does not create .zshrc.
+      val firstUpdate = runInstallScript(
+        root,
+        fakeBin,
+        installDir.toAbsolutePath.toString,
+        extraEnv = Map("HOME" -> homeDir.toAbsolutePath.toString, "BINSTALLER_UPDATE_PATH" -> "1")
+      )
+      assert(firstUpdate.exitCode == 0)
+      val bashrcAfterFirst = Files.readString(bashrc)
+      assert(bashrcAfterFirst.linesIterator.count(_ == expectedLine) == 1)
+      assert(!Files.exists(zshrc, LinkOption.NOFOLLOW_LINKS))
+
+      // Evaluating the written export line in POSIX sh recovers the exact installDir path.
+      val shPath  = findSystemTool("sh").getOrElse(Path.of("/bin/sh"))
+      val evalPb  = ProcessBuilder(shPath.toString, "-c", s"$expectedLine; printf '%s' \"$$PATH\"")
+      val evalEnv = evalPb.environment()
+      evalEnv.clear()
+      val _       = evalEnv.put("PATH", "/usr/bin")
+      val evalRun = evalPb.redirectErrorStream(true).start()
+      val evalOut = String(evalRun.getInputStream.readAllBytes(), StandardCharsets.UTF_8)
+      assert(evalRun.waitFor(10, TimeUnit.SECONDS))
+      assert(evalRun.exitValue() == 0)
+      assert(evalOut == s"${installDir.toAbsolutePath}:/usr/bin")
+
+      // Second run is idempotent on .bashrc and still does not create .zshrc.
+      val secondUpdate = runInstallScript(
+        root,
+        fakeBin,
+        installDir.toAbsolutePath.toString,
+        extraEnv = Map("HOME" -> homeDir.toAbsolutePath.toString, "BINSTALLER_UPDATE_PATH" -> "1")
+      )
+      assert(secondUpdate.exitCode == 0)
+      assert(Files.readString(bashrc) == bashrcAfterFirst)
+      assert(!Files.exists(zshrc, LinkOption.NOFOLLOW_LINKS))
+
+      // Once .zshrc exists, running again updates .zshrc idempotently without duplicating .bashrc.
+      val _          = Files.writeString(zshrc, "# existing zshrc\n")
+      val bothUpdate = runInstallScript(
+        root,
+        fakeBin,
+        installDir.toAbsolutePath.toString,
+        extraEnv = Map("HOME" -> homeDir.toAbsolutePath.toString, "BINSTALLER_UPDATE_PATH" -> "1")
+      )
+      assert(bothUpdate.exitCode == 0)
+      val zshrcAfterFirst = Files.readString(zshrc)
+      assert(Files.readString(bashrc) == bashrcAfterFirst)
+      assert(zshrcAfterFirst.linesIterator.count(_ == expectedLine) == 1)
+
+      val bothIdempotent = runInstallScript(
+        root,
+        fakeBin,
+        installDir.toAbsolutePath.toString,
+        extraEnv = Map("HOME" -> homeDir.toAbsolutePath.toString, "BINSTALLER_UPDATE_PATH" -> "1")
+      )
+      assert(bothIdempotent.exitCode == 0)
+      assert(Files.readString(bashrc) == bashrcAfterFirst)
+      assert(Files.readString(zshrc) == zshrcAfterFirst)
+
+    test("install.sh aborts before extraction when cosign verify-blob fails"):
+      val root       = tempDirectory("install-cosign-fail")
+      val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+      val installDir = root.resolve("out-bin")
+      val _          = buildValidRelease(root, fixtures, "#!/bin/sh\necho cosign\n")
+      val _          = Files.writeString(fixtures.resolve(s"$archiveName.sigstore.json"), "{}\n")
+
+      val cosignLog  = root.resolve("cosign-args.txt")
+      val tarMarker  = root.resolve("tar-invoked.txt")
+      val failingBin = prepareFakeBin(
+        root,
+        fixtures,
+        FakeBinSpec(
+          cosignScript = Some(
+            s"""#!/bin/sh
+               |printf '%s\\n' "$$@" > ${shellSingleQuote(cosignLog.toAbsolutePath.toString)}
+               |exit 1
+               |""".stripMargin
+          ),
+          tarScript = Some(
+            s"""#!/bin/sh
+               |printf 'tar-ran\\n' > ${shellSingleQuote(tarMarker.toAbsolutePath.toString)}
+               |exit 0
+               |""".stripMargin
+          )
+        )
+      )
+
+      val failed = runInstallScript(root, failingBin, installDir.toAbsolutePath.toString)
+      if failed.exitCode == 0 then
+        abort(s"expected cosign failure to abort install, got exit=0: ${failed.output}")
+      assert(failed.output.contains("Sigstore verification failed"))
+      assert(!Files.exists(tarMarker, LinkOption.NOFOLLOW_LINKS))
+      assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+      val recordedArgs = Files.readString(cosignLog)
+      assert(recordedArgs.contains("verify-blob"))
+      assert(recordedArgs.contains("--bundle"))
+      assert(recordedArgs.contains(s"$archiveName.sigstore.json"))
+      assert(recordedArgs.contains("--certificate-oidc-issuer"))
+      assert(recordedArgs.contains("https://token.actions.githubusercontent.com"))
+
+      // Positive control: once cosign succeeds, extraction and install complete normally.
+      val okRoot       = tempDirectory("install-cosign-ok")
+      val okFixtures   = Files.createDirectories(okRoot.resolve("fixtures"))
+      val okInstallDir = okRoot.resolve("out-bin")
+      val _            = buildValidRelease(okRoot, okFixtures, "#!/bin/sh\necho cosign-ok\n")
+      val _     = Files.writeString(okFixtures.resolve(s"$archiveName.sigstore.json"), "{}\n")
+      val okBin = prepareFakeBin(
+        okRoot,
+        okFixtures,
+        FakeBinSpec(cosignScript = Some("#!/bin/sh\nexit 0\n"))
+      )
+      val succeeded = runInstallScript(okRoot, okBin, okInstallDir.toAbsolutePath.toString)
+      if succeeded.exitCode != 0 then
+        abort(
+          s"expected cosign-verified install to succeed, got exit=${succeeded.exitCode}: ${succeeded.output}"
+        )
+      assert(Files.isRegularFile(okInstallDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))

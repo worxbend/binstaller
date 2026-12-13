@@ -1,11 +1,21 @@
 package binstaller.core
 
+import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
+
+import scala.util.control.NonFatal
 
 private[core] final case class LockBuildError(toolName: ToolName, message: String)
 
 private[core] object LockFileBuilder:
+
+  def inspectMetadata(
+      metadataClient: BinaryMetadataClient,
+      url: String
+  ): Either[BinaryMetadataError, BinaryMetadata] =
+    try metadataClient.metadata(url)
+    catch case NonFatal(error) => Left(BinaryMetadataError(url, Diagnostics.describe(error)))
 
   def build(
       prepared: PreparedPlan,
@@ -25,7 +35,7 @@ private[core] object LockFileBuilder:
   private def toolEntry(
       tool: ResolvedTool,
       metadataClient: BinaryMetadataClient
-  ): Either[LockBuildError, LockFileTool] = metadataClient.metadata(tool.download.url)
+  ): Either[LockBuildError, LockFileTool] = inspectMetadata(metadataClient, tool.download.url)
     .left
     .map(error =>
       LockBuildError(

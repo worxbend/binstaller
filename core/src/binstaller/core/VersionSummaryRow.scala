@@ -28,15 +28,29 @@ object VersionSummaryRow:
 
   /** Compute the widths both core's plain table and the CLI's styled one align their columns to. */
   def layoutFor(rows: Vector[VersionSummaryRow]): Layout = Layout(
-    rows.map(_.packageName.length).maxOption.getOrElse(0),
-    rows.map(_.version.length).maxOption.getOrElse(0)
+    rows.map(row => RenderSafety.terminalLine(row.packageName).length).maxOption.getOrElse(0),
+    rows.map(row => RenderSafety.terminalLine(row.version).length).maxOption.getOrElse(0)
   )
 
   /** Render one row of the plain versions table using the computed column widths. */
   def renderPlainRow(row: VersionSummaryRow, layout: Layout): String =
-    s"${row.packageName.padTo(layout.packageWidth, ' ')}  " +
-      s"${row.version.padTo(layout.versionWidth, ' ')}  " +
-      NewerVersionStatus.render(row.newer)
+    renderPlainRow(row, layout, SensitiveValueRedactions.empty)
+
+  /**
+   * Render one row of the plain versions table using the computed column widths, with redactions
+   * and single-line terminal scrubbing applied to every cell.
+   */
+  def renderPlainRow(
+      row: VersionSummaryRow,
+      layout: Layout,
+      redactions: SensitiveValueRedactions
+  ): String =
+    val safePackage = RenderSafety.terminalLine(row.packageName, redactions)
+    val safeVersion = RenderSafety.terminalLine(row.version, redactions)
+    val safeNewer   = RenderSafety.terminalLine(NewerVersionStatus.render(row.newer), redactions)
+    s"${safePackage.padTo(layout.packageWidth, ' ')}  " +
+      s"${safeVersion.padTo(layout.versionWidth, ' ')}  " +
+      safeNewer
 
 /** Whether a newer upstream release is known for a tool. */
 enum NewerVersionStatus:

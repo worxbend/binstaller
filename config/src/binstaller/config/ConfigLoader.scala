@@ -64,23 +64,47 @@ private[config] object ConfigLoader:
   // is scanned in full, in quadratic time, before any limit applies.
   private def withinTextLimits(yaml: String): Either[ConfigLoadError, String] =
     if yaml == null then Left(ConfigLoadError.ParseFailed("YAML document must not be null"))
-    else if codePoints(yaml) > maxYamlCodePoints then
+    else scanTextLimits(yaml)
+
+  // Single-pass scan matching String.lines() (LF/CR/CRLF) and codePointCount without allocating
+  // per-line substrings, while keeping document-limit precedence over per-line limits.
+  private def scanTextLimits(yaml: String): Either[ConfigLoadError, String] =
+    val length            = yaml.length
+    var index             = 0
+    var totalCodePoints   = 0
+    var lineCodePoints    = 0
+    var lineNumber        = 1
+    var firstOverlongLine = 0
+    while index < length && totalCodePoints <= maxYamlCodePoints do
+      val ch = yaml.charAt(index)
+      if ch == '\n' || ch == '\r' then
+        val step =
+          if ch == '\r' && index + 1 < length && yaml.charAt(index + 1) == '\n' then 2 else 1
+        totalCodePoints += step
+        lineCodePoints = 0
+        lineNumber += 1
+        index += step
+      else
+        totalCodePoints += 1
+        lineCodePoints += 1
+        if firstOverlongLine == 0 && lineCodePoints > maxYamlLineCodePoints then
+          firstOverlongLine = lineNumber
+        index += codePointCharCount(yaml, index, length, ch)
+    if totalCodePoints > maxYamlCodePoints then
       Left(ConfigLoadError.ParseFailed(
         s"YAML document exceeds the limit of $maxYamlCodePoints code points"
       ))
-    else
-      firstOverlongLine(yaml) match
-        case Some(line) => Left(ConfigLoadError.ParseFailed(
-            s"YAML line $line exceeds the limit of $maxYamlLineCodePoints characters"
-          ))
-        case None => Right(yaml)
+    else if firstOverlongLine > 0 then
+      Left(ConfigLoadError.ParseFailed(
+        s"YAML line $firstOverlongLine exceeds the limit of $maxYamlLineCodePoints characters"
+      ))
+    else Right(yaml)
 
-  // String.lines splits on LF, CR and CRLF, the same line breaks YAML counts.
-  private def firstOverlongLine(yaml: String): Option[Int] =
-    yaml.lines().iterator().asScala.zipWithIndex.collectFirst:
-      case (line, index) if codePoints(line) > maxYamlLineCodePoints => index + 1
-
-  private def codePoints(text: String): Int = text.codePointCount(0, text.length)
+  private def codePointCharCount(text: String, index: Int, length: Int, ch: Char): Int =
+    if Character.isHighSurrogate(ch) && index + 1 < length &&
+      Character.isLowSurrogate(text.charAt(index + 1))
+    then 2
+    else 1
 
   // Core scalars without merge keys. A merge copies its source inside snakeyaml, before the node
   // budget counts anything, and a mapping that merges itself loops there forever.
@@ -104,7 +128,8 @@ private[config] object ConfigLoader:
   private def parseYaml(yaml: String): Either[ConfigLoadError, YamlValue] =
     val settings = loadSettings
     try
-      if hasMergeTag(settings, yaml) then
+      // Explicit YAML tags always begin with `!`; skip the event pre-scan when none can exist.
+      if yaml.indexOf('!') >= 0 && hasMergeTag(settings, yaml) then
         Left(ConfigLoadError.ParseFailed("YAML merge keys are not supported"))
       else
         YamlConversion().convert(Load(settings).loadFromString(yaml), 0)
@@ -131,7 +156,7 @@ private[config] object ConfigLoader:
     val decoded = ManifestDecoder.decode(value)
     // An unknown key left no placeholder behind, and its path is the key as the user spelled it:
     // `$` or `plan[0]` would read as a failed block and hide the validator's real errors.
-    val failedPaths = decoded.errors.filterNot(YamlDecode.isUnknownField).map(_.path).toSet
+    val failedPaths = decoded.failedPlaceholderPaths
     val errors      = decoded.errors ++ ProfileValidator.validate(decoded.value, failedPaths)
     if errors.isEmpty then Right(decoded.value)
     else Left(ConfigLoadError.ValidationFailed(errors))

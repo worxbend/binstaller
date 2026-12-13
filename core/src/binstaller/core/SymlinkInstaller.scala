@@ -1,11 +1,12 @@
 package binstaller.core
 
+import binstaller.config.Diagnostics
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Files
 import java.nio.file.Path
-import scala.collection.mutable
+import scala.util.control.NonFatal
 
 private[core] object SymlinkInstaller:
 
@@ -28,9 +29,8 @@ private[core] object SymlinkInstaller:
       fileSystem: InstallPathProbe & LocalSymlinkPort,
       redactions: SensitiveValueRedactions
   ):
-    private val installRoot: Path   = Path.of(tool.installDir).toAbsolutePath.normalize()
-    private val seenLinkPaths       = mutable.HashSet.empty[Path]
-    private val seenStrictAncestors = mutable.HashSet.empty[Path]
+    private val installRoot: Path = Path.of(tool.installDir).toAbsolutePath.normalize()
+    private val seenLinkPaths     = DisjointPathTracker[Unit]()
 
     private val collisionIndex =
       SymlinkPaths.collisionIndex(installRoot, InstallTargetPaths.fromTool(tool))
@@ -55,10 +55,14 @@ private[core] object SymlinkInstaller:
         target <- resolveSymlinkTarget(symlink)
         _      <- distinctEnds(symlink, path, target)
         _      <- rejectReservedMetadataOrExecutable(path, target)
-        _      <- fileSystem.createLocalSymlink(installRoot, path, target).left.map(message =>
-          ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, message)
-        )
+        _      <- createLocalLink(path, target)
       yield ()
+
+    private def createLocalLink(path: Path, target: Path): Either[ToolInstallError, Unit] =
+      val result =
+        try fileSystem.createLocalSymlink(installRoot, path, target)
+        catch case NonFatal(error) => Left(Diagnostics.describe(error))
+      result.left.map(symlinkFailed(path, target, _))
 
     private def createSudoSymlink(symlink: ResolvedSymlink): Either[ToolInstallError, Unit] =
       policy.allowSudoSymlinks match
@@ -82,79 +86,46 @@ private[core] object SymlinkInstaller:
         target: Path
     ): Either[ToolInstallError, Unit] =
       val normalizedPath = path.toAbsolutePath.normalize()
-      SymlinkPaths.reservedMetadataConflict(installRoot, normalizedPath) match
-        case Some(message) =>
-          Left(ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, message))
-        case None if !seenLinkPaths.add(normalizedPath) =>
-          Left(ToolInstallError.SymlinkFailed(
-            tool.name,
-            path.toString,
-            target.toString,
-            s"duplicate symlink path '$path'"
-          ))
-        case None if hasNestedSymlinkConflict(normalizedPath) =>
-          Left(ToolInstallError.SymlinkFailed(
-            tool.name,
-            path.toString,
-            target.toString,
-            s"symlink path '$path' collides with another declared symlink path"
-          ))
-        case None =>
-          recordStrictAncestors(normalizedPath)
-          collisionIndex
-            .installCollision(normalizedPath)
-            .map(ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, _))
-            .toLeft(())
-
-    private def hasNestedSymlinkConflict(normalizedPath: Path): Boolean =
-      seenStrictAncestors.contains(normalizedPath) ||
-        Iterator
-          .iterate(normalizedPath.getParent)(_.getParent)
-          .takeWhile(_ != null)
-          .exists(seenLinkPaths.contains)
-
-    private def recordStrictAncestors(normalizedPath: Path): Unit =
-      var ancestor = normalizedPath.getParent
-      while ancestor != null do
-        val _ = seenStrictAncestors.add(ancestor)
-        ancestor = ancestor.getParent
+      val conflict       = SymlinkPaths
+        .reservedMetadataConflict(installRoot, normalizedPath)
+        .orElse(Option.when(seenLinkPaths.exactOwner(normalizedPath).isDefined)(
+          s"duplicate symlink path '$path'"
+        ))
+        .orElse(Option.when(seenLinkPaths.nestedConflictOwner(normalizedPath).isDefined)(
+          s"symlink path '$path' collides with another declared symlink path"
+        ))
+        .orElse(collisionIndex.installCollision(normalizedPath))
+      conflict match
+        case Some(message) => Left(symlinkFailed(path, target, message))
+        case None          =>
+          seenLinkPaths.record(normalizedPath, ())
+          Right(())
 
     private def rejectExistingDirectory(path: Path, target: Path): Either[ToolInstallError, Unit] =
-      if fileSystem.isDirectory(path) then
-        Left(ToolInstallError.SymlinkFailed(
-          tool.name,
-          path.toString,
-          target.toString,
-          "symlink path is an existing directory"
-        ))
-      else Right(())
+      try
+        if fileSystem.isDirectory(path) then
+          Left(symlinkFailed(path, target, "symlink path is an existing directory"))
+        else Right(())
+      catch case NonFatal(error) => Left(symlinkFailed(path, target, Diagnostics.describe(error)))
 
     private def verifySudoSymlinkIfVisible(
         path: Path,
         target: Path
     ): Either[ToolInstallError, Unit] =
-      if fileSystem.existsNonSymlink(path) then
-        Left(ToolInstallError.SymlinkFailed(
-          tool.name,
-          path.toString,
-          target.toString,
-          "symlink path is not a symbolic link after sudo ln"
-        ))
-      else Right(())
+      try
+        if fileSystem.existsNonSymlink(path) then
+          Left(symlinkFailed(path, target, "symlink path is not a symbolic link after sudo ln"))
+        else Right(())
+      catch case NonFatal(error) => Left(symlinkFailed(path, target, Diagnostics.describe(error)))
 
     private def runSudoSymlink(path: Path, target: Path): Either[ToolInstallError, Unit] =
       val cwd = neutralSudoCwd()
-      commandExecutor.run(cachedCredentialCheck(cwd)) match
+      executeCommand(cachedCredentialCheck(cwd)) match
         case Right(()) => runSudoCommand(path, target, cachedSudoSpec(cwd, path, target))
         case Left(error) if error.exitCode.isEmpty =>
           // Spawn error (e.g. missing sudo / EACCES / bad cwd) or timeout: do not prompt for a
           // password into memory only to fail or time out a second time.
-          Left(ToolInstallError.SymlinkFailed(
-            tool.name,
-            path.toString,
-            target.toString,
-            CommandFailureDetails.render(error)
-          ))
+          Left(symlinkFailed(path, target, CommandFailureDetails.render(error)))
         case Left(_) => promptAndRunSudo(cwd, path, target)
 
     private def promptAndRunSudo(
@@ -171,7 +142,11 @@ private[core] object SymlinkInstaller:
         // this prompt can never leak sensitive variables or be spoofed via escape sequences.
         RenderSafety.terminalLine(s"create sudo symlink $path -> $target", redactions)
       )
-      sudoCredentials.requestSudoPassword(request) match
+      val credentialResult =
+        try sudoCredentials.requestSudoPassword(request)
+        catch
+          case NonFatal(error) => Left(SudoCredentialError.Unavailable(Diagnostics.describe(error)))
+      credentialResult match
         case Right(password) =>
           try runSudoCommand(path, target, passwordSudoSpec(cwd, path, target, password))
           finally password.destroy()
@@ -189,13 +164,16 @@ private[core] object SymlinkInstaller:
         path: Path,
         target: Path,
         spec: CommandSpec
-    ): Either[ToolInstallError, Unit] = commandExecutor.run(spec).left.map: error =>
-      ToolInstallError.SymlinkFailed(
-        tool.name,
-        path.toString,
-        target.toString,
-        CommandFailureDetails.render(error)
-      )
+    ): Either[ToolInstallError, Unit] = executeCommand(spec).left.map: error =>
+      symlinkFailed(path, target, CommandFailureDetails.render(error))
+
+    private def executeCommand(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+      try commandExecutor.run(spec)
+      catch
+        case NonFatal(error) =>
+          val safeInput =
+            if spec == null || spec.input == null then CommandInput.Empty else spec.input
+          Left(CommandExecutionError(spec, safeInput.redact(Diagnostics.describe(error)), None))
 
     private def neutralSudoCwd(): Path =
       val root = Path.of("/")
@@ -219,6 +197,9 @@ private[core] object SymlinkInstaller:
 
     private def symlinkFailed(symlink: ResolvedSymlink, message: String): ToolInstallError =
       ToolInstallError.SymlinkFailed(tool.name, symlink.path, symlink.target, message)
+
+    private def symlinkFailed(path: Path, target: Path, message: String): ToolInstallError =
+      ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, message)
 
   private def cachedCredentialCheck(cwd: Path): CommandSpec = CommandSpec(
     Vector("sudo", "-n", "true"),

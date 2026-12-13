@@ -5,6 +5,7 @@ import binstaller.config.Sha256Digest
 
 import java.io.InputStream
 import java.net.http.HttpClient
+import java.time.Duration
 import java.util.Objects
 import scala.util.Failure
 import scala.util.Success
@@ -79,11 +80,9 @@ private[core] final class JdkBinaryMetadataClient private (
 ) extends BinaryMetadataClient:
 
   def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
-    BinaryDownloadLimits.invalidLimitsMessage(limits) match
+    BinaryDownloadLimits.invalidLimitsMessage(limits, timeoutMessage) match
       case Some(message) => Left(BinaryMetadataError(url, message, None))
-      case None if TimeoutDuration.isNonPositive(limits.bodyTimeout) =>
-        Left(BinaryMetadataError(url, timeoutMessage, None))
-      case None => RuntimeHttpClient.withSuccessfulStream(
+      case None          => RuntimeHttpClient.withSuccessfulStream(
           clientProvider,
           url,
           hostGuard,
@@ -99,13 +98,17 @@ private[core] final class JdkBinaryMetadataClient private (
                 BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes),
                 Some(result.provenance)
               ),
-            onTimeout = BinaryMetadataError(url, timeoutMessage, Some(result.provenance)),
+            onTimeout = BinaryMetadataError(
+              url,
+              timeoutMessage(limits.bodyTimeout),
+              Some(result.provenance)
+            ),
             onFailure = error =>
               BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
           )((input, _) => inspectBody(url, input, result.provenance))
 
-  private def timeoutMessage: String =
-    s"metadata response body timed out after ${TimeoutDuration.format(limits.bodyTimeout)}"
+  private def timeoutMessage(timeout: Duration): String =
+    s"metadata response body timed out after ${TimeoutDuration.format(timeout)}"
 
   private def inspectBody(
       url: String,

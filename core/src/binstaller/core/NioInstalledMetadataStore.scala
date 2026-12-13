@@ -7,8 +7,6 @@ import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.ByteBuffer
-import java.nio.charset.CharsetDecoder
-import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -48,11 +46,11 @@ private[core] object NioInstalledMetadataStore:
         override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
           if Thread.currentThread().isInterrupted then
             throw new InterruptedException("installed metadata scan interrupted")
-          if attrs.isRegularFile && !attrs.isSymbolicLink &&
-            !InstalledMetadata.isReservedMetadataPath(normalizedRoot, file)
-          then
-            val relative = InstalledMetadata.normalizeRelativePath(normalizedRoot.relativize(file))
-            val _        = collected += (relative -> file)
+          if attrs.isRegularFile && !attrs.isSymbolicLink then
+            val relPath = normalizedRoot.relativize(file)
+            if file == normalizedRoot || !InstalledMetadata.isReservedMetadataTarget(relPath) then
+              val relative = InstalledMetadata.normalizeRelativePath(relPath)
+              val _        = collected += (relative -> file)
           FileVisitResult.CONTINUE
       val _ = Files.walkFileTree(normalizedRoot, visitor)
       collected.result()
@@ -171,7 +169,8 @@ private[core] object NioInstalledMetadataStore:
       Using.Manager: use =>
         val raw     = use(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
         val bounded = use(BoundedInputStream(raw, maxBytes))
-        val reader  = use(BufferedReader(InputStreamReader(bounded, strictUtf8Decoder())))
+        val reader  =
+          use(BufferedReader(InputStreamReader(bounded, PersistedJson.strictUtf8Decoder())))
         InstalledMetadata.parseChecksumLines(reader)
       .toOption.flatten
 
@@ -254,9 +253,4 @@ private[core] object NioInstalledMetadataStore:
       .toOption.flatten
 
   private def decodeStrictUtf8(bytes: Array[Byte]): Option[String] =
-    Try(strictUtf8Decoder().decode(ByteBuffer.wrap(bytes)).toString).toOption
-
-  private def strictUtf8Decoder(): CharsetDecoder = StandardCharsets.UTF_8
-    .newDecoder()
-    .onMalformedInput(CodingErrorAction.REPORT)
-    .onUnmappableCharacter(CodingErrorAction.REPORT)
+    Try(PersistedJson.strictUtf8Decoder().decode(ByteBuffer.wrap(bytes)).toString).toOption

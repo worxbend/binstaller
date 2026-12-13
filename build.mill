@@ -102,6 +102,10 @@ object cli extends BinstallerModule:
     Seq(Deps.picocli, Deps.fansi)
   }
 
+  override def isolatedTestClasses: T[Seq[String]] = Task {
+    Seq("binstaller.cli.CliModuleTest")
+  }
+
   /** Version printed by `--version`. The release workflow sets BINSTALLER_VERSION. */
   def buildVersion: T[String] = Task.Input {
     Task.env.getOrElse("BINSTALLER_VERSION", "dev")

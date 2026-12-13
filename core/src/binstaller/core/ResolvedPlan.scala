@@ -42,7 +42,7 @@ final case class ResolutionOptions(
               if name == null then "<null>"
               else RenderSafety.terminalLine(name, effectiveRedactions)
             val rendered =
-              if SensitiveValueRedactions.isSensitiveName(name) then
+              if name == null || SensitiveValueRedactions.isSensitiveName(name) then
                 RenderSafety.redactedPlaceholder
               else RenderSafety.terminalLine(value, effectiveRedactions)
             s"$safeName -> $rendered"
@@ -130,7 +130,19 @@ final case class ResolvedPlan(
     policy: ResolvedPolicy,
     tools: Vector[ResolvedTool],
     redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-)
+):
+
+  override def toString: String =
+    val effectiveRedactions =
+      if redactions == null then SensitiveValueRedactions.empty else redactions
+    val safePolicy =
+      if policy == null then "null"
+      else RenderSafety.terminalLine(policy.toString, effectiveRedactions)
+    val safeTools =
+      if tools == null then "null"
+      else RenderSafety.terminalLine(tools.toString, effectiveRedactions)
+    val safeRedactions = if redactions == null then "null" else redactions.toString
+    s"ResolvedPlan(policy=$safePolicy, tools=$safeTools, redactions=$safeRedactions)"
 
 /**
  * Resolved profile-wide policy used by apply execution.

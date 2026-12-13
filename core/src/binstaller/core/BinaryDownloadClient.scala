@@ -139,9 +139,14 @@ object BinaryDownloadLimits:
   private[core] def timeoutMessage(timeout: Duration): String =
     s"download body timed out after ${TimeoutDuration.format(timeout)}"
 
-  private[core] def invalidLimitsMessage(limits: BinaryDownloadLimits): Option[String] =
+  private[core] def invalidLimitsMessage(
+      limits: BinaryDownloadLimits,
+      formatTimeout: Duration => String = timeoutMessage
+  ): Option[String] =
     if limits == null then Some("download limits must not be null")
     else if limits.maxBytes < 1L then
       Some(s"download maxBytes must be at least 1, got ${limits.maxBytes}")
     else if limits.bodyTimeout == null then Some("download bodyTimeout must not be null")
+    else if TimeoutDuration.isNonPositive(limits.bodyTimeout) then
+      Some(formatTimeout(limits.bodyTimeout))
     else None

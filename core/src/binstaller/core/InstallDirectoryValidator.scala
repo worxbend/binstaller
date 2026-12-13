@@ -5,7 +5,6 @@ import binstaller.config.ToolName
 import binstaller.config.ValidationError
 
 import java.nio.file.Path
-import scala.collection.mutable
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -14,8 +13,8 @@ private[core] object InstallDirectoryValidator:
 
   def validate(
       policy: ResolvedPolicy,
-      indexedTools: Vector[(ResolvedTool, Int)],
-      bystanderRawDirs: Vector[(ToolName, String)]
+      indexedTools: Vector[IndexedResolvedTool],
+      bystanderRawDirs: Vector[BystanderInstallDir]
   ): Vector[ValidationError] =
     val (appsDirResult, normalizedActive) = normalizeActiveTools(policy, indexedTools)
     val containmentAndNesting             = appsDirResult match
@@ -24,30 +23,38 @@ private[core] object InstallDirectoryValidator:
         val containment = normalizedActive.flatMap: entry =>
           containmentErrors(entry, appsDir)
         containment ++ nestedInstallDirectoryErrors(normalizedActive)
-    val bystanderDirs = normalizeBystanderDirs(bystanderRawDirs)
-    containmentAndNesting ++ bystanderOverlapErrors(normalizedActive, bystanderDirs)
+    val bystanderIndex = indexBystanders(bystanderRawDirs)
+    containmentAndNesting ++ bystanderOverlapErrors(normalizedActive, bystanderIndex)
 
   private final case class NormalizedActiveTool(
       tool: ResolvedTool,
-      index: Int,
+      manifestIndex: Int,
       validatedPath: Either[Vector[ValidationError], Path],
       comparablePath: Option[Path]
   )
+
+  private final case class ComparableActiveTool(
+      toolName: ToolName,
+      manifestIndex: Int,
+      installDir: Path
+  )
+
+  private final case class OrderedMessage(order: Int, message: String)
 
   private def installDirPath(index: Int): String = s"spec.plan[$index].spec.installDir"
 
   private def normalizeActiveTools(
       policy: ResolvedPolicy,
-      indexedTools: Vector[(ResolvedTool, Int)]
+      indexedTools: Vector[IndexedResolvedTool]
   ): (Either[Vector[ValidationError], Path], Vector[NormalizedActiveTool]) =
     val appsDir = normalizedPath(policy.appsDir, "spec.policy.appsDir", "appsDir")
-    val entries = indexedTools.map: (tool, index) =>
-      val path       = installDirPath(index)
-      val validated  = normalizedPath(tool.installDir, path, "installDir")
+    val entries = indexedTools.map: indexed =>
+      val path       = installDirPath(indexed.manifestIndex)
+      val validated  = normalizedPath(indexed.tool.installDir, path, "installDir")
       val comparable = validated match
         case Right(resolved) => Some(resolved)
-        case Left(_)         => normalizedBarePath(tool.installDir)
-      NormalizedActiveTool(tool, index, validated, comparable)
+        case Left(_)         => normalizedBarePath(indexed.tool.installDir)
+      NormalizedActiveTool(indexed.tool, indexed.manifestIndex, validated, comparable)
     appsDir -> entries
 
   /**
@@ -60,7 +67,7 @@ private[core] object InstallDirectoryValidator:
       entry: NormalizedActiveTool,
       appsDir: Path
   ): Vector[ValidationError] =
-    val path = installDirPath(entry.index)
+    val path = installDirPath(entry.manifestIndex)
     entry.validatedPath match
       case Left(errors)                               => errors
       case Right(installDir) if installDir == appsDir =>
@@ -73,99 +80,68 @@ private[core] object InstallDirectoryValidator:
       entries: Vector[NormalizedActiveTool]
   ): Vector[ValidationError] =
     val comparable = entries.flatMap: entry =>
-      entry.comparablePath.map(path => (entry.tool, entry.index, path))
-    val byPath = indexOwnersByPath(comparable)
-    comparable.flatMap: (tool, index, installDir) =>
-      nestedErrorsForTool(tool.name, index, installDir, byPath)
-
-  private def indexOwnersByPath(
-      comparable: Vector[(ResolvedTool, Int, Path)]
-  ): Map[Path, Vector[(ToolName, Int)]] =
-    val byPath = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-    comparable.foreach: (tool, index, path) =>
-      val _ = byPath.getOrElseUpdate(path, mutable.ArrayBuffer.empty) += (tool.name -> index)
-    byPath.view.mapValues(_.toVector).toMap
+      entry.comparablePath.map(ComparableActiveTool(entry.tool.name, entry.manifestIndex, _))
+    val activeIndex = PathOwnerIndex.build(
+      comparable.map(item => (item.installDir, item.toolName, item.manifestIndex))
+    )
+    comparable.flatMap: item =>
+      nestedErrorsForTool(item, activeIndex)
 
   private def nestedErrorsForTool(
-      toolName: ToolName,
-      index: Int,
-      installDir: Path,
-      byPath: Map[Path, Vector[(ToolName, Int)]]
-  ): Vector[ValidationError] =
-    val matched = ancestors(installDir)
-      .flatMap(ancestor => byPath.getOrElse(ancestor, Vector.empty).iterator)
-      .filter(_._1 != toolName)
-      .toVector
-      .sortBy(_._2)
-    matched.map: (otherName, _) =>
+      item: ComparableActiveTool,
+      activeIndex: PathOwnerIndex[ToolName]
+  ): Vector[ValidationError] = activeIndex
+    .ownersAtOrAbove(item.installDir)
+    .filter(_.owner != item.toolName)
+    .toVector
+    .sortBy(_.order)
+    .map: matched =>
       ValidationError(
-        installDirPath(index),
-        s"installDir must not be nested inside tool '$otherName' installDir"
+        installDirPath(item.manifestIndex),
+        s"installDir must not be nested inside tool '${matched.owner}' installDir"
       )
 
   // A bystander whose installDir does not come out as a clean path is left out, because it is not
   // part of this run and must not fail it.
-  private def normalizeBystanderDirs(
-      bystanderRawDirs: Vector[(ToolName, String)]
-  ): Vector[(ToolName, Path)] = bystanderRawDirs.flatMap: (name, rawInstallDir) =>
-    normalizedPath(rawInstallDir, "installDir", "installDir").toOption.map(name -> _)
+  private def indexBystanders(
+      bystanderRawDirs: Vector[BystanderInstallDir]
+  ): PathOwnerIndex[ToolName] =
+    val normalized = bystanderRawDirs.flatMap: bystander =>
+      normalizedPath(bystander.rawInstallDir, "installDir", "installDir")
+        .toOption
+        .map(_ -> bystander.toolName)
+    PathOwnerIndex.fromOrdered(normalized)
 
   // Only a selected tool can be installed by this run, so only a pair with one in it is reported,
   // and at the selected tool's own path. Both directions destroy an install: the selected tool's
   // replace step swaps out the whole directory it names, whatever lives inside it.
   private def bystanderOverlapErrors(
       entries: Vector[NormalizedActiveTool],
-      bystanders: Vector[(ToolName, Path)]
+      bystanders: PathOwnerIndex[ToolName]
   ): Vector[ValidationError] =
     if bystanders.isEmpty then Vector.empty
-    else
-      val (bystandersByPath, bystandersUnderAncestor) = indexBystanders(bystanders)
-      entries.flatMap: entry =>
-        overlapsForTool(entry, bystandersByPath, bystandersUnderAncestor)
-
-  private def indexBystanders(
-      bystanders: Vector[(ToolName, Path)]
-  ): (Map[Path, Vector[(ToolName, Int)]], Map[Path, Vector[(ToolName, Int)]]) =
-    val bystandersByPath        = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-    val bystandersUnderAncestor = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-    bystanders.zipWithIndex.foreach:
-      case ((name, bystanderDir), bystanderIndex) =>
-        val _ = bystandersByPath
-          .getOrElseUpdate(bystanderDir, mutable.ArrayBuffer.empty) += (name -> bystanderIndex)
-        strictAncestors(bystanderDir).foreach: ancestor =>
-          val _ = bystandersUnderAncestor
-            .getOrElseUpdate(ancestor, mutable.ArrayBuffer.empty) += (name -> bystanderIndex)
-    (
-      bystandersByPath.view.mapValues(_.toVector).toMap,
-      bystandersUnderAncestor.view.mapValues(_.toVector).toMap
-    )
+    else entries.flatMap(overlapsForTool(_, bystanders))
 
   private def overlapsForTool(
       entry: NormalizedActiveTool,
-      bystandersByPath: Map[Path, Vector[(ToolName, Int)]],
-      bystandersUnderAncestor: Map[Path, Vector[(ToolName, Int)]]
+      bystanders: PathOwnerIndex[ToolName]
   ): Vector[ValidationError] = entry.comparablePath match
     case None             => Vector.empty
     case Some(installDir) =>
-      val nestedMatches = ancestors(installDir)
-        .flatMap(ancestor => bystandersByPath.getOrElse(ancestor, Vector.empty).iterator)
-        .map: (name, bystanderIndex) =>
-          bystanderIndex -> s"installDir must not be nested inside tool '${name.value}' installDir"
-      val containingMatches = bystandersUnderAncestor
-        .getOrElse(installDir, Vector.empty)
-        .iterator
-        .map: (name, bystanderIndex) =>
-          bystanderIndex -> s"installDir must not contain the installDir of tool '${name.value}'"
+      val nestedMatches = bystanders.ownersAtOrAbove(installDir).map: matched =>
+        OrderedMessage(
+          matched.order,
+          s"installDir must not be nested inside tool '${matched.owner.value}' installDir"
+        )
+      val containingMatches = bystanders.ownersStrictlyBelow(installDir).map: matched =>
+        OrderedMessage(
+          matched.order,
+          s"installDir must not contain the installDir of tool '${matched.owner.value}'"
+        )
       (nestedMatches ++ containingMatches)
         .toVector
-        .sortBy(_._1)
-        .map((_, message) => ValidationError(installDirPath(entry.index), message))
-
-  private def ancestors(path: Path): Iterator[Path] =
-    Iterator.iterate(path)(_.getParent).takeWhile(_ != null)
-
-  private def strictAncestors(path: Path): Iterator[Path] =
-    Option(path.getParent).iterator.flatMap(ancestors)
+        .sortBy(_.order)
+        .map(matched => ValidationError(installDirPath(entry.manifestIndex), matched.message))
 
   private def normalizedBarePath(value: String): Option[Path] =
     Try(Path.of(value).toAbsolutePath.normalize()).toOption

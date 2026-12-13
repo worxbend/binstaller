@@ -8,6 +8,7 @@ import java.io.StringReader
 import java.io.StringWriter
 import java.io.Writer
 import java.nio.file.Path
+import java.util.Objects
 import scala.collection.mutable
 import scala.util.Using
 
@@ -40,7 +41,9 @@ object InstalledMetadata:
   private val checksumPathOffset: Int      = Sha256Digest.hexLength + checksumSeparatorLength
 
   /** Render `.binstaller-version` as a single trimmed line terminated by a newline. */
-  def renderVersionFile(version: String): String = s"${trimSpaces(version)}\n"
+  def renderVersionFile(version: String): String =
+    val validVersion = Objects.requireNonNull(version, "version must not be null")
+    s"${trimSpaces(validVersion)}\n"
 
   /** Parse `.binstaller-version` as a trimmed non-empty single line without ISO control chars. */
   def parseVersionFile(content: String): Option[String] =
@@ -56,8 +59,10 @@ object InstalledMetadata:
       artifactSha256: Sha256Digest,
       fileChecksums: Vector[InstalledFileChecksum]
   ): String =
-    val writer = StringWriter()
-    writeChecksumFile(writer, artifactSha256, fileChecksums)
+    val validArtifact  = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
+    val validChecksums = Objects.requireNonNull(fileChecksums, "fileChecksums must not be null")
+    val writer         = StringWriter()
+    writeChecksumFile(writer, validArtifact, validChecksums)
     writer.toString
 
   /**
@@ -126,11 +131,23 @@ object InstalledMetadata:
 
   /** Whether `resolved` sits inside `installRoot` at or beneath a reserved metadata filename. */
   private[core] def isReservedMetadataPath(installRoot: Path, resolved: Path): Boolean =
-    val normalizedRoot     = installRoot.toAbsolutePath.normalize()
-    val normalizedResolved = resolved.toAbsolutePath.normalize()
+    isReservedMetadataPathNormalized(
+      installRoot.toAbsolutePath.normalize(),
+      resolved.toAbsolutePath.normalize()
+    )
+
+  /**
+   * Whether already-normalized absolute `normalizedResolved` sits strictly inside
+   * already-normalized absolute `normalizedRoot` at or beneath a reserved metadata filename.
+   */
+  private[core] def isReservedMetadataPathNormalized(
+      normalizedRoot: Path,
+      normalizedResolved: Path
+  ): Boolean =
+    val rootCount = normalizedRoot.getNameCount
     normalizedResolved.startsWith(normalizedRoot) &&
-    normalizedResolved != normalizedRoot &&
-    isReservedMetadataTarget(normalizedRoot.relativize(normalizedResolved))
+    normalizedResolved.getNameCount > rootCount &&
+    metadataFileNames.contains(normalizedResolved.getName(rootCount).toString)
 
   /** Normalize a relative path string into `/`-separated form for checksum coverage matching. */
   private[core] def normalizeRelativePathString(rawPath: String): Option[String] =

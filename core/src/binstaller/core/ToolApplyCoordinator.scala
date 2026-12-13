@@ -2,6 +2,7 @@ package binstaller.core
 
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
+import binstaller.config.ToolName
 
 import java.util.concurrent.ConcurrentHashMap
 import ox.Ox
@@ -25,9 +26,9 @@ private[core] trait ApplyLifecycleHooks:
   def onTerminal(
       terminal: TerminalToolResult,
       eventContext: InstallerEventContext
-  ): Either[String, Unit]
+  ): Either[ApplyStateError, Unit]
 
-  def finish(): Option[String]
+  def finish(): Option[ApplyStateError]
 
 private[core] object ApplyLifecycleHooks:
 
@@ -44,9 +45,9 @@ private[core] object ApplyLifecycleHooks:
     def onTerminal(
         terminal: TerminalToolResult,
         eventContext: InstallerEventContext
-    ): Either[String, Unit] = Right(())
+    ): Either[ApplyStateError, Unit] = Right(())
 
-    def finish(): Option[String] = None
+    def finish(): Option[ApplyStateError] = None
 
 private[core] final case class ApplyRunContext(
     policy: ResolvedPolicy,
@@ -61,18 +62,22 @@ private[core] final case class ApplyRunContext(
   def withSerializedEvents(using Ox, BufferCapacity): ApplyRunContext =
     copy(eventContext = eventContext.serialized)
 
-  def prepareOptions: ToolPrepareOptions = ToolPrepareOptions(
+  def prepareOptions(
+      tracker: ToolPreparationTracker = ToolPreparationTracker.noop
+  ): ToolPrepareOptions = ToolPrepareOptions(
+    appsDir = policy.appsDir,
     verboseOutput = verboseOutput,
     redactions = redactions,
     eventContext = eventContext,
-    forceInstalled = forceInstalled
+    forceInstalled = forceInstalled,
+    tracker = tracker
   )
 
 private[core] final case class ObservedInstallResults(
     lines: Vector[String],
     results: Vector[TerminalToolResult],
     skippedTools: Int,
-    persistenceError: Option[String],
+    persistenceError: Option[ApplyStateError],
     transitions: Vector[VersionTransition]
 ):
 
@@ -110,7 +115,7 @@ private[core] object ToolApplyCoordinator:
  */
 private[core] final class ToolApplyCoordinator(
     pipeline: ToolInstallPipeline,
-    fileSystem: InstallFileSystem
+    fileSystem: InstallPathProbe & InstalledMetadataPort
 ):
 
   def executePlan(plan: ResolvedPlan, context: ApplyRunContext): InstallerResult =
@@ -123,7 +128,11 @@ private[core] final class ToolApplyCoordinator(
         val flushError              = context.hooks.finish()
         val persistenceError        = observed.persistenceError.orElse(flushError)
         val lines                   = preSkipped.map(_.line) ++ observed.lines ++
-          persistenceError.map(message => s"state write failed: $message").toVector
+          persistenceError
+            .map(error =>
+              s"state write failed: ${ApplyStateError.render(error, context.redactions)}"
+            )
+            .toVector
         val status =
           if observed.results.exists(_.isFailed) || persistenceError.nonEmpty then
             InstallerRunStatus.Failed
@@ -154,30 +163,25 @@ private[core] final class ToolApplyCoordinator(
       val skipped = Vector.newBuilder[RecordedToolSkip]
       val pending = Vector.newBuilder[ResolvedTool]
       tools.foreach: tool =>
-        context.hooks.preSkipReason(tool, fileSystem) match
-          case Some(reason) =>
-            val _ = skipped += ApplyEventAdapter.recordSkippedTool(
-              tool,
-              reason,
-              fileSystem,
-              context.redactions,
-              context.hooks.stateFilePath,
-              context.eventContext
-            )
-          case None =>
-            if InstalledToolProbe.isPreDownloadUpToDate(tool, fileSystem) then
-              context.hooks.onVerifiedSkip(tool)
-              val _ = skipped += ApplyEventAdapter.recordSkippedTool(
-                tool,
-                ApplyEventAdapter.alreadyInstalledReason(tool),
-                fileSystem,
-                context.redactions,
-                context.hooks.stateFilePath,
-                context.eventContext
-              )
-            else
-              val _ = pending += tool
+        preDownloadSkipReason(tool, context) match
+          case Some(reason) => val _ = skipped += recordSkip(tool, reason, context)
+          case None         => val _ = pending += tool
       (skipped.result(), pending.result())
+
+  private def preDownloadSkipReason(
+      tool: ResolvedTool,
+      context: ApplyRunContext
+  ): Option[String] = context.hooks.preSkipReason(tool, fileSystem).orElse:
+    if InstalledToolProbe.isPreDownloadUpToDate(tool, fileSystem) then
+      context.hooks.onVerifiedSkip(tool)
+      Some(ApplyEventAdapter.alreadyInstalledReason(tool))
+    else None
+
+  private def recordSkip(
+      tool: ResolvedTool,
+      reason: String,
+      context: ApplyRunContext
+  ): RecordedToolSkip = ApplyEventAdapter.recordSkippedTool(tool, reason, fileSystem, context)
 
   private def installTools(
       tools: Vector[ResolvedTool],
@@ -185,25 +189,34 @@ private[core] final class ToolApplyCoordinator(
   ): ObservedInstallResults =
     if tools.isEmpty then ObservedInstallResults.empty
     else
-      val ownedStages = ConcurrentHashMap.newKeySet[StagedInstall]()
-      try supervised:
+      val ownedStages     = ConcurrentHashMap.newKeySet[StagedInstall]()
+      val activeDownloads = ConcurrentHashMap.newKeySet[ToolName]()
+      try
+        supervised:
           given BufferCapacity  = BufferCapacity(context.applyParallelism.value)
           val serializedContext = context.withSerializedEvents
           val firstSudoIndex    =
             tools.indexWhere(_.symlinks.exists(_.privilege == SymlinkPrivilege.Sudo))
-          if firstSudoIndex < 0 then installStreaming(tools, serializedContext, ownedStages)
+          if firstSudoIndex < 0 then
+            installStreaming(tools, serializedContext, ownedStages, activeDownloads)
           else if firstSudoIndex == 0 then
-            installWithSudoBarrier(tools, serializedContext, ownedStages)
+            installWithSudoBarrier(tools, serializedContext, ownedStages, activeDownloads)
           else
             // Stream non-sudo prefix tools with O(parallelism) staging bounds before entering the
             // prepare-before-finalize sudo barrier for the tail.
             val (prefix, sudoTail) = tools.splitAt(firstSudoIndex)
-            val prefixObserved     = installStreaming(prefix, serializedContext, ownedStages)
+            val prefixObserved     =
+              installStreaming(prefix, serializedContext, ownedStages, activeDownloads)
             if shouldStop(serializedContext.policy, prefixObserved) then prefixObserved
             else
-              val tailObserved = installWithSudoBarrier(sudoTail, serializedContext, ownedStages)
+              val tailObserved =
+                installWithSudoBarrier(sudoTail, serializedContext, ownedStages, activeDownloads)
               prefixObserved.merge(tailObserved)
       finally
+        // Both worker forks and the serialized event Actor have joined before cleanup runs.
+        // Any downloads still active after abrupt/external cancellation are notified here on the
+        // unserialized context because the Actor was cancelled alongside the workers.
+        OrderedToolPreparer.emitCancelledDownloads(tools, activeDownloads, context)
         // Supervision has joined every preparation task before cleanup, including cancellation or
         // early fail-fast termination. Cleanup is best effort: an I/O error while walking one
         // staged tree must not prevent attempts for the remaining trees or mask the original error.
@@ -216,13 +229,15 @@ private[core] final class ToolApplyCoordinator(
   private def installStreaming(
       tools: Vector[ResolvedTool],
       context: ApplyRunContext,
-      ownedStages: java.util.Set[StagedInstall]
+      ownedStages: java.util.Set[StagedInstall],
+      activeDownloads: java.util.Set[ToolName]
   ): ObservedInstallResults = OrderedToolPreparer.runInOrder(
     tools,
     pipeline,
     context,
     ownedStages,
-    ObservedInstallResults.empty
+    ObservedInstallResults.empty,
+    outerActiveDownloads = Some(activeDownloads)
   ): (current, _, prepared) =>
     val updated = finalizeOnePreparedResult(current, prepared, context)
     discardPrepared(prepared, ownedStages)
@@ -237,7 +252,8 @@ private[core] final class ToolApplyCoordinator(
   private def installWithSudoBarrier(
       tools: Vector[ResolvedTool],
       context: ApplyRunContext,
-      ownedStages: java.util.Set[StagedInstall]
+      ownedStages: java.util.Set[StagedInstall],
+      activeDownloads: java.util.Set[ToolName]
   ): ObservedInstallResults =
     val failFast        = context.policy.continueOnError == PolicyOverride.Disabled
     val preparedResults = OrderedToolPreparer.runInOrder(
@@ -245,7 +261,8 @@ private[core] final class ToolApplyCoordinator(
       pipeline,
       context,
       ownedStages,
-      Vector.newBuilder[PreparedToolResult]
+      Vector.newBuilder[PreparedToolResult],
+      outerActiveDownloads = Some(activeDownloads)
     ): (collected, _, prepared) =>
       val _    = collected += prepared
       val step = prepared match
@@ -279,40 +296,42 @@ private[core] final class ToolApplyCoordinator(
   ): ObservedInstallResults = prepared match
     case PreparedToolResult.Skipped(tool, reason, verbose) =>
       context.hooks.onVerifiedSkip(tool)
-      val skipped = ApplyEventAdapter.recordSkippedTool(
-        tool,
-        reason,
-        fileSystem,
-        context.redactions,
-        context.hooks.stateFilePath,
-        context.eventContext
-      )
+      val skipped = recordSkip(tool, reason, context)
       observed.copy(
         lines = observed.lines ++ verbose :+ skipped.line,
         skippedTools = observed.skippedTools + 1,
         transitions = observed.transitions :+ skipped.transition
       )
     case PreparedToolResult.Failed(tool, error, verbose) =>
-      val previousVersion =
-        VersionTransition.readPreviousVersion(tool, fileSystem, context.redactions)
-      val outcome    = Left(error)
-      val transition =
-        ApplyEventAdapter.transitionForOutcome(tool, previousVersion, outcome, context.redactions)
-      appendFinalizedResult(observed, FinalizedTool(verbose, outcome, transition), context)
+      finalizeOutcome(observed, tool, verbose, context)(Left(error))
     case PreparedToolResult.Ready(tool, stagedInstall, download, verbose) =>
-      val previousVersion =
-        VersionTransition.readPreviousVersion(tool, fileSystem, context.redactions)
-      val outcome = pipeline.completePreparedTool(
-        context.policy,
-        tool,
-        stagedInstall,
-        download,
-        context.eventContext,
-        context.redactions
+      finalizeOutcome(observed, tool, verbose, context)(
+        pipeline.completePreparedTool(
+          context.policy,
+          tool,
+          stagedInstall,
+          download,
+          context.eventContext,
+          context.redactions
+        )
       )
-      val transition =
-        ApplyEventAdapter.transitionForOutcome(tool, previousVersion, outcome, context.redactions)
-      appendFinalizedResult(observed, FinalizedTool(verbose, outcome, transition), context)
+
+  private def finalizeOutcome(
+      observed: ObservedInstallResults,
+      tool: ResolvedTool,
+      verbose: Vector[String],
+      context: ApplyRunContext
+  )(outcome: => Either[ToolInstallError, TerminalToolResult.Completed]): ObservedInstallResults =
+    val previousVersion =
+      VersionTransition.readPreviousVersion(tool, fileSystem, context.redactions)
+    val resolvedOutcome = outcome
+    val transition      = ApplyEventAdapter.transitionForOutcome(
+      tool,
+      previousVersion,
+      resolvedOutcome,
+      context.redactions
+    )
+    appendFinalizedResult(observed, FinalizedTool(verbose, resolvedOutcome, transition), context)
 
   private def shouldStop(policy: ResolvedPolicy, observed: ObservedInstallResults): Boolean =
     observed.persistenceError.nonEmpty || stoppedAfterFailure(policy, observed.results)
@@ -340,16 +359,11 @@ private[core] final class ToolApplyCoordinator(
   ): ObservedInstallResults =
     val terminal = ApplyEventAdapter.terminalResult(finalized.outcome, context.redactions)
     context.eventContext.emit(ApplyEventAdapter.toolResultEvent(terminal, context.redactions))
-    val terminalLines = Vector(TerminalToolResult.line(terminal, context.redactions))
-    context.hooks.onTerminal(terminal, context.eventContext) match
-      case Left(message) => observed.copy(
-          lines = observed.lines ++ finalized.verbose ++ terminalLines,
-          results = observed.results :+ terminal,
-          persistenceError = Some(RenderSafety.display(message, context.redactions)),
-          transitions = observed.transitions :+ finalized.transition
-        )
-      case Right(()) => observed.copy(
-          lines = observed.lines ++ finalized.verbose ++ terminalLines,
-          results = observed.results :+ terminal,
-          transitions = observed.transitions :+ finalized.transition
-        )
+    val terminalLines    = Vector(TerminalToolResult.line(terminal, context.redactions))
+    val persistenceError = context.hooks.onTerminal(terminal, context.eventContext).left.toOption
+    observed.copy(
+      lines = observed.lines ++ finalized.verbose ++ terminalLines,
+      results = observed.results :+ terminal,
+      persistenceError = observed.persistenceError.orElse(persistenceError),
+      transitions = observed.transitions :+ finalized.transition
+    )

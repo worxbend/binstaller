@@ -70,10 +70,8 @@ enum ApplyStateToolStatus(val value: String):
 object ApplyStateToolStatus:
 
   /** Parse a serialized status, or `None` if the string is not one this version writes. */
-  def fromString(value: String): Option[ApplyStateToolStatus] = value match
-    case Completed.value => Some(Completed)
-    case Failed.value    => Some(Failed)
-    case _               => None
+  def fromString(value: String): Option[ApplyStateToolStatus] =
+    ApplyStateToolStatus.values.find(_.value == value)
 
   given ReadWriter[ApplyStateToolStatus] = PersistedJson.strictReadWriter(
     readwriter[String].bimap[ApplyStateToolStatus](

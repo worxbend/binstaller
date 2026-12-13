@@ -38,7 +38,7 @@ private[config] object YamlDecode:
     val decoded = list.value.zipWithIndex.map:
       case (YamlValue.Str(value), _) => DecodeResult.valid(value)
       case (_, index) => DecodeResult.invalid("", s"$path[$index]", "value must be a string")
-    DecodeResult(decoded.map(_.value), list.errors ++ decoded.flatMap(_.errors))
+    DecodeResult(decoded.map(_.value), list.issues ++ decoded.flatMap(_.issues))
 
   def optionalStringMap(
       map: YamlMap,
@@ -54,7 +54,7 @@ private[config] object YamlDecode:
             DecodeResult.invalid("", s"$path.$childKey", "value must be a string")
       DecodeResult(
         VectorMap.from(decoded.map((childKey, result) => childKey -> result.value)),
-        child.errors ++ decoded.flatMap((_, result) => result.errors)
+        child.issues ++ decoded.flatMap((_, result) => result.issues)
       )
 
   def requiredString(map: YamlMap, key: String, path: String): DecodeResult[String] =
@@ -99,7 +99,7 @@ private[config] object YamlDecode:
       fallback: A,
       render: A => String
   ): DecodeResult[A] =
-    if input.errors.nonEmpty then DecodeResult(fallback, input.errors)
+    if input.issues.nonEmpty then DecodeResult(fallback, input.issues)
     else matchEnum(input.value, path, values, fallback, render)
 
   def optionalEnumValue[A](
@@ -109,24 +109,19 @@ private[config] object YamlDecode:
       fallback: A,
       render: A => String
   ): DecodeResult[A] =
-    if input.errors.nonEmpty then DecodeResult(fallback, input.errors)
+    if input.issues.nonEmpty then DecodeResult(fallback, input.issues)
     else
       input.value match
         case None        => DecodeResult.valid(fallback)
         case Some(value) => matchEnum(value, path, values, fallback, render)
 
-  private val unknownFieldPrefix = "unknown field "
-
-  /** Whether `error` reports a key the schema does not have, rather than a failed value. */
-  def isUnknownField(error: ValidationError): Boolean = error.message.startsWith(unknownFieldPrefix)
-
   def unknownKeyErrors(
       map: YamlMap,
       path: String,
       allowed: Set[String]
-  ): Vector[ValidationError] = map.keySet.diff(allowed).toVector.sorted.map: key =>
+  ): Vector[DecodeIssue] = map.keySet.diff(allowed).toVector.sorted.map: key =>
     val fieldPath = if path == "$" then key else s"$path.$key"
-    ValidationError(fieldPath, s"$unknownFieldPrefix'$key'")
+    DecodeIssue.NonPlaceholder(ValidationError(fieldPath, s"unknown field '$key'"))
 
   /**
    * Decode an optional nested block, rejecting unknown keys inside it.
@@ -145,7 +140,7 @@ private[config] object YamlDecode:
   )(decode: (YamlMap, DecodeResult.Accumulator) => A): DecodeResult[Option[A]] = map.get(key) match
     case None        => DecodeResult.valid(None)
     case Some(value) => DecodeResult.accumulateFrom(asMap(value, path)): (blockMap, acc) =>
-        acc.report(unknownKeyErrors(blockMap, path, allowed))
+        acc.reportIssues(unknownKeyErrors(blockMap, path, allowed))
         Some(decode(blockMap, acc))
 
   /**
@@ -166,7 +161,7 @@ private[config] object YamlDecode:
         case (value, index) =>
           val itemPath = s"$path[$index]"
           val decoded  = DecodeResult.accumulateFrom(asMap(value, itemPath)): (item, itemAcc) =>
-            itemAcc.report(unknownKeyErrors(item, itemPath, allowed))
+            itemAcc.reportIssues(unknownKeyErrors(item, itemPath, allowed))
             decodeItem(item, itemPath, itemAcc)
           acc(decoded)
 
@@ -178,10 +173,8 @@ private[config] object YamlDecode:
       render: A => String
   ): DecodeResult[A] = values.find(candidate => render(candidate) == value) match
     case Some(candidate) => DecodeResult.valid(candidate)
-    case None            => DecodeResult(
+    case None            => DecodeResult.invalid(
         fallback,
-        Vector(ValidationError(
-          path,
-          s"unsupported value '$value', expected one of ${values.map(render).mkString(", ")}"
-        ))
+        path,
+        s"unsupported value '$value', expected one of ${values.map(render).mkString(", ")}"
       )

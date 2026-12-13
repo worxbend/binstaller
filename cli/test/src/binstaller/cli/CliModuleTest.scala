@@ -1076,6 +1076,36 @@ object CliModuleTest extends TestSuite:
       assertNpeContains("out")(CliModule.run(Vector.empty, null, err))
       assertNpeContains("err")(CliModule.run(Vector.empty, out, null))
 
+    test("public CliModule.run executes help, version, and bare usage in Plain output"):
+      def runPublic(args: Vector[String]): CliRunResult =
+        val outBuffer = StringWriter()
+        val errBuffer = StringWriter()
+        val exitCode  = CliModule.run(
+          args,
+          PrintWriter(outBuffer, true),
+          PrintWriter(errBuffer, true)
+        )
+        CliRunResult(exitCode, outBuffer.toString, errBuffer.toString)
+
+      val help = runPublic(Vector("--help"))
+      assert(help.exitCode == 0)
+      assert(help.out.contains("binstaller"))
+      assert(help.out.contains("Usage:"))
+      assert(!help.out.contains("\u001b["))
+      assert(help.err.isEmpty)
+
+      val version = runPublic(Vector("--version"))
+      assert(version.exitCode == 0)
+      assert(version.out.trim.matches("binstaller \\S+"))
+      assert(!version.out.contains("\u001b["))
+      assert(version.err.isEmpty)
+
+      val empty = runPublic(Vector.empty)
+      assert(empty.exitCode == CommandLine.ExitCode.USAGE)
+      assert(empty.out.contains("Usage:"))
+      assert(!empty.out.contains("\u001b["))
+      assert(empty.err.isEmpty)
+
     test("apply writes an in-place progress row with terminal auto-wrap off"):
       // A row wider than the terminal would otherwise wrap, and `\r` only returns to the start of
       // the last physical line, so every update would leave a stale line behind.
@@ -2137,6 +2167,36 @@ object CliModuleTest extends TestSuite:
       assert(!dirtyUrlName.contains("\n"))
       assert(dirtyUrlName.contains("tool?[31m name"))
 
+      // 5) progressRatio is total for non-positive totals and fileName trims trailing slashes.
+      assert(ProgressRowFormatter.progressRatio(0L, 0L) == 0.0)
+      assert(!ProgressRowFormatter.progressRatio(0L, 0L).isNaN)
+      assert(ProgressRowFormatter.progressRatio(-1L, -1L) == 0.0)
+      assert(ProgressRowFormatter.progressRatio(50L, -10L) == 0.0)
+      assert(ProgressRowFormatter.progressRatio(50L, 0L) == 0.0)
+      assert(ProgressRowFormatter.progressRatio(-5L, 100L) == 0.0)
+      assert(ProgressRowFormatter.progressRatio(50L, 100L) == 0.5)
+      assert(ProgressRowFormatter.progressRatio(150L, 100L) == 1.0)
+
+      val trailingSlash = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/bin/tool.tar.gz/",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(trailingSlash.contains("alpha (1.0.0) tool.tar.gz ["))
+
+      val multiSlashFallback = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid///",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(multiSlashFallback.contains("alpha (1.0.0) download ["))
+
     test("CliApplyEventRenderer handles concurrent finish reset and Plain concurrent output"):
       val alpha = ToolName.trusted("alpha")
       val beta  = ToolName.trusted("beta")
@@ -2535,6 +2595,92 @@ object CliModuleTest extends TestSuite:
                 res
           )
         assert(echoRestored.get())
+        assert(Thread.currentThread().isInterrupted)
+      finally
+        val _ = Thread.interrupted()
+
+    test(
+      "terminal sudo preserves primary IOException and InterruptedException and removes shutdown hook when echo restore throws"
+    ):
+      val registeredHook   = java.util.concurrent.atomic.AtomicReference[Option[Thread]](None)
+      val unregisteredHook = java.util.concurrent.atomic.AtomicReference[Option[Thread]](None)
+      val restoreAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+      def throwingEchoRestore(enabled: Boolean): Either[String, Unit] =
+        if !enabled then Right(())
+        else
+          restoreAttempted.set(true)
+          throw RuntimeException("secondary echo restore failure")
+
+      // 1) Primary IOException is preserved and the registered shutdown hook is removed.
+      val ioError = assertThrows[IOException]:
+        val _ = TerminalSudoCredentialProvider.withEchoRestoreHook(
+          setEcho = throwingEchoRestore,
+          registerShutdownHook = hook => registeredHook.set(Some(hook)),
+          unregisterShutdownHook = hook => unregisteredHook.set(Some(hook))
+        )(throw IOException("primary tty io failure"))
+      assert(Option(ioError.getMessage).contains("primary tty io failure"))
+      assert(restoreAttempted.get())
+      assert(registeredHook.get().nonEmpty)
+      assert(registeredHook.get() == unregisteredHook.get())
+
+      val failingIoInput = new java.io.InputStream:
+        override def read(): Int = throw IOException("primary stream read failure")
+      val ioOut         = ByteArrayOutputStream()
+      val streamIoError = assertThrows[IOException]:
+        val _ = TerminalSudoCredentialProvider.readPasswordWithEchoToggle(
+          "sudo symlink",
+          failingIoInput,
+          ioOut,
+          throwingEchoRestore
+        )
+      assert(Option(streamIoError.getMessage).contains("primary stream read failure"))
+
+      // 2) Primary InterruptedException and interrupt status are preserved, echo restore runs with
+      //    deferred interrupt, and the shutdown hook is still removed.
+      registeredHook.set(None)
+      unregisteredHook.set(None)
+      val sawClearInterrupt = java.util.concurrent.atomic.AtomicBoolean(false)
+      def checkingThrowingEchoRestore(enabled: Boolean): Either[String, Unit] =
+        if !enabled then Right(())
+        else
+          sawClearInterrupt.set(!Thread.currentThread().isInterrupted)
+          throw RuntimeException("secondary echo restore failure")
+
+      try
+        val interruptError = assertThrows[InterruptedException]:
+          val _ = TerminalSudoCredentialProvider.withEchoRestoreHook(
+            setEcho = checkingThrowingEchoRestore,
+            registerShutdownHook = hook => registeredHook.set(Some(hook)),
+            unregisterShutdownHook = hook => unregisteredHook.set(Some(hook))
+          ) {
+            Thread.currentThread().interrupt()
+            throw InterruptedException("primary tty interrupt")
+          }
+        assert(Option(interruptError.getMessage).contains("primary tty interrupt"))
+        assert(sawClearInterrupt.get())
+        assert(Thread.currentThread().isInterrupted)
+        assert(registeredHook.get().nonEmpty)
+        assert(registeredHook.get() == unregisteredHook.get())
+      finally
+        val _ = Thread.interrupted()
+
+      sawClearInterrupt.set(false)
+      val interruptingInput = new java.io.InputStream:
+        override def read(): Int =
+          Thread.currentThread().interrupt()
+          throw InterruptedException("primary stream interrupt")
+      val interruptOut = ByteArrayOutputStream()
+      try
+        val streamInterruptError = assertThrows[InterruptedException]:
+          val _ = TerminalSudoCredentialProvider.readPasswordWithEchoToggle(
+            "sudo symlink",
+            interruptingInput,
+            interruptOut,
+            checkingThrowingEchoRestore
+          )
+        assert(Option(streamInterruptError.getMessage).contains("primary stream interrupt"))
+        assert(sawClearInterrupt.get())
         assert(Thread.currentThread().isInterrupted)
       finally
         val _ = Thread.interrupted()

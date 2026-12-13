@@ -11,6 +11,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
 import java.time.Instant
@@ -1506,6 +1507,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val postSudoBin   = postSudoDir.resolve("bin/post-sudo")
       Files.createDirectories(postSudoBin.getParent)
       Files.write(postSudoBin, postSudoBytes)
+      val _ =
+        Files.setPosixFilePermissions(postSudoBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       val _ = NioInstalledMetadataStore.writeToStagingDir(
         postSudoDir,
         ResolvedVersion.render(ResolvedVersion.DynamicLatestUrl(None)),
@@ -1670,6 +1673,10 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         override def isSymbolicLink(path: Path)   = { val _ = called += "isSymbolicLink"; true }
         override def existsNonSymlink(path: Path) = { val _ = called += "existsNonSymlink"; true }
         override def symlinkTarget(path: Path) = { val _ = called += "symlinkTarget"; Some(target) }
+        override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] = {
+          val _ = called += "posixPermissions"
+          Some(Set.empty)
+        }
         override def createLocalSymlink(installRoot: Path, path: Path, target: Path) = {
           val _ = called += "createLocalSymlink"
           Right(())
@@ -1716,6 +1723,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(decorator.isSymbolicLink(target))
       assert(decorator.existsNonSymlink(target))
       assert(decorator.symlinkTarget(target).contains(target))
+      assert(decorator.posixPermissions(target).contains(Set.empty))
       assert(decorator.createLocalSymlink(target, target, target).isRight)
       assert(decorator.applyExecutableModes(stage, Vector.empty).isRight)
       assert(decorator.replaceInstall(stage).isRight)
@@ -1725,7 +1733,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(decorator.readInstalledVersion(target).contains("1.0.0"))
       assert(decorator.verifyInstalledChecksums(target, meta))
       assert(decorator.hasInstalledMetadata(target))
-      assert(called.size == 16)
+      assert(called.size == 17)
 
     test(
       "throwing BinaryDownloadClient maps to DownloadFailed in both synchronous and parallel paths"
@@ -1775,6 +1783,276 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(failedCalls.get() == 1)
       assert(parRes.lines.exists(_.contains("download:")))
       assert(!parRes.lines.exists(_.contains("staging:")))
+
+    test("stageDirectBinaryFromFile refuses to overwrite an existing staged directory"):
+      val tempRoot   = tempDirectory("core-copy-binary-dir-guard")
+      val installDir = tempRoot.resolve("alpha")
+      val artifact   = tempDirectory("core-copy-binary-artifact").resolve("alpha.bin")
+      Files.writeString(artifact, "binary-payload")
+
+      val staged = InstallFileSystem.nio.stageDirectBinaryFromFile(
+        installDir,
+        createDirectories = Vector("bin/alpha"),
+        executablePath = "bin/alpha",
+        artifact = artifact
+      )
+      assert(staged match
+        case Left(InstallFileSystemError.StagingFailed(message)) =>
+          message.contains("existing directory")
+        case other => abort(s"expected StagingFailed for directory target, got $other"))
+      assert(!hasStagedInstall(tempRoot, "alpha"))
+
+      val existingFile = installDir.resolve("bin/alpha")
+      Files.createDirectories(existingFile.getParent)
+      Files.writeString(existingFile, "existing-binary")
+      val installer = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success("replacement-payload".getBytes(StandardCharsets.UTF_8)),
+        InstallFileSystem.nio
+      )
+      val installResult = installer.installTool(
+        directTool(installDir).copy(createDirectories = Vector("bin/alpha"))
+      )
+      assert(installResult match
+        case Left(ToolInstallError.StagingFailed(_, message)) =>
+          message.contains("existing directory")
+        case other => abort(s"expected StagingFailed on installTool, got $other"))
+      assert(Files.readString(existingFile) == "existing-binary")
+      assert(!hasStagedInstall(tempRoot, "alpha"))
+
+    test(
+      "intermediate symlink between appsDir and installDir fails closed at staging and replacement"
+    ):
+      val tempRoot   = tempDirectory("core-appsdir-intermediate-symlink")
+      val appsDir    = Files.createDirectories(tempRoot.resolve("apps"))
+      val outsideDir = Files.createDirectories(tempRoot.resolve("outside"))
+      val markerFile = Files.writeString(outsideDir.resolve("keep.txt"), "untouched")
+      val nestedLink = Files.createSymbolicLink(appsDir.resolve("nested"), outsideDir)
+      val installDir = nestedLink.resolve("alpha")
+      val tool       = directTool(installDir)
+      val policy     = ResolvedPolicy.restricted(appsDir.toString)
+      val installer  = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success("alpha-binary".getBytes(StandardCharsets.UTF_8)),
+        InstallFileSystem.nio
+      )
+
+      // 1) Staging-time rejection: fails closed without creating anything in outsideDir.
+      val stagedResult = installer.installPlan(ResolvedPlan(policy, Vector(tool)))
+      assert(stagedResult.status == InstallerRunStatus.Failed)
+      assert(stagedResult.lines.exists(line =>
+        line.contains("staging:") && line.contains("symbolic link")
+      ))
+      assert(!Files.exists(outsideDir.resolve("alpha")))
+      assert(!hasStagedInstall(outsideDir, "alpha"))
+      assert(Files.readString(markerFile) == "untouched")
+
+      // 2) Replacement-time rejection (TOCTOU): parent becomes a symlink after staging succeeds.
+      val toctouApps    = Files.createDirectories(tempRoot.resolve("apps-toctou"))
+      val toctouNested  = Files.createDirectories(toctouApps.resolve("nested"))
+      val toctouOutside = Files.createDirectories(tempRoot.resolve("outside-toctou"))
+      val toctouMarker  = Files.writeString(toctouOutside.resolve("keep.txt"), "untouched")
+      val toctouInstall = toctouNested.resolve("alpha")
+      val stageParent   = Files.createDirectories(tempRoot.resolve("external-stages"))
+      val replaceCalls  = java.util.concurrent.atomic.AtomicInteger(0)
+      val discardCalls  = java.util.concurrent.atomic.AtomicInteger(0)
+      var createdStage  = Option.empty[StagedInstall]
+      val swappingFs    = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          val stagingDir = Files.createTempDirectory(stageParent, ".alpha.stage-")
+          val targetFile = stagingDir.resolve(executablePath)
+          Files.createDirectories(targetFile.getParent)
+          val _ = Files.copy(artifact, targetFile)
+          // Swap the intermediate directory under appsDir to a symlink pointing outside appsDir.
+          Files.delete(toctouNested)
+          val _      = Files.createSymbolicLink(toctouNested, toctouOutside)
+          val staged = StagedInstall(stagingDir, installDir)
+          createdStage = Some(staged)
+          Right(staged)
+
+        override def replaceInstall(
+            stagedInstall: StagedInstall
+        ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
+          val _ = replaceCalls.incrementAndGet()
+          super.replaceInstall(stagedInstall)
+
+        override def discardStaged(stagedInstall: StagedInstall): Unit =
+          val _ = discardCalls.incrementAndGet()
+          super.discardStaged(stagedInstall)
+
+      val toctouInstaller = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success("alpha-binary".getBytes(StandardCharsets.UTF_8)),
+        swappingFs
+      )
+      val toctouPolicy = ResolvedPolicy.restricted(toctouApps.toString)
+      val toctouResult =
+        toctouInstaller.installPlan(ResolvedPlan(toctouPolicy, Vector(directTool(toctouInstall))))
+
+      assert(toctouResult.status == InstallerRunStatus.Failed)
+      assert(toctouResult.lines.exists(line =>
+        line.contains("replacement:") && line.contains("symbolic link")
+      ))
+      assert(replaceCalls.get() == 0)
+      assert(discardCalls.get() >= 1)
+      assert(createdStage.exists(stage => !Files.exists(stage.stagingDir)))
+      assert(!Files.exists(toctouOutside.resolve("alpha")))
+      assert(Files.readString(toctouMarker) == "untouched")
+
+      // 3) Preserved invariants: symlinked appsDir root itself and symlinked leaf installDir succeed.
+      val realApps       = Files.createDirectories(tempRoot.resolve("real-apps"))
+      val symlinkedApps  = Files.createSymbolicLink(tempRoot.resolve("apps-link"), realApps)
+      val nestedInstall  = symlinkedApps.resolve("team/alpha")
+      val appsLinkResult = installer.installPlan(
+        ResolvedPlan(
+          ResolvedPolicy.restricted(symlinkedApps.toString),
+          Vector(directTool(nestedInstall))
+        )
+      )
+      assert(appsLinkResult.status == InstallerRunStatus.Succeeded)
+      assert(Files.readString(realApps.resolve("team/alpha/bin/alpha")) == "alpha-binary")
+
+      val leafApps    = Files.createDirectories(tempRoot.resolve("leaf-apps"))
+      val leafOutside = Files.createDirectories(tempRoot.resolve("leaf-outside"))
+      val leafMarker  = Files.writeString(leafOutside.resolve("keep.txt"), "untouched")
+      val leafInstall = Files.createSymbolicLink(leafApps.resolve("alpha"), leafOutside)
+      val leafResult  = installer.installPlan(
+        ResolvedPlan(
+          ResolvedPolicy.restricted(leafApps.toString),
+          Vector(directTool(leafInstall))
+        )
+      )
+      assert(leafResult.status == InstallerRunStatus.Succeeded)
+      assert(!Files.isSymbolicLink(leafInstall))
+      assert(Files.readString(leafInstall.resolve("bin/alpha")) == "alpha-binary")
+      assert(Files.readString(leafMarker) == "untouched")
+
+    test(
+      "throwing custom InstallFileSystem stays contained as ToolInstallError under continueOnError"
+    ):
+      val tempRoot = tempDirectory("core-throwing-fs")
+      val appsDir  = Files.createDirectories(tempRoot.resolve("apps"))
+      val alphaDir = appsDir.resolve("alpha")
+      val betaDir  = appsDir.resolve("beta")
+      val alpha    = directTool(alphaDir)
+      val beta     = directTool(betaDir).copy(
+        name = toolName("beta"),
+        download = alpha.download.copy(url = "https://example.invalid/beta", filename = "beta"),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val continuePolicy = ResolvedPolicy.restricted(appsDir.toString).copy(
+        continueOnError = binstaller.config.PolicyOverride.Enabled
+      )
+      val client = RoutingBinaryDownloadClient(Map(
+        alpha.download.url -> Right("alpha-bin".getBytes(StandardCharsets.UTF_8)),
+        beta.download.url  -> Right("beta-bin".getBytes(StandardCharsets.UTF_8))
+      ))
+
+      // 1) Throwing stageDirectBinaryFromFile -> StagingFailed on alpha, beta still installs.
+      val stageThrowFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          if installDir == alphaDir then throw new RuntimeException("stage boom")
+          else
+            super.stageDirectBinaryFromFile(installDir, createDirectories, executablePath, artifact)
+
+      val stageInstaller = DirectBinaryInstaller(client, stageThrowFs)
+      assert(stageInstaller.installTool(alpha) match
+        case Left(ToolInstallError.StagingFailed(_, msg)) => msg.contains("stage boom")
+        case other => abort(s"expected StagingFailed, got $other"))
+      val stagePlanRes =
+        stageInstaller.installPlan(ResolvedPlan(continuePolicy, Vector(alpha, beta)))
+      assert(stagePlanRes.status == InstallerRunStatus.Failed)
+      assert(stagePlanRes.lines.exists(l =>
+        l.contains("failed alpha: staging:") && l.contains("stage boom")
+      ))
+      assert(Files.readString(betaDir.resolve("bin/beta")) == "beta-bin")
+
+      // 2) Throwing stageArchiveFromFile -> ArchiveExtractionFailed on sync path.
+      val archiveAlpha = archiveTool(
+        appsDir.resolve("archive-alpha"),
+        ArchiveType.TarGz,
+        files = Vector("pkg/alpha" -> "bin/alpha")
+      )
+      val archiveThrowFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          throw new RuntimeException("archive boom")
+      val archiveInstaller = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success(tarGzArchive(Vector("pkg/alpha" -> "bin"))),
+        archiveThrowFs
+      )
+      assert(archiveInstaller.installTool(archiveAlpha) match
+        case Left(ToolInstallError.ArchiveExtractionFailed(_, msg)) => msg.contains("archive boom")
+        case other => abort(s"expected ArchiveExtractionFailed, got $other"))
+
+      // 3) Throwing applyExecutableModes, writeInstalledMetadata, isRegularFile -> StagingFailed.
+      val modeThrowFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
+          throw new RuntimeException("mode boom")
+      assert(DirectBinaryInstaller(client, modeThrowFs).installTool(alpha) match
+        case Left(ToolInstallError.StagingFailed(_, msg)) => msg.contains("mode boom")
+        case other => abort(s"expected StagingFailed for mode throw, got $other"))
+      assert(!hasStagedInstall(appsDir, "alpha"))
+
+      val metaThrowFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def writeInstalledMetadata(
+            stagedInstall: StagedInstall,
+            version: String,
+            artifactSha256: binstaller.config.Sha256Digest
+        ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
+          throw new RuntimeException("metadata boom")
+      assert(DirectBinaryInstaller(client, metaThrowFs).installTool(alpha) match
+        case Left(ToolInstallError.StagingFailed(_, msg)) => msg.contains("metadata boom")
+        case other => abort(s"expected StagingFailed for metadata throw, got $other"))
+      assert(!hasStagedInstall(appsDir, "alpha"))
+
+      val probeThrowFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def isRegularFile(path: Path): Boolean = throw new RuntimeException("probe boom")
+      assert(DirectBinaryInstaller(client, probeThrowFs).installTool(alpha) match
+        case Left(ToolInstallError.StagingFailed(_, msg)) => msg.contains("probe boom")
+        case other => abort(s"expected StagingFailed for probe throw, got $other"))
+      assert(!hasStagedInstall(appsDir, "alpha"))
+
+      // 4) Throwing replaceInstall -> ReplacementFailed, discards stage, beta still installs.
+      val appsDir2       = Files.createDirectories(tempRoot.resolve("apps-replace"))
+      val alpha2         = directTool(appsDir2.resolve("alpha"))
+      val beta2          = beta.copy(installDir = appsDir2.resolve("beta").toString)
+      val replaceThrowFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def replaceInstall(
+            stagedInstall: StagedInstall
+        ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
+          if stagedInstall.installDir == appsDir2.resolve("alpha").toAbsolutePath.normalize() then
+            throw new RuntimeException("replace boom")
+          else super.replaceInstall(stagedInstall)
+      val replaceInstaller = DirectBinaryInstaller(client, replaceThrowFs)
+      assert(replaceInstaller.installTool(alpha2) match
+        case Left(ToolInstallError.ReplacementFailed(_, msg)) => msg.contains("replace boom")
+        case other => abort(s"expected ReplacementFailed, got $other"))
+      assert(!hasStagedInstall(appsDir2, "alpha"))
+
+      val replacePlanRes = replaceInstaller.installPlan(
+        ResolvedPlan(continuePolicy.copy(appsDir = appsDir2.toString), Vector(alpha2, beta2))
+      )
+      assert(replacePlanRes.status == InstallerRunStatus.Failed)
+      assert(replacePlanRes.lines.exists(l =>
+        l.contains("failed alpha: replacement:") && l.contains("replace boom")
+      ))
+      assert(!hasStagedInstall(appsDir2, "alpha"))
+      assert(Files.readString(appsDir2.resolve("beta/bin/beta")) == "beta-bin")
 
   private def eventually(timeout: Duration)(condition: => Boolean): Boolean =
     val deadline = System.nanoTime() + timeout.toNanos

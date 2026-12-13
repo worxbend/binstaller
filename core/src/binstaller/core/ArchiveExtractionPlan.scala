@@ -27,11 +27,22 @@ private[core] object ArchivePathSyntax:
       PathSyntaxRules.validate(value).left.map(archivePathViolation(_, value)).flatMap: _ =>
         if value.startsWith("/") then Left(s"archive path is absolute: $value")
         else if PathSyntaxRules.isNormalizedRelativePosix(value) then Right(value)
-        else
-          val normalized = value.split('/').toVector
-            .filterNot(segment => segment.isEmpty || segment == ".")
-          if normalized.isEmpty then Right(".")
-          else Right(normalized.mkString("/"))
+        else Right(normalizeRelativeSegments(value))
+
+  private def normalizeRelativeSegments(value: String): String =
+    val len     = value.length
+    val builder = new java.lang.StringBuilder(len)
+    var start   = 0
+    while start < len do
+      var end = value.indexOf('/', start)
+      if end < 0 then end = len
+      val segLen = end - start
+      if segLen > 0 && !(segLen == 1 && value.charAt(start) == '.') then
+        if builder.length() > 0 then
+          val _ = builder.append('/')
+        val _ = builder.append(value, start, end)
+      start = end + 1
+    if builder.length() == 0 then "." else builder.toString
 
   def resolveInside(root: Path, relative: String): Either[String, Path] =
     val clean = if relative.isEmpty then "." else relative
@@ -93,7 +104,7 @@ private[core] object ArchiveCopyPlan:
       target: Path,
       rawTarget: String
   ): Either[String, Unit] =
-    if InstalledMetadata.isReservedMetadataPath(normalizedStaging, target) then
+    if InstalledMetadata.isReservedMetadataPathNormalized(normalizedStaging, target) then
       Left(s"archive target must not target reserved binstaller metadata: $rawTarget")
     else Right(())
 
@@ -156,37 +167,59 @@ private[core] final class ExtractionRun(
       val _ = createdParents.add(parent)
 
   def targetsFor(name: String): Vector[Path] =
-    val fileTarget = plan.files.get(name) match
+    var first: Path                               = null
+    var many: mutable.Builder[Path, Vector[Path]] = null
+    plan.files.get(name) match
       case Some(entry) =>
         val _ = matchedFiles.add(name)
-        Vector(entry.target)
-      case None => Vector.empty
-    val directoryTargets = plan.directoryPrefixes.flatMap(resolveDirectoryTarget(name, _))
-    val targets          = fileTarget ++ directoryTargets
-    targets.foreach: target =>
-      if InstalledMetadata.isReservedMetadataPath(normalizedStagingDir, target) then
-        throw IllegalArgumentException(
-          s"archive member must not target reserved binstaller metadata: $name"
-        )
-      if !usedTargets.add(target) then
-        throw IllegalArgumentException(s"multiple archive members map to $target")
-    targets
-
-  private def resolveDirectoryTarget(name: String, prefix: ArchiveDirPrefix): Option[Path] =
-    if !name.startsWith(prefix.prefix) then None
+        first = entry.target
+      case None => ()
+    val prefixes = plan.directoryPrefixes
+    var index    = 0
+    while index < prefixes.length do
+      val prefix = prefixes(index)
+      if name.startsWith(prefix.prefix) then
+        val resolved = resolveDirectoryTarget(name, prefix)
+        if first == null then first = resolved
+        else
+          if many == null then
+            many = Vector.newBuilder[Path]
+            val _ = many += first
+          val _ = many += resolved
+      index += 1
+    if first == null then Vector.empty
+    else if many == null then
+      recordTarget(name, first)
+      Vector(first)
     else
-      val _        = matchedDirectories.add(prefix.prefix)
-      val relative = name.stripPrefix(prefix.prefix)
-      // `name` has already passed ArchivePathSyntax.normalize (POSIX relative, no traversal or
-      // control chars) and `prefix.targetRoot` passed resolveInside(stagingDir, mapping.to).
-      if relative.isEmpty || relative == "." then
-        throw IllegalArgumentException(
-          s"archive file member must not map onto directory root: $name"
-        )
-      val resolved = prefix.targetRoot.resolve(relative).normalize()
-      if resolved.startsWith(prefix.targetRoot) && resolved.startsWith(normalizedStagingDir)
-      then Some(resolved)
-      else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
+      val targets = many.result()
+      var tIndex  = 0
+      while tIndex < targets.length do
+        recordTarget(name, targets(tIndex))
+        tIndex += 1
+      targets
+
+  private def recordTarget(name: String, target: Path): Unit =
+    if InstalledMetadata.isReservedMetadataPathNormalized(normalizedStagingDir, target) then
+      throw IllegalArgumentException(
+        s"archive member must not target reserved binstaller metadata: $name"
+      )
+    if !usedTargets.add(target) then
+      throw IllegalArgumentException(s"multiple archive members map to $target")
+
+  private def resolveDirectoryTarget(name: String, prefix: ArchiveDirPrefix): Path =
+    val _        = matchedDirectories.add(prefix.prefix)
+    val relative = name.substring(prefix.prefix.length)
+    // `name` has already passed ArchivePathSyntax.normalize (POSIX relative, no traversal or
+    // control chars) and `prefix.targetRoot` passed resolveInside(stagingDir, mapping.to).
+    if relative.isEmpty || relative == "." then
+      throw IllegalArgumentException(
+        s"archive file member must not map onto directory root: $name"
+      )
+    val resolved = prefix.targetRoot.resolve(relative).normalize()
+    if resolved.startsWith(prefix.targetRoot) && resolved.startsWith(normalizedStagingDir)
+    then resolved
+    else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
 
   def finish(): Unit =
     plan.files.foreach: (source, entry) =>

@@ -8,6 +8,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
 import java.util.Objects
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 /** POSIX executable mode parsed from a validated four-digit octal string. */
@@ -40,12 +41,14 @@ object ExecutableInstallMode:
   val default: ExecutableInstallMode = unsafeFromOctal("0755")
 
   /** Convert an optional manifest mode into an executable install mode. */
-  def fromConfig(mode: Option[ExecutableMode]): ExecutableInstallMode = mode match
-    case Some(value) => fromOctal(value)
-    case None        => default
+  def fromConfig(mode: Option[ExecutableMode]): ExecutableInstallMode =
+    Objects.requireNonNull(mode, "mode must not be null") match
+      case Some(value) => fromOctal(value)
+      case None        => default
 
   /** Parse an already-validated manifest mode. */
-  def fromOctal(mode: ExecutableMode): ExecutableInstallMode = unsafeFromOctal(mode.value)
+  def fromOctal(mode: ExecutableMode): ExecutableInstallMode =
+    unsafeFromOctal(Objects.requireNonNull(mode, "mode must not be null").value)
 
   /** Validate and parse a four-digit octal executable mode string such as `0755`. */
   def fromString(value: String): Either[String, ExecutableInstallMode] =
@@ -102,12 +105,14 @@ trait InstallPathProbe:
    * Whether `path` exists on the filesystem as a non-symlink entry (never following symbolic
    * links), returning `false` when the path is absent, unreadable, or a symbolic link.
    *
-   * Default performs host NIO `java.nio.file.Files.exists` and `isSymbolicLink`; override in
-   * non-NIO/in-memory implementations.
+   * Default composes [[isSymbolicLink]], [[isRegularFile]], and [[isDirectory]] before falling back
+   * to host NIO `java.nio.file.Files.exists` for non-regular/non-directory entries, so custom
+   * non-NIO implementations overriding those probes stay consistent; override directly in
+   * non-NIO/in-memory implementations when full control is needed.
    */
-  def existsNonSymlink(path: Path): Boolean =
-    Try(Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path))
-      .getOrElse(false)
+  def existsNonSymlink(path: Path): Boolean = !isSymbolicLink(path) &&
+    (isRegularFile(path) || isDirectory(path) ||
+      Try(Files.exists(path, LinkOption.NOFOLLOW_LINKS)).getOrElse(false))
 
   /**
    * Raw target of a symbolic link, or `None` when the path is not a readable symlink.
@@ -118,6 +123,17 @@ trait InstallPathProbe:
   def symlinkTarget(path: Path): Option[Path] =
     if !Files.isSymbolicLink(path) then None
     else Try(Files.readSymbolicLink(path)).toOption
+
+  /**
+   * POSIX file permissions for `path` (never following symbolic links), or `None` when the path is
+   * absent, unreadable, or on a filesystem without POSIX permission support.
+   *
+   * Default performs host NIO `java.nio.file.Files.getPosixFilePermissions`; override in
+   * non-NIO/in-memory implementations (returning `None` when POSIX mode enforcement does not
+   * apply).
+   */
+  def posixPermissions(path: Path): Option[Set[PosixFilePermission]] =
+    Try(Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS).asScala.toSet).toOption
 
 /** Narrow port for creating non-sudo symbolic links inside an install root. */
 trait LocalSymlinkPort:
@@ -277,6 +293,9 @@ abstract class DelegatingInstallFileSystem(protected val delegate: InstallFileSy
   override def existsNonSymlink(path: Path): Boolean = delegate.existsNonSymlink(path)
 
   override def symlinkTarget(path: Path): Option[Path] = delegate.symlinkTarget(path)
+
+  override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] =
+    delegate.posixPermissions(path)
 
   override def createLocalSymlink(
       installRoot: Path,

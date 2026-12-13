@@ -4,7 +4,6 @@ import binstaller.config.ToolName
 import binstaller.config.ValidationError
 
 import java.nio.file.Path
-import scala.collection.mutable
 import scala.util.Try
 
 /**
@@ -17,128 +16,92 @@ import scala.util.Try
  */
 private[core] object SymlinkOwnershipValidator:
 
-  def validate(
-      indexedTools: Vector[(ResolvedTool, Int)],
-      bystanderRawDirs: Vector[(ToolName, String)]
-  ): Vector[ValidationError] =
-    val (installDirsByPath, installDirsUnderAncestor) =
-      indexInstallDirs(indexedTools, bystanderRawDirs)
-    val seenByPath          = mutable.HashMap.empty[Path, ToolName]
-    val seenStrictAncestors = mutable.HashMap.empty[Path, ToolName]
-    val errors              = Vector.newBuilder[ValidationError]
+  private final case class IndexedSymlink(
+      symlinkIndex: Int,
+      symlink: ResolvedSymlink,
+      normalizedLink: Path
+  )
 
-    indexedTools.foreach: (tool, toolIndex) =>
+  private final case class OrderedMessage(order: Int, message: String)
+
+  def validate(
+      indexedTools: Vector[IndexedResolvedTool],
+      bystanderRawDirs: Vector[BystanderInstallDir]
+  ): Vector[ValidationError] =
+    val installDirs  = indexInstallDirs(indexedTools, bystanderRawDirs)
+    val seenSymlinks = DisjointPathTracker[ToolName]()
+    val errors       = Vector.newBuilder[ValidationError]
+
+    indexedTools.foreach: indexed =>
+      val tool          = indexed.tool
       val resolvedLinks = resolveToolSymlinks(tool)
-      resolvedLinks.foreach: (symlinkIndex, symlink, normalizedLink) =>
-        val errorPath = s"spec.plan[$toolIndex].spec.symlinks[$symlinkIndex].path"
-        val _         = errors ++= installDirConflictErrors(
+      resolvedLinks.foreach: link =>
+        val errorPath =
+          s"spec.plan[${indexed.manifestIndex}].spec.symlinks[${link.symlinkIndex}].path"
+        val _ = errors ++= installDirConflictErrors(
           tool.name,
-          symlink.path,
-          normalizedLink,
+          link,
           errorPath,
-          installDirsByPath,
-          installDirsUnderAncestor
+          installDirs
         )
-        crossToolSymlinkConflict(
-          tool.name,
-          normalizedLink,
-          seenByPath,
-          seenStrictAncestors
-        ).foreach: owner =>
+        seenSymlinks.conflictOwnerWhere(link.normalizedLink)(_ != tool.name).foreach: owner =>
           val _ = errors += ValidationError(
             errorPath,
-            s"symlink path '${symlink.path}' collides with symlink from tool '${owner.value}'"
+            s"symlink path '${link.symlink.path}' collides with symlink from tool '${owner.value}'"
           )
       // Record this tool's symlinks only after checking all of them so intra-tool conflicts are
-      // never reported twice (ToolSpecResolver already checks intra-tool duplicates and nesting).
-      resolvedLinks.foreach: (_, _, normalizedLink) =>
-        val _ = seenByPath.getOrElseUpdate(normalizedLink, tool.name)
-        strictAncestors(normalizedLink).foreach: ancestor =>
-          val _ = seenStrictAncestors.getOrElseUpdate(ancestor, tool.name)
+      // never reported twice (ToolSymlinkResolver already checks intra-tool duplicates and nesting).
+      resolvedLinks.foreach: link =>
+        seenSymlinks.record(link.normalizedLink, tool.name)
 
     errors.result()
 
-  private def resolveToolSymlinks(
-      tool: ResolvedTool
-  ): Vector[(Int, ResolvedSymlink, Path)] =
-    Try(Path.of(tool.installDir).toAbsolutePath.normalize()).toOption match
+  private def resolveToolSymlinks(tool: ResolvedTool): Vector[IndexedSymlink] =
+    normalizedPath(tool.installDir) match
       case None              => Vector.empty
       case Some(installRoot) => tool.symlinks.zipWithIndex.flatMap: (symlink, symlinkIndex) =>
           SymlinkPaths
             .linkPath(installRoot, symlink.path, symlink.privilege)
             .toOption
-            .map(link => (symlinkIndex, symlink, link.toAbsolutePath.normalize()))
+            .map(link => IndexedSymlink(symlinkIndex, symlink, link.toAbsolutePath.normalize()))
 
   private def indexInstallDirs(
-      indexedTools: Vector[(ResolvedTool, Int)],
-      bystanderRawDirs: Vector[(ToolName, String)]
-  ): (Map[Path, Vector[(ToolName, Int)]], Map[Path, Vector[(ToolName, Int)]]) =
-    val byPath        = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-    val underAncestor = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-    var order         = 0
-
-    def register(name: ToolName, rawInstallDir: String): Unit =
-      Try(Path.of(rawInstallDir).toAbsolutePath.normalize()).toOption.foreach: dir =>
-        val currentOrder = order
-        order += 1
-        val _ = byPath.getOrElseUpdate(dir, mutable.ArrayBuffer.empty) += (name -> currentOrder)
-        strictAncestors(dir).foreach: ancestor =>
-          val _ = underAncestor.getOrElseUpdate(ancestor, mutable.ArrayBuffer.empty) +=
-            (name -> currentOrder)
-
-    indexedTools.foreach: (tool, _) =>
-      register(tool.name, tool.installDir)
-    bystanderRawDirs.foreach: (name, rawDir) =>
-      register(name, rawDir)
-
-    (
-      byPath.view.mapValues(_.toVector).toMap,
-      underAncestor.view.mapValues(_.toVector).toMap
-    )
+      indexedTools: Vector[IndexedResolvedTool],
+      bystanderRawDirs: Vector[BystanderInstallDir]
+  ): PathOwnerIndex[ToolName] =
+    val activeDirs = indexedTools.flatMap: indexed =>
+      normalizedPath(indexed.tool.installDir).map(_ -> indexed.tool.name)
+    val bystanderDirs = bystanderRawDirs.flatMap: bystander =>
+      normalizedPath(bystander.rawInstallDir).map(_ -> bystander.toolName)
+    PathOwnerIndex.fromOrdered(activeDirs ++ bystanderDirs)
 
   private def installDirConflictErrors(
       ownerName: ToolName,
-      rawSymlinkPath: String,
-      normalizedLink: Path,
+      link: IndexedSymlink,
       errorPath: String,
-      installDirsByPath: Map[Path, Vector[(ToolName, Int)]],
-      installDirsUnderAncestor: Map[Path, Vector[(ToolName, Int)]]
+      installDirs: PathOwnerIndex[ToolName]
   ): Vector[ValidationError] =
-    val insideMatches = ancestors(normalizedLink)
-      .flatMap(ancestor => installDirsByPath.getOrElse(ancestor, Vector.empty).iterator)
-      .filter(_._1 != ownerName)
-      .map: (otherName, order) =>
-        order ->
-          s"symlink path '$rawSymlinkPath' must not target tool '${otherName.value}' installDir"
-    val ancestorMatches = installDirsUnderAncestor
-      .getOrElse(normalizedLink, Vector.empty)
-      .iterator
-      .filter(_._1 != ownerName)
-      .map: (otherName, order) =>
-        order ->
-          s"symlink path '$rawSymlinkPath' must not collide with ancestor of tool '${otherName.value}' installDir"
+    val rawSymlinkPath = link.symlink.path
+    val insideMatches  = installDirs
+      .ownersAtOrAbove(link.normalizedLink)
+      .filter(_.owner != ownerName)
+      .map: matched =>
+        OrderedMessage(
+          matched.order,
+          s"symlink path '$rawSymlinkPath' must not target tool '${matched.owner.value}' installDir"
+        )
+    val ancestorMatches = installDirs
+      .ownersStrictlyBelow(link.normalizedLink)
+      .filter(_.owner != ownerName)
+      .map: matched =>
+        OrderedMessage(
+          matched.order,
+          s"symlink path '$rawSymlinkPath' must not collide with ancestor of tool '${matched.owner.value}' installDir"
+        )
     (insideMatches ++ ancestorMatches)
       .toVector
-      .sortBy(_._1)
-      .map((_, message) => ValidationError(errorPath, message))
+      .sortBy(_.order)
+      .map(matched => ValidationError(errorPath, matched.message))
 
-  private def crossToolSymlinkConflict(
-      ownerName: ToolName,
-      normalizedLink: Path,
-      seenByPath: mutable.HashMap[Path, ToolName],
-      seenStrictAncestors: mutable.HashMap[Path, ToolName]
-  ): Option[ToolName] = seenByPath
-    .get(normalizedLink)
-    .filter(_ != ownerName)
-    .orElse:
-      strictAncestors(normalizedLink)
-        .collectFirst(Function.unlift(seenByPath.get))
-        .filter(_ != ownerName)
-    .orElse:
-      seenStrictAncestors.get(normalizedLink).filter(_ != ownerName)
-
-  private def ancestors(path: Path): Iterator[Path] =
-    Iterator.iterate(path)(_.getParent).takeWhile(_ != null)
-
-  private def strictAncestors(path: Path): Iterator[Path] =
-    Option(path.getParent).iterator.flatMap(ancestors)
+  private def normalizedPath(raw: String): Option[Path] =
+    Try(Path.of(raw).toAbsolutePath.normalize()).toOption

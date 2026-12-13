@@ -52,25 +52,35 @@ private[cli] final class CliApplyEventRenderer(
   private def renderProgress(progress: InstallerEvent.DownloadProgress): Unit =
     progress.status match
       case DownloadProgressStatus.Started =>
-        val row = downloadRow(progress, animationStep = 0)
-        activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = -1))
+        val row      = downloadRow(progress, animationStep = 0)
+        val rendered = if outputStyle.supportsAnsi then formatter.renderActive(row) else ""
+        activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = -1, rendered))
         display.startTool(activeRows)
-      case DownloadProgressStatus.Advanced =>
-        val previous    = activeDownloads.get(progress.toolName)
-        val nextStep    = previous.map(_.row.animationStep + 1).getOrElse(1)
-        val row         = downloadRow(progress, animationStep = nextStep)
-        val priorBucket = previous.map(_.lastBucket).getOrElse(-1)
-        if outputStyle.supportsAnsi then
-          val bucket = ProgressRowFormatter.progressBucket(row, display.isConcurrent)
-          activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = bucket))
-          if bucket != priorBucket then display.updateTool(activeRows)
-        else
-          activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = priorBucket))
+      case DownloadProgressStatus.Advanced => advanceProgress(progress)
       case DownloadProgressStatus.Finished =>
         val previous = activeDownloads.remove(progress.toolName)
         val step     = previous.map(_.row.animationStep).getOrElse(0)
         val row      = downloadRow(progress, animationStep = step)
         display.completeTool(formatter.renderCompleted(row), activeRows)
+
+  private def advanceProgress(progress: InstallerEvent.DownloadProgress): Unit =
+    val previous    = activeDownloads.get(progress.toolName)
+    val nextStep    = previous.map(_.row.animationStep + 1).getOrElse(1)
+    val row         = downloadRow(progress, animationStep = nextStep)
+    val priorBucket = previous.map(_.lastBucket).getOrElse(-1)
+    if !outputStyle.supportsAnsi then
+      activeDownloads.update(row.toolName, ActiveDownloadState(row, priorBucket, ""))
+    else
+      val bucket = ProgressRowFormatter.progressBucket(row, display.isConcurrent)
+      if bucket != priorBucket then
+        activeDownloads.update(
+          row.toolName,
+          ActiveDownloadState(row, bucket, formatter.renderActive(row))
+        )
+        display.updateTool(activeRows)
+      else
+        val rendered = previous.map(_.renderedActive).getOrElse(formatter.renderActive(row))
+        activeDownloads.update(row.toolName, ActiveDownloadState(row, bucket, rendered))
 
   private def retireFromResult(toolName: ToolName, status: ToolResultStatus): Unit = status match
     case ToolResultStatus.Failed    => retireAsFailed(toolName)
@@ -83,7 +93,7 @@ private[cli] final class CliApplyEventRenderer(
     if activeDownloads.remove(toolName).nonEmpty then display.retireTool(activeRows)
 
   private def activeRows: Vector[String] =
-    activeDownloads.valuesIterator.map(state => formatter.renderActive(state.row)).toVector
+    activeDownloads.valuesIterator.map(_.renderedActive).toVector
 
   private def downloadRow(
       progress: InstallerEvent.DownloadProgress,
@@ -98,7 +108,11 @@ private[cli] final class CliApplyEventRenderer(
     animationStep = animationStep
   )
 
-private final case class ActiveDownloadState(row: DownloadRow, lastBucket: Int)
+private final case class ActiveDownloadState(
+    row: DownloadRow,
+    lastBucket: Int,
+    renderedActive: String
+)
 
 /**
  * Terminal cursor state for apply progress: a single in-place line while one download runs, or a

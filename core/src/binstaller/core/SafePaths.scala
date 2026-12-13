@@ -101,6 +101,14 @@ private[core] object SafePaths:
   def parentOrCwd(path: Path): Path =
     Option(path.getParent).getOrElse(Path.of("").toAbsolutePath.normalize())
 
+  /** `path` followed by each parent directory up to its root. */
+  def ancestors(path: Path): Iterator[Path] =
+    Iterator.iterate(path)(_.getParent).takeWhile(_ != null)
+
+  /** Strict parent directories of `path`, excluding `path` itself. */
+  def strictAncestors(path: Path): Iterator[Path] =
+    Option(path.getParent).iterator.flatMap(ancestors)
+
   /**
    * Move `source` onto `target` atomically where supported, falling back to a plain replacing move
    * when the filesystem raises `AtomicMoveNotSupportedException`.

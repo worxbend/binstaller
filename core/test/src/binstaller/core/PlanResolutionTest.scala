@@ -1258,3 +1258,227 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
               e.message.contains("must not target tool 'beta' installDir")
           )
         case other => abort(s"expected bystander conflict, got $other"))
+
+    test(
+      "PlanResolver rejects cross-tool ancestor-of-installDir symlinks (active and bystander) and reverse-order symlink nesting"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: cross-tool-ancestor-and-reverse-symlinks
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowSudoSymlinks: true
+                   |    allowMissingChecksums: true
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |    beta: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/alpha
+                   |          filename: alpha
+                   |        executables:
+                   |          - path: bin/alpha
+                   |        symlinks:
+                   |          - path: /home/test/.apps/suite
+                   |            target: bin/alpha
+                   |            sudo: true
+                   |          - path: /usr/local/bin/shared/nested
+                   |            target: bin/alpha
+                   |            sudo: true
+                   |    - name: beta
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: beta
+                   |        installDir: /home/test/.apps/suite/beta
+                   |        download:
+                   |          url: https://example.invalid/beta
+                   |          filename: beta
+                   |        executables:
+                   |          - path: bin/beta
+                   |        symlinks:
+                   |          - path: /usr/local/bin/shared
+                   |            target: bin/beta
+                   |            sudo: true
+                   |""".stripMargin
+      val errors = resolveErrors(yaml)
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[0].path" &&
+          e.message.contains("must not collide with ancestor of tool 'beta' installDir")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[1].spec.symlinks[0].path" &&
+          e.message.contains("collides with symlink from tool 'alpha'")
+      ))
+
+      // Bystander protection: with --only alpha, beta's installDir ancestor is still protected.
+      val profile   = ConfigModule.loadString(yaml).toOption.get
+      val onlyAlpha = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+        FakeHttpTextClient(""),
+        ToolSelection(only = Vector("alpha"), skip = Vector.empty)
+      )
+      assert(onlyAlpha match
+        case Left(ResolvePlanError.ValidationFailed(errs)) => errs.exists(e =>
+            e.path == "spec.plan[0].spec.symlinks[0].path" &&
+              e.message.contains("must not collide with ancestor of tool 'beta' installDir")
+          )
+        case other => abort(s"expected bystander ancestor conflict, got $other"))
+
+    test(
+      "PlanResolver rejects duplicate archive sources, colliding archive targets, and createDirectories/file layout conflicts"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: archive-layout-conflicts
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowMissingChecksums: true
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        createDirectories:
+                   |          - bin
+                   |          - bin/alpha
+                   |          - bin/alpha/sub
+                   |          - share/readme.txt
+                   |          - share/readme.txt/extra
+                   |        download:
+                   |          url: https://example.invalid/alpha.tar.gz
+                   |          filename: alpha.tar.gz
+                   |          archive:
+                   |            type: tar.gz
+                   |            extract:
+                   |              files:
+                   |                - from: ./pkg/alpha
+                   |                  to: bin/alpha
+                   |                - from: pkg/alpha
+                   |                  to: ./bin/alpha
+                   |                - from: pkg/nested
+                   |                  to: bin/alpha/child
+                   |                - from: pkg/rev-child
+                   |                  to: lib/tool/child
+                   |                - from: pkg/rev-parent
+                   |                  to: lib/tool
+                   |                - from: pkg/readme
+                   |                  to: share/readme.txt
+                   |              directories:
+                   |                - from: pkg/alpha/
+                   |                  to: share/dup-from
+                   |                - from: pkg/share
+                   |                  to: share/a
+                   |                - from: ./pkg/share/
+                   |                  to: share/b
+                   |        executables:
+                   |          - path: bin/alpha
+                   |          - path: share/readme.txt/exec
+                   |          - path: opt/exec/child
+                   |          - path: opt/exec
+                   |""".stripMargin
+      val errors = resolveErrors(yaml)
+      assert(!errors.exists(errorAt("spec.plan[0].spec.createDirectories[0]")))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.createDirectories[1]" &&
+          e.message.contains("must not collide with declared file")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.createDirectories[2]" &&
+          e.message.contains("must not be nested under declared file")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.createDirectories[3]" &&
+          e.message.contains("must not collide with declared file")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.createDirectories[4]" &&
+          e.message.contains("must not be nested under declared file")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.files[1].from" &&
+          e.message.contains("duplicate archive source 'pkg/alpha'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.directories[0].from" &&
+          e.message.contains("duplicate archive source 'pkg/alpha'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.directories[2].from" &&
+          e.message.contains("duplicate archive source 'pkg/share'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.files[1].to" &&
+          e.message.contains("duplicate archive target './bin/alpha'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.files[2].to" &&
+          e.message.contains("must not collide with archive target 'bin/alpha'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.files[4].to" &&
+          e.message.contains("must not collide with archive target 'lib/tool/child'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.executables[1].path" &&
+          e.message.contains("must not collide with declared file 'share/readme.txt'")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.executables[3].path" &&
+          e.message.contains("must not collide with declared file 'opt/exec/child'")
+      ))
+
+    test(
+      "PlanResolver allows createDirectories as strict ancestors of declared files and matching executable/archive file paths"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: valid-layout
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowMissingChecksums: true
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        createDirectories:
+                   |          - bin
+                   |          - share/doc
+                   |        download:
+                   |          url: https://example.invalid/alpha.tar.gz
+                   |          filename: alpha.tar.gz
+                   |          archive:
+                   |            type: tar.gz
+                   |            extract:
+                   |              files:
+                   |                - from: pkg/alpha
+                   |                  to: bin/alpha
+                   |                - from: pkg/readme
+                   |                  to: share/doc/README.md
+                   |        executables:
+                   |          - path: bin/alpha
+                   |""".stripMargin
+      val plan = resolve(yaml)
+      assert(plan.tools.size == 1)
+      assert(plan.tools.head.createDirectories == Vector("bin", "share/doc"))

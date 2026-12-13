@@ -89,12 +89,7 @@ object RenderSafety:
   def display(
       value: String,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): String =
-    if value == null then ""
-    else
-      val effectiveRedactions =
-        if redactions == null then SensitiveValueRedactions.empty else redactions
-      scrubControls(effectiveRedactions.redact(value))
+  ): String = sanitize(value, redactions, allowNewline = true)
 
   /** Apply [[display]] to each line. */
   def displayLines(
@@ -108,9 +103,7 @@ object RenderSafety:
   def terminalLine(
       value: String,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): String = display(value, redactions)
-    .replace('\n', ' ')
-    .replace('\t', ' ')
+  ): String = sanitize(value, redactions, allowNewline = false)
 
   private val safeEnvNames: Set[String] = Set(
     "PATH",
@@ -140,13 +133,39 @@ object RenderSafety:
     if name != null && safeEnvNames(name) then terminalLine(value)
     else redactedPlaceholder
 
-  private def scrubControls(value: String): String = value.map:
-    case '\n' => '\n'
-    case '\t' => ' '
-    // C0, DEL, C1 (a terminal reads U+009B as CSI, same as ESC [), Unicode bidi overrides/isolates
-    // (CWE-1007 Trojan Source spoofing), and Unicode line/paragraph separators (U+2028/U+2029).
-    case ch if Character.isISOControl(ch) || isUnsafeFormatControl(ch) => '?'
-    case ch                                                            => ch
+  private def sanitize(
+      value: String,
+      redactions: SensitiveValueRedactions,
+      allowNewline: Boolean
+  ): String =
+    if value == null then ""
+    else
+      val effectiveRedactions =
+        if redactions == null then SensitiveValueRedactions.empty else redactions
+      scrubControls(effectiveRedactions.redact(value), allowNewline)
+
+  private def scrubControls(value: String, allowNewline: Boolean): String =
+    val length = value.length
+    var index  = 0
+    while index < length && scrubChar(value.charAt(index), allowNewline) == value.charAt(index) do
+      index += 1
+    if index == length then value
+    else
+      val builder = new java.lang.StringBuilder(length)
+      if index > 0 then
+        val _ = builder.append(value, 0, index)
+      while index < length do
+        val _ = builder.append(scrubChar(value.charAt(index), allowNewline))
+        index += 1
+      builder.toString
+
+  // C0, DEL, C1 (a terminal reads U+009B as CSI, same as ESC [), Unicode bidi overrides/isolates
+  // (CWE-1007 Trojan Source spoofing), and Unicode line/paragraph separators (U+2028/U+2029).
+  private def scrubChar(ch: Char, allowNewline: Boolean): Char =
+    if ch == '\n' then if allowNewline then '\n' else ' '
+    else if ch == '\t' then ' '
+    else if Character.isISOControl(ch) || isUnsafeFormatControl(ch) then '?'
+    else ch
 
   private def isUnsafeFormatControl(ch: Char): Boolean = ch == '\u061c' ||
     (ch >= '\u200e' && ch <= '\u200f') ||

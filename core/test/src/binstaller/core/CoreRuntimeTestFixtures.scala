@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 import java.time.Duration
 import java.util.Optional
 import java.util.concurrent.CompletableFuture
@@ -479,6 +480,8 @@ private[core] class StubInstallFileSystem extends InstallFileSystem:
 
   override def symlinkTarget(path: Path): Option[Path] = None
 
+  override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] = None
+
   override def createLocalSymlink(
       installRoot: Path,
       path: Path,
@@ -569,6 +572,8 @@ private[core] final class RecordingInstallFileSystem(
   override def existsNonSymlink(path: Path): Boolean = false
 
   override def symlinkTarget(path: Path): Option[Path] = None
+
+  override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] = None
 
   override def createLocalSymlink(
       installRoot: Path,

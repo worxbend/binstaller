@@ -16,14 +16,17 @@ private[core] object ApplyEventAdapter:
       tool: ResolvedTool,
       rawReason: String,
       fileSystem: InstalledMetadataPort,
-      redactions: SensitiveValueRedactions,
-      stateFilePath: Option[String],
-      eventContext: InstallerEventContext
+      context: ApplyRunContext
   ): RecordedToolSkip =
-    val reason = RenderSafety.display(rawReason, redactions)
-    eventContext.emit(InstallerEvent.ToolSkipped(tool.name, reason, stateFilePath, _))
-    val line       = RenderSafety.display(s"skipped ${tool.name}: $reason", redactions)
-    val transition = VersionTransition.skipped(tool, fileSystem, redactions)
+    val reason = RenderSafety.display(rawReason, context.redactions)
+    context.eventContext.emit(InstallerEvent.ToolSkipped(
+      tool.name,
+      reason,
+      context.hooks.stateFilePath,
+      _
+    ))
+    val line       = RenderSafety.display(s"skipped ${tool.name}: $reason", context.redactions)
+    val transition = VersionTransition.skipped(tool, fileSystem, context.redactions)
     RecordedToolSkip(line, transition)
 
   def verboseLines(

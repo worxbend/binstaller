@@ -40,10 +40,11 @@ object VersionTransition:
       transition: VersionTransition,
       redactions: SensitiveValueRedactions
   ): String =
+    val tool     = RenderSafety.terminalLine(transition.toolName.value, redactions)
     val previous =
       RenderSafety.terminalLine(transition.previousVersion.getOrElse("none"), redactions)
     val target = RenderSafety.terminalLine(transition.targetVersion, redactions)
-    s"${transition.toolName}: $previous -> $target (${outcomeLabel(transition.outcome)})"
+    s"$tool: $previous -> $target (${outcomeLabel(transition.outcome)})"
 
   /** Stable lowercase label for a transition outcome. */
   def outcomeLabel(outcome: VersionTransitionOutcome): String = outcome match

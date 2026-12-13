@@ -5,6 +5,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
+import java.util.Objects
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import scala.jdk.CollectionConverters.*
@@ -89,16 +90,17 @@ private[core] object DownloadArtifactFiles:
           hookInstalled = true
 
     def register(artifact: Path): Unit =
-      val _          = registeredForExit.add(artifact)
-      var registered = false
+      val validArtifact = Objects.requireNonNull(artifact, "artifact must not be null")
+      val _             = registeredForExit.add(validArtifact)
+      var registered    = false
       try
         ensureShutdownHook()
         registered = true
       finally
         if !registered then
-          val _ = registeredForExit.remove(artifact)
+          val _ = registeredForExit.remove(validArtifact)
 
-    def deregister(artifact: Path): Unit =
+    def deregister(artifact: Path): Unit = if artifact != null then
       val _ = registeredForExit.remove(artifact)
 
     def registeredCount: Int = registeredForExit.size()
@@ -117,7 +119,7 @@ private[core] object DownloadArtifactFiles:
   def deregisterExitDeletion(artifact: Path): Unit = defaultExitRegistry.deregister(artifact)
 
   /** Idempotently delete `artifact` (best effort) and deregister exit-deletion cleanup. */
-  def discard(artifact: Path): Unit =
+  def discard(artifact: Path): Unit = if artifact != null then
     try
       val _ = Try(Files.deleteIfExists(artifact))
     finally deregisterExitDeletion(artifact)

@@ -14,11 +14,11 @@ private[core] object VersionsReportRenderer:
     // same protection as one reading `lines`.
     val safeRows = rows.map: row =>
       row.copy(
-        packageName = RenderSafety.display(row.packageName, prepared.plan.redactions),
-        version = RenderSafety.display(row.version, prepared.plan.redactions),
+        packageName = RenderSafety.terminalLine(row.packageName, prepared.plan.redactions),
+        version = RenderSafety.terminalLine(row.version, prepared.plan.redactions),
         newer = row.newer match
           case NewerVersionStatus.Available(tag) =>
-            NewerVersionStatus.Available(RenderSafety.display(tag, prepared.plan.redactions))
+            NewerVersionStatus.Available(RenderSafety.terminalLine(tag, prepared.plan.redactions))
           case status @ (NewerVersionStatus.UpToDate | NewerVersionStatus.Unknown) => status
       )
     // Compute table layout from the already-redacted and scrubbed `safeRows` so column widths

@@ -114,6 +114,10 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
 
   override def isSymbolicLink(path: Path): Boolean = Files.isSymbolicLink(path)
 
+  override def existsNonSymlink(path: Path): Boolean =
+    Try(Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path))
+      .getOrElse(false)
+
   override def createLocalSymlink(
       installRoot: Path,
       path: Path,
@@ -263,12 +267,16 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
                 )
               )
 
-  private def copyBinary(source: Path, target: Path): Either[String, Unit] = Try:
-    Option(target.getParent).foreach(Files.createDirectories(_))
-    val _ = Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
-  match
-    case Success(_)     => Right(())
-    case Failure(error) => Left(Diagnostics.describe(error))
+  private def copyBinary(source: Path, target: Path): Either[String, Unit] =
+    if Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) then
+      Left("executable target path is an existing directory")
+    else
+      Try:
+        Option(target.getParent).foreach(Files.createDirectories(_))
+        val _ = Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
+      match
+        case Success(_)     => Right(())
+        case Failure(error) => Left(Diagnostics.describe(error))
 
   private def resolveInside(root: Path, relative: String): Either[String, Path] =
     SafePaths.resolveInside(root, relative)

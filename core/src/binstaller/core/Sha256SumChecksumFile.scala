@@ -20,25 +20,27 @@ private[core] object Sha256SumChecksumFile:
   ):
 
     def find(file: String): Lookup = exact.get(file) match
-      case Some(Vector(hash)) => Lookup.Found(hash)
-      case Some(many)         =>
-        // Duplicate exact lines carrying the same digest are harmless; conflicting digests for the
-        // same requested path must never be silently disambiguated. Digests are normalized at
-        // construction, so `distinct` no longer depends on the file's letter case.
-        many.distinct match
-          case Vector(hash) => Lookup.Found(hash)
-          case _            => Lookup.Conflicting(file)
-      case None => byBaseName.get(file) match
-          case Some(Vector((hash, _))) => Lookup.Found(hash)
-          case Some(many)              =>
-            // Deduplicate identical (digest, path) lines just like exact lookup, while still
-            // reporting conflicting digests on one path or multiple distinct paths.
-            many.distinct match
-              case Vector((hash, _)) => Lookup.Found(hash)
-              case distinctEntries   => distinctEntries.map(_._2).distinct match
-                  case Vector(singlePath) => Lookup.Conflicting(singlePath)
-                  case paths              => Lookup.Ambiguous(paths)
-          case None => Lookup.NotFound
+      case Some(hashes) => resolveExact(file, hashes)
+      case None         => byBaseName.get(file).fold(Lookup.NotFound)(resolveByBaseName)
+
+    private def resolveExact(file: String, hashes: Vector[Sha256Digest]): Lookup =
+      // Duplicate exact lines carrying the same digest are harmless; conflicting digests for the
+      // same requested path must never be silently disambiguated. Digests are normalized at
+      // construction, so `distinct` no longer depends on the file's letter case.
+      val unique = if hashes.size == 1 then hashes else hashes.distinct
+      unique match
+        case Vector(hash) => Lookup.Found(hash)
+        case _            => Lookup.Conflicting(file)
+
+    private def resolveByBaseName(entries: Vector[(Sha256Digest, String)]): Lookup =
+      // Deduplicate identical (digest, path) lines just like exact lookup, while still
+      // reporting conflicting digests on one path or multiple distinct paths.
+      val unique = if entries.size == 1 then entries else entries.distinct
+      unique match
+        case Vector((hash, _)) => Lookup.Found(hash)
+        case distinctEntries   => distinctEntries.map(_._2).distinct match
+            case Vector(singlePath) => Lookup.Conflicting(singlePath)
+            case paths              => Lookup.Ambiguous(paths)
 
   /** Build an index of all valid entries in `content` in one O(L) pass. */
   def index(content: String): Index =
@@ -67,20 +69,24 @@ private[core] object Sha256SumChecksumFile:
       // GNU coreutils prefixes a line with `\` when the filename contains a backslash or newline,
       // escaping those characters in the filename token that follows the digest.
       val escaped = line.startsWith("\\")
-      val body    = if escaped then line.substring(1) else line
+      val body    = line.stripPrefix("\\")
       // A line whose first token is not a valid 64-hex digest followed by whitespace is skipped --
       // checksum files routinely carry headers and comments.
       val hexLen = Sha256Digest.hexLength
       if body.length <= hexLen || !isRegexWhitespace(body.charAt(hexLen)) then None
       else
-        Sha256Digest.fromString(body.substring(0, hexLen)).toOption.flatMap: digest =>
-          var pathStart = hexLen
-          while pathStart < body.length && isRegexWhitespace(body.charAt(pathStart)) do
-            pathStart += 1
-          val rawPath = body.substring(pathStart)
-          val name    = if rawPath.startsWith("*") then rawPath.substring(1) else rawPath
-          if name.isEmpty then None
-          else Some(digest -> (if escaped then unescape(name) else name))
+        for
+          digest <- Sha256Digest.fromString(body.substring(0, hexLen)).toOption
+          path   <- extractPathToken(body, escaped)
+        yield digest -> path
+
+  private def extractPathToken(body: String, escaped: Boolean): Option[String] =
+    var pathStart = Sha256Digest.hexLength
+    while pathStart < body.length && isRegexWhitespace(body.charAt(pathStart)) do
+      pathStart += 1
+    val name = body.substring(pathStart).stripPrefix("*")
+    if name.isEmpty then None
+    else Some(if escaped then unescape(name) else name)
 
   private def isRegexWhitespace(ch: Char): Boolean = ch == ' ' || ch == '\t' || ch == '\n' ||
     ch == '\u000b' || ch == '\f' || ch == '\r'

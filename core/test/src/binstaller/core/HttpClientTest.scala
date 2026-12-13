@@ -1595,6 +1595,218 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(!Files.exists(artifact))
       assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
 
+    test("pre-interrupted RuntimeHttpClient, RuntimeHttpBody, and Sha256 fail fast without I/O"):
+      // 1) Pre-interrupted RuntimeHttpClient.withSuccessfulStream makes zero hostGuard/client calls.
+      val hostGuardCalls                                = AtomicInteger(0)
+      val clientCalls                                   = AtomicInteger(0)
+      val countingGuard: String => Either[String, Unit] = _ =>
+        val _ = hostGuardCalls.incrementAndGet()
+        Right(())
+      val countingClient: () => java.net.http.HttpClient = () =>
+        val _ = clientCalls.incrementAndGet()
+        throw new java.lang.AssertionError("clientProvider must not run when interrupted")
+      Thread.currentThread().interrupt()
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = RuntimeHttpClient.withSuccessfulStream[String, String](
+            countingClient,
+            "https://example.invalid/pre-int",
+            hostGuard = countingGuard,
+            error = (message, _) => message
+          )(_ => Right("unexpected"))
+      finally
+        val _ = Thread.interrupted()
+      assert(hostGuardCalls.get() == 0)
+      assert(clientCalls.get() == 0)
+
+      // 1b) Thread interrupted during hostGuard fails fast before allocating HttpClient.
+      val interruptingGuard: String => Either[String, Unit] = _ =>
+        Thread.currentThread().interrupt()
+        Right(())
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = RuntimeHttpClient.withSuccessfulStream[String, String](
+            countingClient,
+            "https://example.invalid/post-guard-int",
+            hostGuard = interruptingGuard,
+            error = (message, _) => message
+          )(_ => Right("unexpected"))
+      finally
+        val _ = Thread.interrupted()
+      assert(clientCalls.get() == 0)
+
+      // 2) Pre-interrupted RuntimeHttpBody.readWithDeadline closes body with zero reader calls.
+      val body        = CloseTrackingInputStream("payload".getBytes(StandardCharsets.UTF_8))
+      val readerCalls = AtomicInteger(0)
+      val timeout     = Duration.ofSeconds(5)
+      val reader: InputStream => Either[String, String] = _ =>
+        val _ = readerCalls.incrementAndGet()
+        Right("unexpected")
+      Thread.currentThread().interrupt()
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = RuntimeHttpBody.readWithDeadline(body, timeout, "timed-out")(reader)
+      finally
+        val _ = Thread.interrupted()
+      assert(body.isClosed)
+      assert(readerCalls.get() == 0)
+
+      // 3) Pre-interrupted Sha256.digestStream makes zero input.read calls.
+      val readCalls      = AtomicInteger(0)
+      val trackingStream = new InputStream:
+        override def read(): Int =
+          val _ = readCalls.incrementAndGet()
+          -1
+        override def read(b: Array[Byte], off: Int, len: Int): Int =
+          val _ = readCalls.incrementAndGet()
+          -1
+      Thread.currentThread().interrupt()
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = Sha256.digestStream(trackingStream, maxBytes = 1024L)
+      finally
+        val _ = Thread.interrupted()
+      assert(readCalls.get() == 0)
+
+    test(
+      "RuntimeHttpClient preserves hop-k provenance on throwing hostGuard and closes body on Error"
+    ):
+      val hop1Url          = "https://example.invalid/start"
+      val hop2Url          = "https://cdn.example.invalid/asset"
+      val redirectResponse = FakeHttpResponse[InputStream](
+        hop1Url,
+        302,
+        ByteArrayInputStream(Array.emptyByteArray),
+        Map("Location" -> Vector(hop2Url))
+      )
+      val throwingHopGuard: String => Either[String, Unit] = host =>
+        if host == "cdn.example.invalid" then throw new IllegalStateException("hop-2 resolver boom")
+        else Right(())
+      val hop2Failure =
+        RuntimeHttpClient.withSuccessfulStream[(String, Option[UrlProvenance]), String](
+          () => RoutingHttpClient(redirectResponse),
+          hop1Url,
+          hostGuard = throwingHopGuard,
+          error = (message, provenance) => message -> provenance
+        )(_ => Right("unexpected"))
+      assert(hop2Failure.left.exists: (message, provenance) =>
+        message.contains("hop-2 resolver boom") &&
+          provenance.contains(UrlProvenance(
+            hop1Url,
+            hop2Url,
+            Vector(UrlRedirectHop(hop1Url, hop2Url, 302))
+          )))
+
+      // Hop-0 hostGuard throw collapses provenance to None (no redirect occurred).
+      val hop0Failure =
+        RuntimeHttpClient.withSuccessfulStream[(String, Option[UrlProvenance]), String](
+          () => StaticHttpClient(redirectResponse),
+          hop1Url,
+          hostGuard = _ => throw new IllegalStateException("hop-0 resolver boom"),
+          error = (message, provenance) => message -> provenance
+        )(_ => Right("unexpected"))
+      assert(hop0Failure.left.exists: (message, provenance) =>
+        message.contains("hop-0 resolver boom") && provenance.isEmpty)
+
+      // Fatal Error thrown by reader still closes the response body before propagating.
+      val errorBody     = CloseTrackingInputStream("payload".getBytes(StandardCharsets.UTF_8))
+      val errorResponse = FakeHttpResponse[InputStream](
+        "https://example.invalid/error-body",
+        200,
+        errorBody
+      )
+      val errorClient: () => java.net.http.HttpClient = () => StaticHttpClient(errorResponse)
+      val throwingReader: RuntimeHttpResponse => Either[String, String] = _ =>
+        throw new java.lang.AssertionError("fatal reader error")
+      val _ = assertThrows[java.lang.AssertionError]:
+        val _ = RuntimeHttpClient.withSuccessfulStream[String, String](
+          errorClient,
+          "https://example.invalid/error-body",
+          hostGuard = _ => Right(()),
+          error = (message, _) => message
+        )(throwingReader)
+      assert(errorBody.isClosed)
+
+    test(
+      "DownloadArtifactFiles null cleanup is a safe no-op and ExitDeletionRegistry.register rejects null"
+    ):
+      val before = DownloadArtifactFiles.registeredExitDeletionCount
+      DownloadArtifactFiles.discard(null)
+      DownloadArtifactFiles.deregisterExitDeletion(null)
+      assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
+
+      val hookCalls = AtomicInteger(0)
+      val registry  = DownloadArtifactFiles.ExitDeletionRegistry: _ =>
+        val _ = hookCalls.incrementAndGet()
+      registry.deregister(null)
+      assert(registry.registeredCount == 0)
+
+      val registryErr = assertThrows[NullPointerException](registry.register(null))
+      assert(registryErr.getMessage != null &&
+        registryErr.getMessage.contains("artifact must not be null"))
+      assert(registry.registeredCount == 0)
+      assert(hookCalls.get() == 0)
+
+      val exitErr = assertThrows[NullPointerException](DownloadArtifactFiles.exitDeletion(null))
+      assert(exitErr.getMessage != null &&
+        exitErr.getMessage.contains("artifact must not be null"))
+      assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
+
+      val nullArtifact = BinaryDownloadArtifact(
+        path = null,
+        provenance = UrlProvenance.direct("https://example.invalid/null-artifact"),
+        sha256 = Sha256Digest.trusted("a" * 64),
+        sizeBytes = 0L
+      )
+      nullArtifact.discard()
+      nullArtifact.close()
+      Using.resource(nullArtifact)(_ => ())
+      assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
+
+    test("unified non-positive timeout validation preserves download vs metadata error wording"):
+      val neverClient: () => java.net.http.HttpClient = () =>
+        throw new java.lang.AssertionError("HttpClient must not be allocated on expired timeout")
+      val expiredLimits = BinaryDownloadLimits(1024L, Duration.ZERO)
+
+      val dlErr = JdkBinaryDownloadClient.lazyClient(
+        neverClient,
+        limits = expiredLimits,
+        hostGuard = _ => Right(())
+      ).downloadArtifactWithProvenance("https://example.invalid/a")
+      assert(dlErr ==
+        Left(BinaryDownloadError(
+          "https://example.invalid/a",
+          "download body timed out after 0s",
+          None
+        )))
+
+      val metaErr = JdkBinaryMetadataClient.lazyClient(
+        neverClient,
+        hostGuard = _ => Right(()),
+        limits = expiredLimits
+      ).metadata("https://example.invalid/a")
+      assert(metaErr ==
+        Left(BinaryMetadataError(
+          "https://example.invalid/a",
+          "metadata response body timed out after 0s",
+          None
+        )))
+
+      val readerErr = BoundedBinaryBodyReader.write(
+        "https://example.invalid/a",
+        ByteArrayInputStream(Array.emptyByteArray),
+        ByteArrayOutputStream(),
+        None,
+        expiredLimits,
+        BinaryDownloadProgressObserver.none
+      )
+      assert(readerErr ==
+        Left(BinaryDownloadError(
+          "https://example.invalid/a",
+          "download body timed out after 0s",
+          None
+        )))
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()

@@ -2,7 +2,6 @@ package binstaller.cli
 
 import binstaller.core.InstallerEvent
 import binstaller.core.InstallerRunStatus
-import binstaller.core.RenderSafety
 import binstaller.core.RenderedTerminalLine
 import binstaller.core.ToolResultStatus
 import binstaller.core.VersionTransition
@@ -63,11 +62,7 @@ private[cli] object CliApplyOutput:
       transition: VersionTransition,
       outputStyle: CliOutputStyle
   ): String =
-    val tool     = RenderSafety.terminalLine(transition.toolName.value)
-    val previous = transition.previousVersion.map(RenderSafety.terminalLine(_)).getOrElse("none")
-    val target   = RenderSafety.terminalLine(transition.targetVersion)
-    val outcome  = VersionTransition.outcomeLabel(transition.outcome)
-    val line     = s"• $tool: $previous -> $target ($outcome)"
+    val line = s"• ${VersionTransition.render(transition)}"
     s"    ${outputStyle.color(line)(transitionColor(transition.outcome))}"
 
   private def transitionColor(outcome: VersionTransitionOutcome): fansi.Attrs = outcome match

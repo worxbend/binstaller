@@ -568,6 +568,35 @@ object ConfigModuleTest extends TestSuite:
         assert(errors.exists(errorAt("spec.plan[0].when.architecture")))
         assert(errors.exists(errorAt("spec.plan[0].spec.versionRef")))
 
+    test("unknown keys matching validator-checked paths do not suppress sudo or version errors"):
+      val brokenSudo = sudoSymlinkYaml(allowSudoSymlinks = false)
+        .replace("versionRef: alpha", "versionRef: missing")
+      val collidingRootKeys = "\"spec.versions\": typo\n\"spec.policy.allowSudoSymlinks\": typo\n" +
+        brokenSudo
+      val errors = validationErrors(collidingRootKeys)
+
+      assert(errors.contains(ValidationError("spec.versions", "unknown field 'spec.versions'")))
+      assert(errors.contains(ValidationError(
+        "spec.policy.allowSudoSymlinks",
+        "unknown field 'spec.policy.allowSudoSymlinks'"
+      )))
+      assert(errors.exists(errorAt("spec.plan[0].spec.versionRef")))
+      assert(errors.exists(errorAt("spec.plan[0].spec.symlinks[0].sudo")))
+
+    test("DecodeResult preserves issue order and distinguishes placeholder from non-placeholder"):
+      val placeholderA = ValidationError("spec.versions", "value must be a map")
+      val unknownKey   = ValidationError("spec.extra", "unknown field 'extra'")
+      val placeholderB = ValidationError("spec.plan[0].name", "required string is missing")
+      val result       = DecodeResult.accumulate: acc =>
+        val _ = acc(DecodeResult.invalid("a", placeholderA.path, placeholderA.message))
+        acc.reportIssues(Vector(DecodeIssue.NonPlaceholder(unknownKey)))
+        acc.report(Vector(placeholderB))
+        "ok"
+
+      assert(result.value == "ok")
+      assert(result.errors == Vector(placeholderA, unknownKey, placeholderB))
+      assert(result.failedPlaceholderPaths == Set("spec.versions", "spec.plan[0].name"))
+
     test("YAML mappings reject non-string keys instead of silently dropping them"):
       ConfigModule.loadString("1: value") match
         case Left(ConfigLoadError.ParseFailed(message)) =>
@@ -598,6 +627,67 @@ object ConfigModuleTest extends TestSuite:
       assert(
         parseFailure("a: 1\nb: " + ("x" * 65536)) ==
           "YAML line 2 exceeds the limit of 65536 characters"
+      )
+
+    test("overlong lines report accurate 1-based line numbers across LF, CR, and CRLF endings"):
+      val overlong = "x" * 65537
+      assert(
+        parseFailure(s"a: 1\nb: 2\n$overlong") ==
+          "YAML line 3 exceeds the limit of 65536 characters"
+      )
+      assert(
+        parseFailure(s"a: 1\rb: 2\r$overlong") ==
+          "YAML line 3 exceeds the limit of 65536 characters"
+      )
+      assert(
+        parseFailure(s"a: 1\r\nb: 2\r\n$overlong") ==
+          "YAML line 3 exceeds the limit of 65536 characters"
+      )
+      assert(
+        parseFailure(s"\r\n\r\n$overlong") ==
+          "YAML line 3 exceeds the limit of 65536 characters"
+      )
+      assert(
+        parseFailure(s"\r\r$overlong") ==
+          "YAML line 3 exceeds the limit of 65536 characters"
+      )
+      assert(
+        parseFailure(s"\n\r$overlong") ==
+          "YAML line 3 exceeds the limit of 65536 characters"
+      )
+      assert(
+        parseFailure(s"a: 1\r\nb: 2\rc: 3\n$overlong") ==
+          "YAML line 4 exceeds the limit of 65536 characters"
+      )
+      // A line right at the 65,536-code-point limit followed by CRLF is accepted.
+      val exactLimit = "# " + ("x" * 65534) + "\r\n" + policyModeYaml("")
+      assert(ConfigModule.loadString(exactLimit).isRight)
+
+    test("line and document limits count supplementary surrogate pairs as single code points"):
+      val emoji = "\uD83D\uDE00"
+      // 2 ASCII chars + 65,534 emoji = 65,536 code points (131,070 UTF-16 code units).
+      val atLineLimit = "# " + (emoji * 65534) + "\n" + policyModeYaml("")
+      assert(ConfigModule.loadString(atLineLimit).isRight)
+
+      // One more emoji pushes line 1 to 65,537 code points.
+      val overLineLimit = "# " + (emoji * 65535)
+      assert(parseFailure(overLineLimit) == "YAML line 1 exceeds the limit of 65536 characters")
+
+      val overSecondLine = "# " + (emoji * 4) + "\r\n" + (emoji * 65537)
+      assert(parseFailure(overSecondLine) == "YAML line 2 exceeds the limit of 65536 characters")
+
+    test("document code-point limit takes precedence over an earlier overlong line"):
+      val overlongLine = "x" * 65537
+      val filler       = "y" * (2097151 - overlongLine.length)
+      // With LF: total = 2,097,152 (at limit) -> line 1 error is reported.
+      assert(
+        parseFailure(overlongLine + filler + "\n") ==
+          "YAML line 1 exceeds the limit of 65536 characters"
+      )
+      // With CRLF: total = 2,097,153 (over limit) -> document limit takes precedence.
+      assert(
+        parseFailure(overlongLine + filler + "\r\n") ==
+          "YAML document exceeds the limit of 2097152 code points"
       )
 
     test("invalid filesystem path strings return a parse failure"):
@@ -708,6 +798,27 @@ object ConfigModuleTest extends TestSuite:
           case Left(ConfigLoadError.ParseFailed(message)) =>
             assert(message == "YAML merge keys are not supported")
           case result => abort(s"expected a parse failure for '$yaml', got $result")
+
+    test("a benign exclamation mark still parses while explicit merge tags in profiles fail"):
+      val withBang = "# note!\n" + policyModeYaml("").replace(
+        "      kind: binary-tool",
+        "      kind: binary-tool\n      description: \"fast! tool\""
+      )
+      ConfigModule.loadString(withBang) match
+        case Right(profile) => assert(profile.spec.plan.head.description.contains("fast! tool"))
+        case Left(error)    => abort(s"expected valid profile with '!', got $error")
+
+      val profileWithMergeTag = policyModeYaml("").replace(
+        "  name: policy-mode",
+        "  name: policy-mode\n  annotations: &shared\n    role: dev\n  labels: {!!merge <<: *shared}"
+      )
+      val profileWithTagDirective = "%TAG !m! tag:yaml.org,2002:\n---\n" +
+        policyModeYaml("").replace(
+          "  name: policy-mode",
+          "  name: policy-mode\n  annotations: &shared\n    role: dev\n  labels: {!m!merge <<: *shared}"
+        )
+      Vector(profileWithMergeTag, profileWithTagDirective).foreach: yaml =>
+        assert(parseFailure(yaml) == "YAML merge keys are not supported")
 
     test("a wide map merged many times is not expanded by the YAML parser"):
       // A merge copies its source inside snakeyaml, before the node budget counts anything: 49

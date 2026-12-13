@@ -25,7 +25,7 @@ private[core] object StrictPolicyValidator:
   def validate(
       profile: BinaryDistributionProfile,
       policy: ResolvedPolicy,
-      indexedTools: Vector[(ResolvedTool, Int)],
+      indexedTools: Vector[IndexedResolvedTool],
       activeVersionRefs: Set[String]
   ): Vector[ValidationError] = dynamicLatestUrlErrors(profile, policy, activeVersionRefs) ++
     latestDownloadUrlErrors(policy, indexedTools) ++
@@ -57,11 +57,11 @@ private[core] object StrictPolicyValidator:
 
   private def latestDownloadUrlErrors(
       policy: ResolvedPolicy,
-      indexedTools: Vector[(ResolvedTool, Int)]
+      indexedTools: Vector[IndexedResolvedTool]
   ): Vector[ValidationError] = policy.allowDynamicLatestUrls match
     case PolicyAllowance.Allowed  => Vector.empty
     case PolicyAllowance.Rejected => indexedTools.collect:
-        case (tool, index) if usesLatestEndpoint(tool.download.url) =>
+        case IndexedResolvedTool(tool, index) if usesLatestEndpoint(tool.download.url) =>
           strictError(
             s"spec.plan[$index].spec.download.url",
             "dynamic-latest-url",
@@ -72,11 +72,11 @@ private[core] object StrictPolicyValidator:
 
   private def missingChecksumErrors(
       policy: ResolvedPolicy,
-      indexedTools: Vector[(ResolvedTool, Int)]
+      indexedTools: Vector[IndexedResolvedTool]
   ): Vector[ValidationError] = policy.allowMissingChecksums match
     case PolicyAllowance.Allowed  => Vector.empty
     case PolicyAllowance.Rejected => indexedTools.collect:
-        case (tool, index) if tool.download.checksum.isEmpty =>
+        case IndexedResolvedTool(tool, index) if tool.download.checksum.isEmpty =>
           strictError(
             s"spec.plan[$index].spec.download.checksum",
             "missing-checksum",

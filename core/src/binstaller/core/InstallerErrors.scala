@@ -106,7 +106,7 @@ object ToolInstallError:
         summary = s"download: $url: $message",
         toolName = toolName,
         details = Vector("url" -> url, messageKey -> message) ++
-          redirectDetailPairs("download", provenance),
+          UrlProvenance.redirectDetailPairs("download", provenance),
         suggestion = "check the URL resolves and the release asset exists; " +
           "run `binstaller plan` to see the resolved URL",
         redactions = redactions
@@ -204,16 +204,3 @@ object ToolInstallError:
     val entries = ("tool" -> toolName.value) +: details :+ ("suggestion" -> suggestion)
     val lines   = summary +: entries.map((name, value) => s"  $name: $value")
     RenderSafety.displayLines(lines, redactions).mkString("\n")
-
-  private def redirectDetailPairs(
-      label: String,
-      provenance: Option[UrlProvenance]
-  ): Vector[(String, String)] = provenance.filter(_.redirected) match
-    case Some(value) =>
-      val sanitized = value.withoutRedirectQueries
-      Vector(
-        s"$label initial url" -> sanitized.initialUrl,
-        s"$label final url"   -> sanitized.finalUrl,
-        s"$label redirects"   -> UrlProvenance.redirectChainForDisplay(sanitized)
-      )
-    case None => Vector.empty

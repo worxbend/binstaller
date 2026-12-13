@@ -54,16 +54,20 @@ object UrlProvenance:
       label: String,
       provenance: Option[UrlProvenance],
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): Vector[String] = provenance.filter(_.redirected) match
+  ): Vector[String] =
+    val lines = redirectDetailPairs(label, provenance).map((name, value) => s"$name: $value")
+    RenderSafety.displayLines(lines, redactions)
+
+  private[core] def redirectDetailPairs(
+      label: String,
+      provenance: Option[UrlProvenance]
+  ): Vector[(String, String)] = provenance.filter(_.redirected) match
     case Some(value) =>
       val sanitized = value.withoutRedirectQueries
-      RenderSafety.displayLines(
-        Vector(
-          s"$label initial url: ${sanitized.initialUrl}",
-          s"$label final url: ${sanitized.finalUrl}",
-          s"$label redirects: ${redirectChain(sanitized)}"
-        ),
-        redactions
+      Vector(
+        s"$label initial url" -> sanitized.initialUrl,
+        s"$label final url"   -> sanitized.finalUrl,
+        s"$label redirects"   -> redirectChain(sanitized)
       )
     case None => Vector.empty
 

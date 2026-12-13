@@ -1128,3 +1128,235 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(continueOutput.contains(s"installed beta to $betaDir"))
       assert(!continueOutput.contains(secret))
       assert(Files.readString(betaDir.resolve("bin/beta")) == "beta-bin")
+
+    test(
+      "SecretText.redact handles no-match fast path, overlaps, single-char, empty, and destroyed"
+    ):
+      val secret = SecretText.fromString("aba")
+      try
+        val noMatch = "nothing here at all"
+        assert(secret.redact(noMatch) eq noMatch)
+
+        val falsePrefix = "aaabbb"
+        assert(secret.redact(falsePrefix) eq falsePrefix)
+
+        val shorter = "ab"
+        assert(secret.redact(shorter) eq shorter)
+
+        assert(secret.redact(null) == null)
+        assert(secret.redact("") eq "")
+        assert(secret.redact("aba") == "<redacted>")
+        assert(secret.redact("aba-middle-aba") == "<redacted>-middle-<redacted>")
+        assert(secret.redact("abaaba") == "<redacted><redacted>")
+        assert(secret.redact("ababa") == "<redacted>ba")
+        assert(secret.redact("aaba") == "a<redacted>")
+      finally secret.destroy()
+
+      val afterDestroy = "aba and \u0000\u0000\u0000"
+      assert(secret.redact(afterDestroy) eq afterDestroy)
+
+      val prefixOverlap = SecretText.fromString("aab")
+      try
+        val nearMiss = "aaac"
+        assert(prefixOverlap.redact(nearMiss) eq nearMiss)
+        assert(prefixOverlap.redact("aaab") == "a<redacted>")
+        assert(prefixOverlap.redact("aaabaab") == "a<redacted><redacted>")
+      finally prefixOverlap.destroy()
+
+      val singleChar = SecretText.fromString("x")
+      try
+        val clean = "abc"
+        assert(singleChar.redact(clean) eq clean)
+        assert(singleChar.redact("x") == "<redacted>")
+        assert(singleChar.redact("xx") == "<redacted><redacted>")
+        assert(singleChar.redact("axbxc") == "a<redacted>b<redacted>c")
+      finally singleChar.destroy()
+
+      val emptySecret = SecretText.fromString("")
+      try
+        val sample = "unchanged"
+        assert(emptySecret.redact(sample) eq sample)
+      finally emptySecret.destroy()
+
+    test("CommandFailureDetails.render handles null errors, specs, fields, and outputs safely"):
+      val nullErrorRendered = CommandFailureDetails.render(null)
+      assert(nullErrorRendered.contains("command: <null>: "))
+      assert(nullErrorRendered.contains("  cwd: <null>"))
+      assert(nullErrorRendered.contains("  env: <empty>"))
+
+      val nullFieldsRendered = CommandFailureDetails.render(
+        CommandExecutionError(null, null, null, null)
+      )
+      assert(nullFieldsRendered.contains("  command: <null>"))
+      assert(nullFieldsRendered.contains("  env: <empty>"))
+
+      val nullSpecFieldsRendered = CommandFailureDetails.render(
+        CommandExecutionError(
+          CommandSpec(null, null, null, null),
+          null,
+          None,
+          CommandOutput(null, null)
+        )
+      )
+      assert(nullSpecFieldsRendered.contains("  command: <null>"))
+      assert(nullSpecFieldsRendered.contains("  cwd: <null>"))
+      assert(nullSpecFieldsRendered.contains("  env: <empty>"))
+
+      val nullElementsSpec = CommandSpec(
+        argv = Vector("sudo", null),
+        cwd = null,
+        env = Map((null: String) -> "hidden-secret", "PATH" -> null),
+        input = CommandInput.SecretLine(null)
+      )
+      val renderedWithNullElems = CommandFailureDetails.render(
+        context = null,
+        spec = nullElementsSpec,
+        message = "failed",
+        exitCode = Some(1),
+        output = CommandOutput(null, "err-line\n")
+      )
+      assert(renderedWithNullElems.contains("command: 'sudo' <null>: failed"))
+      assert(renderedWithNullElems.contains("  exit code: 1"))
+      assert(renderedWithNullElems.contains("  stderr: err-line"))
+      assert(renderedWithNullElems.contains("<null>=<redacted>"))
+      assert(!renderedWithNullElems.contains("hidden-secret"))
+
+    test(
+      "throwing CommandExecutor, SudoCredentialProvider, and symlink InstallFileSystem stay contained and redact sudo password"
+    ):
+      val tempRoot = tempDirectory("core-throwing-sudo-ports")
+      val appsDir  = Files.createDirectories(tempRoot.resolve("apps"))
+      val alphaDir = appsDir.resolve("alpha")
+      val betaDir  = appsDir.resolve("beta")
+      val alpha    = sudoSymlinkTool(alphaDir)
+      val beta     = directTool(betaDir).copy(
+        name = toolName("beta"),
+        download = alpha.download.copy(url = "https://example.invalid/beta", filename = "beta"),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val continuePolicy = ResolvedPolicy.restricted(appsDir.toString).copy(
+        allowSudoSymlinks = PolicyOverride.Enabled,
+        continueOnError = PolicyOverride.Enabled
+      )
+      val client = RoutingBinaryDownloadClient(Map(
+        alpha.download.url -> Right("alpha-bin".getBytes(StandardCharsets.UTF_8)),
+        beta.download.url  -> Right("beta-bin".getBytes(StandardCharsets.UTF_8))
+      ))
+
+      // 1) Throwing CommandExecutor on password-fed sudo command redacts password BEFORE destroy()
+      //    and stays contained under continueOnError so beta still installs.
+      val secretPassword   = "thrown-sudo-secret-9988"
+      val throwingExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          if spec.argv.contains("true") then
+            Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+          else throw new RuntimeException(s"executor crashed with password $secretPassword")
+      val credentials =
+        RecordingSudoCredentialProvider(Right(SudoPassword.fromString(secretPassword)))
+      val execInstaller = DirectBinaryInstaller(
+        client,
+        InstallFileSystem.nio,
+        throwingExecutor,
+        credentials
+      )
+      val execResult = execInstaller.installPlan(
+        ResolvedPlan(continuePolicy, Vector(alpha, beta))
+      )
+      val execOutput = execResult.lines.mkString("\n")
+      assert(execResult.status == InstallerRunStatus.Failed)
+      assert(execOutput.contains("failed alpha: symlink"))
+      assert(execOutput.contains("executor crashed with password <redacted>"))
+      assert(!execOutput.contains(secretPassword))
+      assert(Files.readString(betaDir.resolve("bin/beta")) == "beta-bin")
+
+      // 2) Throwing CommandExecutor on cached credential check (`sudo -n true`) fails as
+      //    SymlinkFailed without prompting for credentials.
+      val checkThrowExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          throw new RuntimeException("spawn probe crashed")
+      val unusedCredentials =
+        RecordingSudoCredentialProvider(Right(SudoPassword.fromString("unused")))
+      val checkRes = SymlinkInstaller.create(
+        continuePolicy,
+        alpha,
+        checkThrowExecutor,
+        unusedCredentials,
+        InstallFileSystem.nio
+      )
+      assert(checkRes.left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("spawn probe crashed")
+        case _                                            => false)
+      assert(unusedCredentials.requests.isEmpty)
+
+      // 3) Throwing SudoCredentialProvider stays contained as SudoCredentialsUnavailable under
+      //    continueOnError so beta still installs.
+      val appsDir2       = Files.createDirectories(tempRoot.resolve("apps-cred-throw"))
+      val alpha2         = sudoSymlinkTool(appsDir2.resolve("alpha"))
+      val beta2          = beta.copy(installDir = appsDir2.resolve("beta").toString)
+      val promptExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          Left(CommandExecutionError(spec, "auth needed", Some(1)))
+      val throwingCredentials = new SudoCredentialProvider:
+        def requestSudoPassword(
+            request: SudoCredentialRequest
+        ): Either[SudoCredentialError, SudoPassword] =
+          throw new RuntimeException("tty prompt exploded")
+      val credInstaller = DirectBinaryInstaller(
+        client,
+        InstallFileSystem.nio,
+        promptExecutor,
+        throwingCredentials
+      )
+      val credResult = credInstaller.installPlan(
+        ResolvedPlan(continuePolicy.copy(appsDir = appsDir2.toString), Vector(alpha2, beta2))
+      )
+      val credOutput = credResult.lines.mkString("\n")
+      assert(credResult.status == InstallerRunStatus.Failed)
+      assert(credOutput.contains("failed alpha: sudo credentials unavailable"))
+      assert(credOutput.contains("tty prompt exploded"))
+      assert(Files.readString(appsDir2.resolve("beta/bin/beta")) == "beta-bin")
+
+      // 4) Throwing createLocalSymlink, isDirectory, and existsNonSymlink stay contained as
+      //    SymlinkFailed.
+      val localTool = directTool(
+        alphaDir,
+        symlinks = Vector(ResolvedSymlink("bin/a", "bin/alpha", SymlinkPrivilege.User))
+      )
+      val throwingLocalFs = new StubInstallFileSystem:
+        override def createLocalSymlink(installRoot: Path, path: Path, target: Path) =
+          throw new RuntimeException("local symlink boom")
+      assert(SymlinkInstaller.create(
+        continuePolicy,
+        localTool,
+        RecordingCommandExecutor(),
+        SudoCredentialProvider.unavailable,
+        throwingLocalFs
+      ).left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("local symlink boom")
+        case _                                            => false)
+
+      val throwingDirFs = new StubInstallFileSystem:
+        override def isDirectory(path: Path): Boolean =
+          throw new RuntimeException("isDirectory boom")
+      assert(SymlinkInstaller.create(
+        continuePolicy,
+        alpha,
+        RecordingCommandExecutor(),
+        SudoCredentialProvider.unavailable,
+        throwingDirFs
+      ).left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("isDirectory boom")
+        case _                                            => false)
+
+      val throwingExistsFs = new StubInstallFileSystem:
+        override def existsNonSymlink(path: Path): Boolean =
+          throw new RuntimeException("existsNonSymlink boom")
+      assert(SymlinkInstaller.create(
+        continuePolicy,
+        alpha,
+        RecordingCommandExecutor(),
+        SudoCredentialProvider.unavailable,
+        throwingExistsFs
+      ).left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("existsNonSymlink boom")
+        case _                                            => false)

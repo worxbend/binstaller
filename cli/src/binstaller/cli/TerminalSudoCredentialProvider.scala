@@ -65,14 +65,12 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
    * there is nothing useful to do about a failure there, and throwing would mask the real error.
    */
   private def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
-    val mode                            = if enabled then "echo" else "-echo"
-    def runStty(): Either[String, Unit] = TerminalSudoCredentialProvider.runBoundedProcess(
+    val mode = if enabled then "echo" else "-echo"
+    TerminalSudoCredentialProvider.runBoundedProcess(
       argv = Vector(TerminalSudoCredentialProvider.resolveSttyExecutable(), mode),
       inputFile = Some(Path.of("/dev/tty")),
       timeoutMillis = TerminalSudoCredentialProvider.sttyTimeoutMillis
     )
-    if enabled then TerminalSudoCredentialProvider.withDeferredInterrupt(runStty())
-    else runStty()
 
 private[cli] object TerminalSudoCredentialProvider:
 
@@ -126,22 +124,32 @@ private[cli] object TerminalSudoCredentialProvider:
     case Left(reason) => Left(SudoCredentialError.Unavailable(
         s"sudo credentials required, but terminal password input is unavailable ($reason)"
       ))
-    case Right(()) =>
-      val restoreHook = Thread(
-        () => { val _ = withDeferredInterrupt(setEcho(true)) },
-        "restore-tty-echo"
-      )
+    case Right(()) => withEchoRestoreHook(
+        setEcho,
+        Runtime.getRuntime.addShutdownHook,
+        hook => { val _ = Runtime.getRuntime.removeShutdownHook(hook) }
+      )(readPasswordFromStream(operation, input, output))
+
+  private[cli] def withEchoRestoreHook[A](
+      setEcho: Boolean => Either[String, Unit],
+      registerShutdownHook: Thread => Unit,
+      unregisterShutdownHook: Thread => Unit
+  )(body: => A): A =
+    def restoreEchoBestEffort(): Unit =
       try
-        // Register the hook inside the try so a shutdown-in-progress IllegalStateException cannot
-        // skip the finally that re-enables echo and leaves the terminal wedged.
-        try Runtime.getRuntime.addShutdownHook(restoreHook)
-        catch case _: IllegalStateException => ()
-        readPasswordFromStream(operation, input, output)
-      finally
         val _ = withDeferredInterrupt(setEcho(true))
-        try
-          val _ = Runtime.getRuntime.removeShutdownHook(restoreHook)
-        catch case _: IllegalStateException => ()
+      catch case NonFatal(_) => ()
+    val restoreHook = Thread(() => restoreEchoBestEffort(), "restore-tty-echo")
+    try
+      // Register the hook inside the try so a shutdown-in-progress IllegalStateException cannot
+      // skip the finally that re-enables echo and leaves the terminal wedged.
+      try registerShutdownHook(restoreHook)
+      catch case _: IllegalStateException => ()
+      body
+    finally
+      restoreEchoBestEffort()
+      try unregisterShutdownHook(restoreHook)
+      catch case _: IllegalStateException => ()
 
   private[cli] def readPasswordFromConsole(
       operation: String,
@@ -192,38 +200,47 @@ private[cli] object TerminalSudoCredentialProvider:
     if Thread.currentThread().isInterrupted then Left(s"$label interrupted")
     else
       try
-        val builder = ProcessBuilder(argv.asJava)
-        inputFile.foreach: path =>
-          val _ = builder.redirectInput(path.toFile)
-        val _   = builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
-        val _   = builder.redirectError(ProcessBuilder.Redirect.DISCARD)
-        val env = builder.environment()
-        // Isolate from inherited shell/linker variables (ENV, BASH_ENV, LD_PRELOAD, etc.).
-        env.clear()
-        minimalEnvironment().foreach:
-          case (name, value) => val _ = env.put(name, value)
-        val process = builder.start()
-        try
-          val completed = process.waitFor(timeoutMillis.max(1L), TimeUnit.MILLISECONDS)
-          if !completed then
-            terminateAndReap(process)
-            Left(s"$label timed out")
-          else
-            process.exitValue() match
-              case 0    => Right(())
-              case code => Left(s"$label exited with status $code")
-        catch
-          case _: InterruptedException =>
-            terminateAndReap(process)
-            Thread.currentThread().interrupt()
-            Left(s"$label interrupted")
-        finally
-          if process.isAlive then terminateAndReap(process)
-          val _ = Try(process.getOutputStream.close())
-          val _ = Try(process.getInputStream.close())
-          val _ = Try(process.getErrorStream.close())
-      catch
-        case NonFatal(error) => Left(s"$label failed (${Diagnostics.describe(error)})")
+        val process = startIsolatedProcess(argv, inputFile)
+        awaitBoundedProcess(process, label, timeoutMillis)
+      catch case NonFatal(error) => Left(s"$label failed (${Diagnostics.describe(error)})")
+
+  private def startIsolatedProcess(argv: Vector[String], inputFile: Option[Path]): Process =
+    val builder = ProcessBuilder(argv.asJava)
+    inputFile.foreach: path =>
+      val _ = builder.redirectInput(path.toFile)
+    val _   = builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+    val _   = builder.redirectError(ProcessBuilder.Redirect.DISCARD)
+    val env = builder.environment()
+    // Isolate from inherited shell/linker variables (ENV, BASH_ENV, LD_PRELOAD, etc.).
+    env.clear()
+    minimalEnvironment().foreach:
+      case (name, value) => val _ = env.put(name, value)
+    builder.start()
+
+  private def awaitBoundedProcess(
+      process: Process,
+      label: String,
+      timeoutMillis: Long
+  ): Either[String, Unit] =
+    try
+      val completed = process.waitFor(timeoutMillis.max(1L), TimeUnit.MILLISECONDS)
+      if !completed then
+        terminateAndReap(process)
+        Left(s"$label timed out")
+      else
+        process.exitValue() match
+          case 0    => Right(())
+          case code => Left(s"$label exited with status $code")
+    catch
+      case _: InterruptedException =>
+        terminateAndReap(process)
+        Thread.currentThread().interrupt()
+        Left(s"$label interrupted")
+    finally
+      if process.isAlive then terminateAndReap(process)
+      val _ = Try(process.getOutputStream.close())
+      val _ = Try(process.getInputStream.close())
+      val _ = Try(process.getErrorStream.close())
 
   private def terminateAndReap(process: Process): Unit =
     val _ = process.destroyForcibly()

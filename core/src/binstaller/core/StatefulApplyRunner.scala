@@ -89,6 +89,9 @@ private[core] object StatefulApplyRunner:
         )
       )
 
+  private enum PersistenceState:
+    case Clean, Dirty, Failed
+
   private def runWithState(
       session: StatefulRunSession,
       installer: DirectBinaryInstaller,
@@ -96,7 +99,7 @@ private[core] object StatefulApplyRunner:
   ): InstallerResult =
     val plan          = session.prepared.plan
     val safeStatePath = RenderSafety.display(session.path.toString, plan.redactions)
-    val hooks         = StatefulLifecycleHooks(session, safeStatePath, plan.redactions)
+    val hooks         = StatefulLifecycleHooks(session, safeStatePath)
     val context       = ApplyRunContext(
       policy = plan.policy,
       redactions = plan.redactions,
@@ -110,12 +113,13 @@ private[core] object StatefulApplyRunner:
 
   private final class StatefulLifecycleHooks(
       session: StatefulRunSession,
-      safeStatePath: String,
-      redactions: SensitiveValueRedactions
+      safeStatePath: String
   ) extends ApplyLifecycleHooks:
-    private var currentState      = session.initialState
-    private var stateDirty        = session.options.resetState == ResetState.Enabled
-    private var persistenceFailed = false
+    private var currentState = session.initialState
+
+    private var persistenceState: PersistenceState =
+      if session.options.resetState == ResetState.Enabled then PersistenceState.Dirty
+      else PersistenceState.Clean
 
     val stateFilePath: Option[String] = Some(safeStatePath)
 
@@ -142,33 +146,35 @@ private[core] object StatefulApplyRunner:
           currentState,
           TerminalToolResult.Completed(tool.name, tool.installDir, download)
         )
-        stateDirty = true
+        if persistenceState == PersistenceState.Clean then
+          persistenceState = PersistenceState.Dirty
 
     override def onTerminal(
         terminal: TerminalToolResult,
         activeEventContext: InstallerEventContext
-    ): Either[String, Unit] =
+    ): Either[ApplyStateError, Unit] =
       activeEventContext.emit(InstallerEvent.ToolPhaseChanged(
         terminal.toolName,
         InstallerPhase.SavingState,
         _
       ))
       currentState = updateState(currentState, terminal)
-      stateDirty = false
       session.stateStore.save(session.path, currentState) match
-        case Right(())   => Right(())
+        case Right(()) =>
+          if persistenceState != PersistenceState.Failed then
+            persistenceState = PersistenceState.Clean
+          Right(())
         case Left(error) =>
-          persistenceFailed = true
-          Left(ApplyStateError.render(error, redactions))
+          persistenceState = PersistenceState.Failed
+          Left(error)
 
     // Persist state when --reset-state was requested or when on-disk skips verified tools as
     // already installed (including after an earlier tool failed under continueOnError) unless a
     // prior state-store save already failed.
-    override def finish(): Option[String] =
-      if stateDirty && !persistenceFailed then
-        session.stateStore.save(session.path, currentState).left.toOption.map: error =>
-          ApplyStateError.render(error, redactions)
-      else None
+    override def finish(): Option[ApplyStateError] = persistenceState match
+      case PersistenceState.Dirty =>
+        session.stateStore.save(session.path, currentState).left.toOption
+      case PersistenceState.Clean | PersistenceState.Failed => None
 
   /**
    * Whether a tool recorded as completed is still actually installed.

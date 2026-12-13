@@ -5,6 +5,7 @@ import utest.*
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
 import scala.jdk.CollectionConverters.*
 import upickle.default.read
@@ -875,8 +876,10 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val stateFile = "continue-flush.state.json"
       val betaBytes = "beta-v1-bytes".getBytes(StandardCharsets.UTF_8)
       val betaDir   = tempRoot.resolve("apps/beta")
-      Files.createDirectories(betaDir.resolve("bin"))
-      Files.write(betaDir.resolve("bin/beta"), betaBytes)
+      val betaBin   = betaDir.resolve("bin/beta")
+      Files.createDirectories(betaBin.getParent)
+      Files.write(betaBin, betaBytes)
+      val _ = Files.setPosixFilePermissions(betaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       val betaSha = binstaller.config.Sha256Digest.trusted(sha256(betaBytes))
       assert(NioInstalledMetadataStore.writeToStagingDir(
         betaDir,
@@ -954,8 +957,10 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val v2Bytes   = "alpha-v2".getBytes(StandardCharsets.UTF_8)
       val v2Sha     = binstaller.config.Sha256Digest.trusted(sha256(v2Bytes))
       val alphaDir  = tempRoot.resolve("apps/alpha")
-      Files.createDirectories(alphaDir.resolve("bin"))
-      Files.write(alphaDir.resolve("bin/alpha"), v2Bytes)
+      val alphaBin  = alphaDir.resolve("bin/alpha")
+      Files.createDirectories(alphaBin.getParent)
+      Files.write(alphaBin, v2Bytes)
+      val _ = Files.setPosixFilePermissions(alphaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       assert(NioInstalledMetadataStore.writeToStagingDir(alphaDir, "2.0.0", v2Sha).isRight)
 
       val yaml = s"""apiVersion: binstaller.io/v1alpha1
@@ -1273,7 +1278,10 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       Files.createDirectories(betaBin.getParent)
       Files.writeString(alphaBin, "alpha-payload")
       Files.writeString(betaBin, "beta-payload")
-      val alphaSha = digest(sha256("alpha-payload".getBytes(StandardCharsets.UTF_8)))
+      val execPerms = PosixFilePermissions.fromString("rwxr-xr-x")
+      val _         = Files.setPosixFilePermissions(alphaBin, execPerms)
+      val _         = Files.setPosixFilePermissions(betaBin, execPerms)
+      val alphaSha  = digest(sha256("alpha-payload".getBytes(StandardCharsets.UTF_8)))
       assert(NioInstalledMetadataStore.writeToStagingDir(alphaDir, "1.0.0", alphaSha).isRight)
 
       val alphaTool = directTool(alphaDir).copy(
@@ -1829,3 +1837,142 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(quietResult.status == InstallerRunStatus.Succeeded)
       assert(!quietResult.lines.exists(_.startsWith("verbose ")))
       assert(!quietObserver.events.exists(_.isInstanceOf[InstallerEvent.LogLine]))
+
+    test(
+      "failed sibling download interrupted during emitDownloadFailed does not emit onDownloadCancelled"
+    ):
+      val tempRoot = tempDirectory("core-fail-not-cancelled")
+      val appsDir  = tempRoot.resolve("apps")
+      val alpha    = directTool(appsDir.resolve("alpha"))
+      val beta     = directTool(appsDir.resolve("beta")).copy(
+        name = toolName("beta"),
+        download = alpha.download.copy(url = "https://example.invalid/beta", filename = "beta"),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val gamma = directTool(appsDir.resolve("gamma")).copy(
+        name = toolName("gamma"),
+        download = alpha.download.copy(url = "https://example.invalid/gamma", filename = "gamma"),
+        executables = Vector(ResolvedExecutable("bin/gamma", None))
+      )
+
+      val betaInEmitFailed = java.util.concurrent.CountDownLatch(1)
+      val gammaInFlight    = java.util.concurrent.CountDownLatch(1)
+      val failedTools    = java.util.concurrent.ConcurrentLinkedQueue[binstaller.config.ToolName]()
+      val cancelledTools = java.util.concurrent.ConcurrentLinkedQueue[binstaller.config.ToolName]()
+
+      val downloadClient = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          if url == beta.download.url then
+            Left(BinaryDownloadError(url, "beta download failed"))
+          else if url == gamma.download.url then
+            gammaInFlight.countDown()
+            Thread.sleep(30_000L)
+            Left(BinaryDownloadError(url, "expected cancellation"))
+          else
+            // Wait until beta is blocked inside emitDownloadFailed and gamma is in-flight,
+            // then fail alpha to trigger fail-fast cancellation of both siblings.
+            assert(betaInEmitFailed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assert(gammaInFlight.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            Left(BinaryDownloadError(url, "alpha download failed"))
+
+      val observer = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit = ()
+        override def onDownloadFailed(
+            name: binstaller.config.ToolName,
+            url: String,
+            reason: String
+        ): Unit =
+          val _ = failedTools.add(name)
+          if name == beta.name then
+            betaInEmitFailed.countDown()
+            Thread.sleep(30_000L)
+        override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+          val _ = cancelledTools.add(name)
+
+      val policy = ResolvedPolicy.restricted(appsDir.toString).copy(
+        continueOnError = binstaller.config.PolicyOverride.Disabled
+      )
+      val pipeline = ToolInstallPipeline(
+        downloadClient,
+        InstallFileSystem.nio,
+        CommandExecutor.process,
+        SudoCredentialProvider.unavailable
+      )
+      val ownedStages = java.util.concurrent.ConcurrentHashMap.newKeySet[StagedInstall]()
+      val context     = ApplyRunContext(
+        policy = policy,
+        redactions = SensitiveValueRedactions.empty,
+        eventContext = InstallerEventContext.start(observer),
+        applyParallelism = parallelism(3)
+      )
+
+      val prepared = OrderedToolPreparer.runInOrder(
+        Vector(alpha, beta, gamma),
+        pipeline,
+        context,
+        ownedStages,
+        Vector.empty[PreparedToolResult]
+      ): (acc, _, item) =>
+        val step = item match
+          case _: PreparedToolResult.Failed => OrderedToolPreparer.BatchStep.Stop
+          case _                            => OrderedToolPreparer.BatchStep.Continue
+        (acc :+ item) -> step
+
+      assert(prepared.map(_.tool.name) == Vector(toolName("alpha")))
+      assert(failedTools.asScala.toSet == Set(toolName("alpha"), toolName("beta")))
+      // Beta already finished downloading (with Left) before being interrupted in emitDownloadFailed;
+      // only genuinely in-flight gamma may receive onDownloadCancelled.
+      assert(cancelledTools.asScala.toVector == Vector(toolName("gamma")))
+
+    test(
+      "external interruption of parallel applyWithEvents emits onDownloadCancelled for every in-flight download after worker forks join"
+    ):
+      val tempRoot = tempDirectory("core-external-cancel-events")
+      val config   = writeConfig(tempRoot, twoToolYaml(tempRoot, "cancel.state.json"))
+      val started  = java.util.concurrent.CountDownLatch(2)
+      val exited   = java.util.concurrent.atomic.AtomicInteger(0)
+      val prematureCancelCallbacks = java.util.concurrent.atomic.AtomicInteger(0)
+      val cancelledTools = java.util.concurrent.ConcurrentLinkedQueue[binstaller.config.ToolName]()
+
+      val blockingClient = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          started.countDown()
+          try
+            Thread.sleep(30_000L)
+            Left(BinaryDownloadError(url, "expected cancellation"))
+          finally
+            val _ = exited.incrementAndGet()
+
+      val observer = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit                                 = ()
+        override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+          if exited.get() < 2 then
+            val _ = prematureCancelCallbacks.incrementAndGet()
+          val _ = cancelledTools.add(name)
+
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(blockingClient, InstallFileSystem.nio),
+        stateStore = ApplyStateStore.nio(tempRoot)
+      )
+
+      val cancelled = ox.unsupervised:
+        val running = ox.forkCancellable(
+          service.applyWithEvents(
+            applyOptions(config).copy(applyParallelism = parallelism(2)),
+            observer
+          )
+        )
+        assert(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        running.cancel()
+
+      assert(cancelled.left.exists(_.isInstanceOf[InterruptedException]))
+      assert(exited.get() == 2)
+      assert(prematureCancelCallbacks.get() == 0)
+      assert(cancelledTools.asScala.toVector == Vector(toolName("alpha"), toolName("beta")))

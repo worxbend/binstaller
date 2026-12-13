@@ -72,14 +72,13 @@ private[cli] final class ProgressRowFormatter(outputStyle: CliOutputStyle):
 
   private def downloadLabel(row: DownloadRow): String =
     val safeToolName = RenderSafety.terminalLine(row.toolName.value)
-    val safeVersion  = scrubbedVersion(row.version)
     val safeFileName = fileName(row.url)
-    val distinctFile = Option.when(safeFileName != safeToolName)(safeFileName)
-    Vector(
-      Some(outputStyle.color(safeToolName)(fansi.Color.Yellow)),
-      safeVersion.map(v => outputStyle.color(s"($v)")(fansi.Color.Magenta)),
-      distinctFile.map(outputStyle.color(_)(fansi.Color.Yellow))
-    ).flatten.mkString(" ")
+    val builder = new java.lang.StringBuilder(outputStyle.color(safeToolName)(fansi.Color.Yellow))
+    scrubbedVersion(row.version).foreach: version =>
+      val _ = builder.append(' ').append(outputStyle.color(s"($version)")(fansi.Color.Magenta))
+    if safeFileName != safeToolName then
+      val _ = builder.append(' ').append(outputStyle.color(safeFileName)(fansi.Color.Yellow))
+    builder.toString
 
   private def scrubbedVersion(version: Option[String]): Option[String] =
     version.map(RenderSafety.terminalLine(_).trim).filter(_.nonEmpty)
@@ -88,15 +87,23 @@ private[cli] final class ProgressRowFormatter(outputStyle: CliOutputStyle):
     val fallback = "download"
     scala.util.Try(URI.create(url).getPath)
       .toOption
-      .flatMap(path => Option(path).map(_.split('/').toVector.filter(_.nonEmpty).lastOption))
-      .flatten
+      .flatMap(Option(_).flatMap(ProgressRowFormatter.lastNonEmptySegment))
       .map(RenderSafety.terminalLine(_))
       .getOrElse(fallback)
 
 private[cli] object ProgressRowFormatter:
 
   def progressRatio(downloadedBytes: Long, total: Long): Double =
-    (downloadedBytes.toDouble / total.toDouble).max(0.0).min(1.0)
+    if total <= 0L then 0.0
+    else (downloadedBytes.toDouble / total.toDouble).max(0.0).min(1.0)
+
+  private def lastNonEmptySegment(path: String): Option[String] =
+    var end = path.length
+    while end > 0 && path.charAt(end - 1) == '/' do end -= 1
+    if end == 0 then None
+    else
+      val start = path.lastIndexOf('/', end - 1) + 1
+      Some(path.substring(start, end))
 
   def progressBucket(row: DownloadRow, concurrent: Boolean): Int =
     row.totalBytes.filter(_ > 0L) match

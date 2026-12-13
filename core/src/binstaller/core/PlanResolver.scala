@@ -2,7 +2,7 @@ package binstaller.core
 
 import binstaller.config.BinaryDistributionProfile
 import binstaller.config.DynamicVersionKind
-import binstaller.config.PlanEntry
+import binstaller.config.ToolName
 import binstaller.config.ValidationError
 import binstaller.config.VersionResolverKind
 import binstaller.config.VersionSource
@@ -20,7 +20,7 @@ object PlanResolver:
       httpTextClient: HttpTextClient
   ): Either[ResolvePlanError.ValidationFailed, ResolvedPlan] =
     val validProfile    = Objects.requireNonNull(profile, "profile must not be null")
-    val validOptions    = Objects.requireNonNull(options, "options must not be null")
+    val validOptions    = requireValidOptions(options)
     val validHttpClient = Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
     validated(
       ResolutionBuilder(validProfile, validOptions, validHttpClient)
@@ -44,26 +44,49 @@ object PlanResolver:
       selection: ToolSelection
   ): Either[ResolvePlanError, ResolvedPlan] =
     val validProfile    = Objects.requireNonNull(profile, "profile must not be null")
-    val validOptions    = Objects.requireNonNull(options, "options must not be null")
+    val validOptions    = requireValidOptions(options)
     val validHttpClient = Objects.requireNonNull(httpTextClient, "httpTextClient must not be null")
-    val validSelection  = Objects.requireNonNull(selection, "selection must not be null")
+    val validSelection  = requireValidSelection(selection)
     ToolSelector.select(validProfile.spec.plan, validOptions.hostPlatform, validSelection).flatMap:
       selected =>
-        val selectedIndexes = selected.map(_._2).toSet
+        val selectedIndexes = selected.map(_.manifestIndex).toSet
         val bystanders      = ToolSelector.hostEntries(
           validProfile.spec.plan,
           validOptions.hostPlatform
-        ).filterNot((_, index) => selectedIndexes(index))
+        ).filterNot(indexed => selectedIndexes(indexed.manifestIndex))
         validated(
           ResolutionBuilder(validProfile, validOptions, validHttpClient)
             .resolve(selected, bystanders)
         )
+
+  private def requireValidOptions(options: ResolutionOptions): ResolutionOptions =
+    val valid = Objects.requireNonNull(options, "options must not be null")
+    val _     = Objects.requireNonNull(
+      valid.runtimeVariables,
+      "options.runtimeVariables must not be null"
+    )
+    val _ = Objects.requireNonNull(valid.redactions, "options.redactions must not be null")
+    val _ = Objects.requireNonNull(valid.hostPlatform, "options.hostPlatform must not be null")
+    valid
+
+  private[core] def requireValidSelection(
+      selection: ToolSelection,
+      label: String = "selection"
+  ): ToolSelection =
+    val valid = Objects.requireNonNull(selection, s"$label must not be null")
+    val _     = Objects.requireNonNull(valid.only, s"$label.only must not be null")
+    val _     = Objects.requireNonNull(valid.skip, s"$label.skip must not be null")
+    valid
 
   private def validated(
       resolved: ResolvedValue[ResolvedPlan]
   ): Either[ResolvePlanError.ValidationFailed, ResolvedPlan] =
     if resolved.errors.isEmpty then Right(resolved.value)
     else Left(ResolvePlanError.ValidationFailed(resolved.errors))
+
+private[core] final case class IndexedResolvedTool(tool: ResolvedTool, manifestIndex: Int)
+
+private[core] final case class BystanderInstallDir(toolName: ToolName, rawInstallDir: String)
 
 private[core] final case class ResolvedValue[+A](value: A, errors: Vector[ValidationError]):
   def map[B](f: A => B): ResolvedValue[B] = ResolvedValue(f(value), errors)
@@ -121,15 +144,15 @@ private[core] final class ResolutionBuilder(
    * their install directories are compared against the active ones.
    */
   def resolve(
-      activeEntries: Vector[(PlanEntry, Int)],
-      bystanders: Vector[(PlanEntry, Int)]
+      activeEntries: Vector[IndexedPlanEntry],
+      bystanders: Vector[IndexedPlanEntry]
   ): ResolvedValue[ResolvedPlan] =
     val acc                    = ResolvedValue.Accumulator()
     val manifestVars           = acc.record(resolveManifestVars())
     val runtimeAndManifestVars = options.runtimeVariables ++ manifestVars
     val policy                 = acc.record(resolvePolicy(runtimeAndManifestVars))
     val baseVars               = runtimeAndManifestVars + ("appsDir" -> policy.appsDir)
-    val activeVersionRefs      = activeEntries.map(_._1.spec.versionRef).toSet
+    val activeVersionRefs      = activeEntries.map(_.entry.spec.versionRef).toSet
     val versionResults         = resolveVersions(baseVars, activeVersionRefs)
     val versions               = acc.record(ResolvedValue.sequenceMap(versionResults))
     val tools                  = acc.record(
@@ -137,7 +160,8 @@ private[core] final class ResolutionBuilder(
     )
     // Errors must name the manifest position, and a host-excluded or deselected entry shifts the
     // position in `tools`. `sequence` keeps one tool per entry, so the zip stays aligned.
-    val indexedTools     = tools.zip(activeEntries.map(_._2))
+    val indexedTools = tools.zip(activeEntries).map: (tool, indexed) =>
+      IndexedResolvedTool(tool, indexed.manifestIndex)
     val bystanderRawDirs = resolveBystanderInstallDirs(bystanders, baseVars)
     acc.recordErrors(InstallDirectoryValidator.validate(policy, indexedTools, bystanderRawDirs))
     acc.recordErrors(SymlinkOwnershipValidator.validate(indexedTools, bystanderRawDirs))
@@ -192,14 +216,15 @@ private[core] final class ResolutionBuilder(
   // other source takes the stand-in. A bystander whose installDir cannot be interpolated cleanly is
   // left out, because it is not part of this run and must not fail it.
   private def resolveBystanderInstallDirs(
-      bystanders: Vector[(PlanEntry, Int)],
+      bystanders: Vector[IndexedPlanEntry],
       baseVars: Map[String, String]
-  ): Vector[(binstaller.config.ToolName, String)] = bystanders.flatMap: (entry, index) =>
-    val path    = s"spec.plan[$index].spec.installDir"
+  ): Vector[BystanderInstallDir] = bystanders.flatMap: indexed =>
+    val entry   = indexed.entry
+    val path    = s"spec.plan[${indexed.manifestIndex}].spec.installDir"
     val version = offlineBystanderVersion(entry.spec.versionRef, baseVars)
     val vars    = baseVars + ("version" -> version) + ("tool" -> entry.name.value)
     val result  = TemplateInterpolator.interpolate(entry.spec.installDir, path, vars)
-    if result.errors.isEmpty then Some(entry.name -> result.value) else None
+    if result.errors.isEmpty then Some(BystanderInstallDir(entry.name, result.value)) else None
 
   private def offlineBystanderVersion(versionRef: String, vars: Map[String, String]): String =
     profile.spec.versions.get(versionRef) match
@@ -223,10 +248,10 @@ private[core] final class ResolutionBuilder(
       remoteResolver.resolveHttpTextVersion(name, url, vars)
 
   private def resolveTools(
-      entries: Vector[(PlanEntry, Int)],
+      entries: Vector[IndexedPlanEntry],
       baseVars: Map[String, String],
       versions: Map[String, ResolvedVersion]
   ): ResolvedValue[Vector[ResolvedTool]] =
-    val resolved = entries.map:
-      case (entry, index) => toolSpecResolver.resolveTool(entry, index, baseVars, versions)
+    val resolved = entries.map: indexed =>
+      toolSpecResolver.resolveTool(indexed.entry, indexed.manifestIndex, baseVars, versions)
     ResolvedValue.sequence(resolved)

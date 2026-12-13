@@ -15,14 +15,35 @@ private[core] object PathSyntaxRules:
       case DrivePrefixed     => "must not be drive-prefixed"
       case TraversalSegments => "must not contain traversal segments"
 
+  private val valid: Either[Violation, Unit] = Right(())
+
   /** The first syntax violation in `value`, or `Right(())` when the syntax is clean. */
   def validate(value: String): Either[Violation, Unit] =
-    if value == null || value.trim.isEmpty then Left(Violation.Empty)
-    else if value.exists(Character.isISOControl) then Left(Violation.ControlCharacters)
-    else if value.contains('\\') then Left(Violation.Backslashes)
-    else if isDrivePrefixed(value) then Left(Violation.DrivePrefixed)
-    else if hasTraversalSegment(value) then Left(Violation.TraversalSegments)
-    else Right(())
+    if value == null then Left(Violation.Empty)
+    else
+      val len          = value.length
+      var hasNonTrim   = false
+      var hasControl   = false
+      var hasBackslash = false
+      var hasTraversal = false
+      var segStart     = 0
+      var index        = 0
+      while index < len do
+        val ch = value.charAt(index)
+        if ch > ' ' then hasNonTrim = true
+        if Character.isISOControl(ch) then hasControl = true
+        else if ch == '\\' then hasBackslash = true
+        else if ch == '/' then
+          if isTraversalSegment(value, segStart, index) then hasTraversal = true
+          segStart = index + 1
+        index += 1
+      if !hasNonTrim then Left(Violation.Empty)
+      else if hasControl then Left(Violation.ControlCharacters)
+      else if hasBackslash then Left(Violation.Backslashes)
+      else if isDrivePrefixed(value) then Left(Violation.DrivePrefixed)
+      else if hasTraversal || isTraversalSegment(value, segStart, len) then
+        Left(Violation.TraversalSegments)
+      else valid
 
   /**
    * Whether `value` is already a canonical relative POSIX path (no leading/trailing slash, no empty
@@ -48,16 +69,5 @@ private[core] object PathSyntaxRules:
       (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
     }
 
-  // Zero-allocation '/'-delimited segment scan: control characters (including NUL) and backslashes
-  // are already rejected before this runs.
-  private def hasTraversalSegment(value: String): Boolean =
-    val len   = value.length
-    var start = 0
-    var found = false
-    while start < len && !found do
-      var end = value.indexOf('/', start)
-      if end < 0 then end = len
-      if end - start == 2 && value.charAt(start) == '.' && value.charAt(start + 1) == '.' then
-        found = true
-      start = end + 1
-    found
+  private def isTraversalSegment(value: String, start: Int, end: Int): Boolean = end - start == 2 &&
+    value.charAt(start) == '.' && value.charAt(start + 1) == '.'

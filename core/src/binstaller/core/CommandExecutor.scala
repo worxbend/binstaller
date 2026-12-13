@@ -35,22 +35,39 @@ final class SecretText private (private val value: Array[Char]) extends AutoClos
 
   /** Replace every occurrence of this secret in `text` with `<redacted>`. */
   def redact(text: String): String = this.synchronized:
-    if text == null || destroyed || value.isEmpty then text
+    if text == null || destroyed || value.isEmpty || text.length < value.length then text
+    else redactMatches(text)
+
+  private def redactMatches(text: String): String =
+    val secretLength                     = value.length
+    val firstChar                        = value(0).toInt
+    val lastStart                        = text.length - secretLength
+    var builder: java.lang.StringBuilder = null
+    var copiedUntil                      = 0
+    var pos                              = 0
+    while pos <= lastStart do
+      val matchPos = text.indexOf(firstChar, pos)
+      if matchPos < 0 || matchPos > lastStart then pos = lastStart + 1
+      else if matchesAt(text, matchPos) then
+        if builder == null then builder = new java.lang.StringBuilder(text.length)
+        if matchPos > copiedUntil then
+          val _ = builder.append(text, copiedUntil, matchPos)
+        val _ = builder.append(RenderSafety.redactedPlaceholder)
+        copiedUntil = matchPos + secretLength
+        pos = copiedUntil
+      else pos = matchPos + 1
+    if builder == null then text
     else
-      val result = StringBuilder()
-      var index  = 0
-      while index < text.length do
-        if matchesAt(text, index) then
-          result.append(RenderSafety.redactedPlaceholder)
-          index += value.length
-        else
-          result.append(text.charAt(index))
-          index += 1
-      result.result()
+      if copiedUntil < text.length then
+        val _ = builder.append(text, copiedUntil, text.length)
+      builder.toString
 
   private def matchesAt(text: String, offset: Int): Boolean =
-    offset + value.length <= text.length && value.indices.forall: index =>
-      text.charAt(offset + index) == value(index)
+    if offset + value.length > text.length then false
+    else
+      var index = 0
+      while index < value.length && text.charAt(offset + index) == value(index) do index += 1
+      index == value.length
 
   /** Idempotently wipe the backing secret buffer. */
   def destroy(): Unit = this.synchronized:
@@ -84,18 +101,27 @@ enum CommandInput:
   /** Write this input to a child process stdin stream. */
   def writeTo(output: OutputStream): Unit = this match
     case CommandInput.Empty              => ()
-    case CommandInput.SecretLine(secret) => secret.writeLineTo(output)
+    case CommandInput.SecretLine(secret) =>
+      Objects.requireNonNull(secret, "secret must not be null").writeLineTo(output)
 
   /** Redact any secret carried by this input from `text`. */
   def redact(text: String): String = this match
     case CommandInput.Empty              => text
-    case CommandInput.SecretLine(secret) => secret.redact(text)
+    case CommandInput.SecretLine(secret) =>
+      if secret == null then text
+      else secret.redact(text)
 
   /** Redact any secret carried by this input from captured stdout and stderr. */
-  def redact(output: CommandOutput): CommandOutput = CommandOutput(
-    redact(output.stdout),
-    redact(output.stderr)
-  )
+  def redact(output: CommandOutput): CommandOutput =
+    if output == null then null
+    else
+      this match
+        case CommandInput.Empty => output
+        case _                  =>
+          val redactedStdout = redact(output.stdout)
+          val redactedStderr = redact(output.stderr)
+          if (redactedStdout eq output.stdout) && (redactedStderr eq output.stderr) then output
+          else CommandOutput(redactedStdout, redactedStderr)
 
 /** Structured process invocation. `argv` is passed directly, never through shell text. */
 final case class CommandSpec(
@@ -130,8 +156,10 @@ final case class CommandSpec(
 
 /** Captured stdout and stderr from a bounded process execution. */
 final case class CommandOutput(stdout: String, stderr: String):
+
   /** Whether either stream contained captured output. */
-  def hasOutput: Boolean = stdout.nonEmpty || stderr.nonEmpty
+  def hasOutput: Boolean =
+    (stdout != null && stdout.nonEmpty) || (stderr != null && stderr.nonEmpty)
 
 /** Command-output constructors. */
 object CommandOutput:

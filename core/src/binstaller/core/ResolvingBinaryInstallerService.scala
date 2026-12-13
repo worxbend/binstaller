@@ -33,14 +33,22 @@ private[core] final class ResolvingBinaryInstallerService(
   )
 
   def plan(request: PlanRequest): Either[ResolvePlanError, ResolvedPlan] =
-    val validRequest = Objects.requireNonNull(request, "request must not be null")
-    resolveSelectedPreparedPlan(validRequest.profile, validRequest.selection).map(_.plan)
+    val validRequest   = Objects.requireNonNull(request, "request must not be null")
+    val validSelection = PlanResolver.requireValidSelection(
+      validRequest.selection,
+      "request.selection"
+    )
+    resolveSelectedPreparedPlan(validRequest.profile, validSelection).map(_.plan)
 
   def lock(request: LockRequest): Either[LockCommandError, LockReport] =
-    val validRequest = Objects.requireNonNull(request, "request must not be null")
+    val validRequest   = Objects.requireNonNull(request, "request must not be null")
+    val validSelection = PlanResolver.requireValidSelection(
+      validRequest.selection,
+      "request.selection"
+    )
     for
       outputPath <- validateLockOutputPath(validRequest.outputPath)
-      prepared   <- resolveSelectedPreparedPlan(validRequest.profile, validRequest.selection)
+      prepared   <- resolveSelectedPreparedPlan(validRequest.profile, validSelection)
         .left
         .map(LockCommandError.ResolutionFailed.apply)
       report <- writeLock(prepared, outputPath)
@@ -50,7 +58,7 @@ private[core] final class ResolvingBinaryInstallerService(
       options: InstallerOptions,
       eventObserver: InstallerEventObserver
   ): InstallerResult =
-    val validOptions  = Objects.requireNonNull(options, "options must not be null")
+    val validOptions  = validateEventedOptions(options)
     val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
     executeEventedRun(validOptions, validObserver): (run, _) =>
       PlanRenderer.render(run.prepared.plan, run.statePath, run.lockedProvenance)
@@ -59,20 +67,20 @@ private[core] final class ResolvingBinaryInstallerService(
       options: InstallerOptions,
       eventObserver: InstallerEventObserver
   ): InstallerResult =
-    val validOptions  = Objects.requireNonNull(options, "options must not be null")
+    val validOptions  = validateEventedOptions(options)
     val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
     executeEventedRun(validOptions, validObserver): (run, eventContext) =>
       StatefulApplyRunner.run(validOptions, run.prepared, installer, stateStore, eventContext)
 
   def versions(options: InstallerOptions): InstallerResult =
-    val validOptions = Objects.requireNonNull(options, "options must not be null")
+    val validOptions = validateSelectionOptions(options)
     resolveSelectedPreparedPlan(validOptions).fold(
       renderError,
       VersionsReportRenderer.render(_, httpTextClient)
     )
 
   def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
-    val validOptions     = Objects.requireNonNull(options, "options must not be null")
+    val validOptions     = validateSelectionOptions(options)
     val validLockOptions = Objects.requireNonNull(lockOptions, "lockOptions must not be null")
     val result           =
       for
@@ -90,6 +98,22 @@ private[core] final class ResolvingBinaryInstallerService(
       renderLockCommandError,
       LockReportRenderer.render(_, resolutionOptions.redactions)
     )
+
+  private def validateSelectionOptions(options: InstallerOptions): InstallerOptions =
+    val valid = Objects.requireNonNull(options, "options must not be null")
+    val _     = PlanResolver.requireValidSelection(valid.selection, "options.selection")
+    valid
+
+  private def validateEventedOptions(options: InstallerOptions): InstallerOptions =
+    val valid = validateSelectionOptions(options)
+    val _     = Objects.requireNonNull(valid.statePath, "options.statePath must not be null")
+    val _     = Objects.requireNonNull(valid.lockedApply, "options.lockedApply must not be null")
+    val _     = Objects.requireNonNull(valid.resetState, "options.resetState must not be null")
+    val _ = Objects.requireNonNull(valid.verboseOutput, "options.verboseOutput must not be null")
+    val _ =
+      Objects.requireNonNull(valid.applyParallelism, "options.applyParallelism must not be null")
+    val _ = Objects.requireNonNull(valid.forceInstalled, "options.forceInstalled must not be null")
+    valid
 
   private def executeEventedRun(
       options: InstallerOptions,

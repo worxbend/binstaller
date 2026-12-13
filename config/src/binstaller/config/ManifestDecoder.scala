@@ -8,7 +8,7 @@ private[config] object ManifestDecoder:
 
   def decode(value: YamlValue): DecodeResult[BinaryDistributionProfile] =
     DecodeResult.accumulateFrom(asMap(value, "$")): (root, acc) =>
-      acc.report(unknownKeyErrors(root, "$", Set("apiVersion", "kind", "metadata", "spec")))
+      acc.reportIssues(unknownKeyErrors(root, "$", Set("apiVersion", "kind", "metadata", "spec")))
       val apiVersion = acc(enumValue(
         requiredString(root, "apiVersion", "apiVersion"),
         "apiVersion",
@@ -34,7 +34,7 @@ private[config] object ManifestDecoder:
 
   private def decodeMetadata(input: DecodeResult[YamlMap]): DecodeResult[ManifestMetadata] =
     DecodeResult.accumulateFrom(input): (map, acc) =>
-      acc.report(unknownKeyErrors(map, "metadata", Set("name", "labels", "annotations")))
+      acc.reportIssues(unknownKeyErrors(map, "metadata", Set("name", "labels", "annotations")))
       val name        = acc(requiredString(map, "name", "metadata.name"))
       val labels      = acc(optionalStringMap(map, "labels", "metadata.labels"))
       val annotations = acc(optionalStringMap(map, "annotations", "metadata.annotations"))
@@ -42,7 +42,7 @@ private[config] object ManifestDecoder:
 
   private def decodeSpec(input: DecodeResult[YamlMap]): DecodeResult[ProfileSpec] =
     DecodeResult.accumulateFrom(input): (map, acc) =>
-      acc.report(unknownKeyErrors(map, "spec", Set("policy", "vars", "versions", "plan")))
+      acc.reportIssues(unknownKeyErrors(map, "spec", Set("policy", "vars", "versions", "plan")))
       val policy   = acc(decodePolicy(requiredMap(map, "policy", "spec.policy")))
       val vars     = acc(optionalStringMap(map, "vars", "spec.vars"))
       val versions = acc(decodeVersions(requiredMap(map, "versions", "spec.versions")))
@@ -51,7 +51,7 @@ private[config] object ManifestDecoder:
 
   private def decodePolicy(input: DecodeResult[YamlMap]): DecodeResult[InstallPolicy] =
     DecodeResult.accumulateFrom(input): (map, acc) =>
-      acc.report(unknownKeyErrors(
+      acc.reportIssues(unknownKeyErrors(
         map,
         "spec.policy",
         Set(
@@ -123,11 +123,11 @@ private[config] object ManifestDecoder:
         )
       case YamlValue.Mapping(map) if map.contains("dynamic") =>
         DecodeResult.accumulate: acc =>
-          acc.report(unknownKeyErrors(map, path, Set("dynamic")))
+          acc.reportIssues(unknownKeyErrors(map, path, Set("dynamic")))
           acc(decodeDynamicVersion(requiredMap(map, "dynamic", s"$path.dynamic"), s"$path.dynamic"))
       case YamlValue.Mapping(map) if map.contains("resolver") =>
         DecodeResult.accumulate: acc =>
-          acc.report(unknownKeyErrors(map, path, Set("resolver")))
+          acc.reportIssues(unknownKeyErrors(map, path, Set("resolver")))
           acc(decodeVersionResolver(
             requiredMap(map, "resolver", s"$path.resolver"),
             s"$path.resolver"
@@ -142,7 +142,7 @@ private[config] object ManifestDecoder:
       input: DecodeResult[YamlMap],
       path: String
   ): DecodeResult[VersionSource] = DecodeResult.accumulateFrom(input): (map, acc) =>
-    acc.report(unknownKeyErrors(map, path, Set("type", "note")))
+    acc.reportIssues(unknownKeyErrors(map, path, Set("type", "note")))
     val kind = acc(enumValue(
       requiredString(map, "type", s"$path.type"),
       s"$path.type",
@@ -157,7 +157,7 @@ private[config] object ManifestDecoder:
       input: DecodeResult[YamlMap],
       path: String
   ): DecodeResult[VersionSource] = DecodeResult.accumulateFrom(input): (map, acc) =>
-    acc.report(unknownKeyErrors(map, path, Set("type", "url")))
+    acc.reportIssues(unknownKeyErrors(map, path, Set("type", "url")))
     val kind = acc(enumValue(
       requiredString(map, "type", s"$path.type"),
       s"$path.type",
@@ -177,7 +177,11 @@ private[config] object ManifestDecoder:
   private def decodePlanEntry(input: DecodeResult[YamlMap], index: Int): DecodeResult[PlanEntry] =
     val path = ManifestPath.planEntry(index)
     DecodeResult.accumulateFrom(input): (map, acc) =>
-      acc.report(unknownKeyErrors(map, path, Set("name", "kind", "description", "when", "spec")))
+      acc.reportIssues(unknownKeyErrors(
+        map,
+        path,
+        Set("name", "kind", "description", "when", "spec")
+      ))
       val name = acc(requiredToolName(map, "name", ManifestPath.planEntryName(index)))
       val kind = acc(enumValue(
         requiredString(map, "kind", s"$path.kind"),
@@ -227,7 +231,7 @@ private[config] object ManifestDecoder:
    */
   private def requiredToolName(map: YamlMap, key: String, path: String): DecodeResult[ToolName] =
     val decoded = requiredString(map, key, path)
-    if decoded.errors.nonEmpty then DecodeResult(ToolName.invalidSentinel, decoded.errors)
+    if decoded.issues.nonEmpty then DecodeResult(ToolName.invalidSentinel, decoded.issues)
     else
       val raw = decoded.value
       ToolName.fromString(raw) match

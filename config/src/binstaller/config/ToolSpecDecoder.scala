@@ -10,7 +10,7 @@ private[config] object ToolSpecDecoder:
   ): DecodeResult[BinaryToolSpec] =
     val path = s"$entryPath.spec"
     DecodeResult.accumulateFrom(input): (map, acc) =>
-      acc.report(unknownKeyErrors(
+      acc.reportIssues(unknownKeyErrors(
         map,
         path,
         Set(
@@ -47,7 +47,7 @@ private[config] object ToolSpecDecoder:
   ): DecodeResult[DownloadSpec] =
     val path = s"$specPath.download"
     DecodeResult.accumulateFrom(input): (map, acc) =>
-      acc.report(unknownKeyErrors(map, path, Set("url", "filename", "checksum", "archive")))
+      acc.reportIssues(unknownKeyErrors(map, path, Set("url", "filename", "checksum", "archive")))
       val url      = acc(requiredString(map, "url", s"$path.url"))
       val filename = acc(requiredString(map, "filename", s"$path.filename"))
       val checksum = acc(optionalChecksum(map, s"$path.checksum"))
@@ -58,7 +58,11 @@ private[config] object ToolSpecDecoder:
     map.get("checksum") match
       case None        => DecodeResult.valid(None)
       case Some(value) => DecodeResult.accumulateFrom(asMap(value, path)): (checksumMap, acc) =>
-          acc.report(unknownKeyErrors(checksumMap, path, Set("algorithm", "value", "discover")))
+          acc.reportIssues(unknownKeyErrors(
+            checksumMap,
+            path,
+            Set("algorithm", "value", "discover")
+          ))
           val algorithm = acc(enumValue(
             requiredString(checksumMap, "algorithm", s"$path.algorithm"),
             s"$path.algorithm",
@@ -131,7 +135,7 @@ private[config] object ToolSpecDecoder:
       input: DecodeResult[YamlMap],
       archivePath: String
   ): DecodeResult[ArchiveExtract] = DecodeResult.accumulateFrom(input): (map, acc) =>
-    acc.report(unknownKeyErrors(map, s"$archivePath.extract", Set("files", "directories")))
+    acc.reportIssues(unknownKeyErrors(map, s"$archivePath.extract", Set("files", "directories")))
     val files = acc(decodeExtractMappings(
       optionalList(map, "files", s"$archivePath.extract.files"),
       s"$archivePath.extract.files"

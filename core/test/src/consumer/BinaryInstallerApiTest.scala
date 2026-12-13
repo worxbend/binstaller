@@ -27,12 +27,16 @@ import binstaller.core.*
 import utest.*
 
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 import java.time.Duration
 
 /** Consumer-level coverage for the public embedded API, from outside `binstaller.core`. */
 object BinaryInstallerApiTest extends TestSuite:
 
   private val checksum = "a" * 64
+
+  private val testResolutionOptions: ResolutionOptions =
+    ResolutionOptions(Map("HOME" -> "/home/test"), HostPlatform("linux", "x86_64"))
 
   val tests: Tests = Tests:
     test("inline YAML resolves a selected pinned plan without HTTP"):
@@ -426,21 +430,59 @@ object BinaryInstallerApiTest extends TestSuite:
         // Repeated close/discard calls remain idempotent.
         artifact.close()
         artifact.discard()
+
+        // Null-path artifacts never throw NullPointerException during close/discard cleanup.
+        val nullPathArtifact = BinaryDownloadArtifact(
+          path = null,
+          provenance = UrlProvenance.direct("https://example.invalid/null-path"),
+          sha256 = Sha256Digest.fromString(checksum).toOption.get,
+          sizeBytes = 0L
+        )
+        scala.util.Using.resource(nullPathArtifact)(_ => ())
+        nullPathArtifact.close()
+        nullPathArtifact.discard()
       finally
         val _ = java.nio.file.Files.deleteIfExists(tempFile)
 
     test("InstallFileSystem.nio accepts an injectable warning sink for BinaryInstaller.useWith"):
       val warnings = scala.collection.mutable.ArrayBuffer.empty[String]
-      val fs       = InstallFileSystem.nio(msg => { val _ = warnings += msg })
-      val planned  = BinaryInstaller.useWith(
-        fileSystem = fs,
+      val nioFs    = InstallFileSystem.nio(msg => { val _ = warnings += msg })
+      val digest   = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      var metadataReads = 0
+      val spyFs         = new DelegatingInstallFileSystem(nioFs):
+        override def isSymbolicLink(path: Path): Boolean                    = false
+        override def isRegularFile(path: Path): Boolean                     = true
+        override def readInstalledVersion(installDir: Path): Option[String] =
+          metadataReads += 1
+          val _ = super.readInstalledVersion(installDir)
+          if installDir.toString.endsWith("/alpha") then Some("1.0.0") else Some("2.0.0")
+        override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+          val (ver, bin) =
+            if installDir.toString.endsWith("/alpha") then ("1.0.0", "bin/alpha")
+            else ("2.0.0", "bin/beta")
+          Some(InstalledMetadata(ver, digest, Vector(InstalledFileChecksum(bin, digest))))
+        override def verifyInstalledChecksums(installDir: Path, meta: InstalledMetadata): Boolean =
+          true
+
+      BinaryInstaller.useWith(
+        stateStore = RecordingStateStore(),
+        lockFileStore = RecordingLockFileStore(),
+        resolutionOptions = testResolutionOptions,
+        fileSystem = spyFs,
         profileSource = ProfileSource.yamlText(profileYaml)
       ): service =>
-        service.plan(PlanRequest(
+        val planned = service.plan(PlanRequest(
           ProfileInput.Yaml(profileYaml),
           ToolSelection(Vector("alpha"), Vector.empty)
         ))
-      assert(planned.isRight)
+        assert(planned.isRight)
+
+        val applied = service.apply(legacyOptions())
+        assert(applied.status == InstallerRunStatus.Succeeded)
+        assert(applied.skippedTools == 2)
+      assert(metadataReads >= 2)
       assert(warnings.isEmpty)
 
     test(
@@ -660,7 +702,10 @@ object BinaryInstallerApiTest extends TestSuite:
       expectNpe(cfg.withDownloadLimits(null))
       expectNpe(BinaryInstaller.use(null)(_ => ()))
       expectNpe(BinaryInstaller.use(cfg)(null))
-      expectNpe(BinaryInstaller.useWith(fileSystem = null)(_ => ()))
+      expectNpe(BinaryInstaller.useWith(
+        resolutionOptions = testResolutionOptions,
+        fileSystem = null
+      )(_ => ()))
 
     test("BinaryInstallerConfig.default.with* wires custom boundaries into BinaryInstaller.use"):
       val digest = Sha256Digest.fromString(checksum) match
@@ -787,6 +832,9 @@ object BinaryInstallerApiTest extends TestSuite:
         override def symlinkTarget(path: Path): Option[Path] =
           val _ = calls += "symlinkTarget"
           Some(target)
+        override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] =
+          val _ = calls += "posixPermissions"
+          Some(Set.empty)
         override def createLocalSymlink(
             installRoot: Path,
             path: Path,
@@ -839,6 +887,7 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(!decorator.isSymbolicLink(target))
       assert(decorator.existsNonSymlink(target))
       assert(decorator.symlinkTarget(target) == Some(target))
+      assert(decorator.posixPermissions(target) == Some(Set.empty))
       assert(decorator.createLocalSymlink(target, target.resolve("link"), target) == Right(()))
       assert(decorator.applyExecutableModes(stage, Vector.empty) == Right(()))
       assert(decorator.replaceInstall(stage) == Right(()))
@@ -857,6 +906,7 @@ object BinaryInstallerApiTest extends TestSuite:
         "isSymbolicLink",
         "existsNonSymlink",
         "symlinkTarget",
+        "posixPermissions",
         "createLocalSymlink",
         "applyExecutableModes",
         "replaceInstall",
@@ -1121,6 +1171,386 @@ object BinaryInstallerApiTest extends TestSuite:
       assertNpeContains("progressObserver")(InstallerEventObserver.fromDownloadProgress(null))
       assertNpeContains("eventObserver")(svc.planWithEvents(legacyOptions(), null))
       assertNpeContains("eventObserver")(svc.applyWithEvents(legacyOptions(), null))
+      val sampleDigest = Sha256Digest.fromString(checksum).toOption.get
+      assertNpeContains("version must not be null")(InstalledMetadata.renderVersionFile(null))
+      assertNpeContains("artifactSha256 must not be null")(
+        InstalledMetadata.renderChecksumFile(null, Vector.empty)
+      )
+      assertNpeContains("fileChecksums must not be null")(
+        InstalledMetadata.renderChecksumFile(sampleDigest, null)
+      )
+
+    test(
+      "PlanResolver and BinaryInstaller reject null internal option fields fail-fast without emitting ResolvingStarted"
+    ):
+      val profile = ConfigModule.loadString(profileYaml) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected load error: $error")
+      val validOpts = ResolutionOptions(Map.empty, HostPlatform("linux", "amd64"))
+      val http      = ThrowingHttpTextClient()
+
+      def assertNpe(fragment: String)(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains(fragment)))
+
+      assertNpe("options.runtimeVariables")(PlanResolver.resolve(
+        profile,
+        validOpts.copy(runtimeVariables = null),
+        http
+      ))
+      assertNpe("options.redactions")(PlanResolver.resolve(
+        profile,
+        validOpts.copy(redactions = null),
+        http
+      ))
+      assertNpe("options.hostPlatform")(PlanResolver.resolve(
+        profile,
+        validOpts.copy(hostPlatform = null),
+        http
+      ))
+      assertNpe("selection.only")(PlanResolver.resolve(
+        profile,
+        validOpts,
+        http,
+        ToolSelection(only = null, skip = Vector.empty)
+      ))
+      assertNpe("selection.skip")(PlanResolver.resolve(
+        profile,
+        validOpts,
+        http,
+        ToolSelection(only = Vector.empty, skip = null)
+      ))
+
+      val svc = installer(http)
+      assertNpe("request.selection")(svc.plan(PlanRequest(ProfileInput.Yaml(profileYaml), null)))
+      assertNpe("request.selection.only")(svc.plan(PlanRequest(
+        ProfileInput.Yaml(profileYaml),
+        ToolSelection(null, Vector.empty)
+      )))
+      assertNpe("request.selection.skip")(svc.lock(LockRequest(
+        ProfileInput.Yaml(profileYaml),
+        Path.of("/tmp/consumer-null-sel.lock.json"),
+        ToolSelection(Vector.empty, null)
+      )))
+      assertNpe("options.selection")(svc.versions(legacyOptions().copy(selection = null)))
+      assertNpe("options.selection.only")(svc.lock(
+        legacyOptions().copy(selection = ToolSelection(null, Vector.empty)),
+        LockOptions(LockOptions.defaultOutputPath)
+      ))
+
+      val invalidEventedOptions: Vector[(String, InstallerOptions)] = Vector(
+        "options.selection"      -> legacyOptions().copy(selection = null),
+        "options.selection.only" ->
+          legacyOptions().copy(selection = ToolSelection(null, Vector.empty)),
+        "options.selection.skip" ->
+          legacyOptions().copy(selection = ToolSelection(Vector.empty, null)),
+        "options.statePath"        -> legacyOptions().copy(statePath = null),
+        "options.lockedApply"      -> legacyOptions().copy(lockedApply = null),
+        "options.resetState"       -> legacyOptions().copy(resetState = null),
+        "options.verboseOutput"    -> legacyOptions().copy(verboseOutput = null),
+        "options.applyParallelism" -> legacyOptions().copy(applyParallelism = null),
+        "options.forceInstalled"   -> legacyOptions().copy(forceInstalled = null)
+      )
+      invalidEventedOptions.foreach: (expectedFragment, badOptions) =>
+        val planEvents = scala.collection.mutable.ArrayBuffer.empty[InstallerEvent]
+        assertNpe(expectedFragment)(
+          svc.planWithEvents(badOptions, event => { val _ = planEvents += event })
+        )
+        assert(planEvents.isEmpty)
+
+        val applyEvents = scala.collection.mutable.ArrayBuffer.empty[InstallerEvent]
+        assertNpe(expectedFragment)(
+          svc.applyWithEvents(badOptions, event => { val _ = applyEvents += event })
+        )
+        assert(applyEvents.isEmpty)
+
+    test(
+      "ResolvedPlan.toString and ResolutionOptions.toString redact secrets, fail closed on null keys, and stay null-safe"
+    ):
+      val secret     = "plan-secret-token-77"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val toolName   = ToolName.fromString("alpha").toOption.get
+      val policy     = ResolvedPolicy.restricted(s"/tmp/$secret\u001b[31m\napps")
+      val tool       = ResolvedTool(
+        name = toolName,
+        description = Some(s"desc $secret\u202e\nline"),
+        version = ResolvedVersion.Concrete(s"1.0.0-$secret"),
+        installDir = s"/tmp/$secret/alpha",
+        createDirectories = Vector.empty,
+        download = ResolvedDownload(
+          url = s"https://example.invalid/$secret/alpha",
+          filename = "alpha",
+          checksum = None,
+          archive = None
+        ),
+        executables = Vector(ResolvedExecutable("bin/alpha", None)),
+        symlinks = Vector.empty
+      )
+      val planText = ResolvedPlan(policy, Vector(tool), redactions).toString
+      assert(planText.startsWith("ResolvedPlan("))
+      assert(!planText.contains(secret))
+      assert(!planText.contains("\u001b"))
+      assert(!planText.contains("\u202e"))
+      assert(!planText.contains("\n"))
+      assert(planText.contains("<redacted>"))
+      assert(planText.contains("SensitiveValueRedactions(1 redacted)"))
+
+      assert(
+        ResolvedPlan(null, null, null).toString ==
+          "ResolvedPlan(policy=null, tools=null, redactions=null)"
+      )
+      val nullRedactionsText = ResolvedPlan(policy, Vector.empty, null).toString
+      assert(!nullRedactionsText.contains("\u001b"))
+      assert(!nullRedactionsText.contains("\n"))
+
+      val nullKeySecret = "null-key-secret-value"
+      val nullKeyOpts   = ResolutionOptions(
+        Map((null: String) -> nullKeySecret, "HOME" -> "/home/dev"),
+        SensitiveValueRedactions.empty,
+        HostPlatform("linux", "amd64")
+      ).toString
+      assert(!nullKeyOpts.contains(nullKeySecret))
+      assert(nullKeyOpts.contains("<null> -> <redacted>"))
+      assert(nullKeyOpts.contains("HOME -> /home/dev"))
+
+    test(
+      "RenderSafety fast path, VersionSummaryRow.renderPlainRow, and versions report enforce single-line scrubbing"
+    ):
+      val clean = "clean-value-1.2.3"
+      assert(RenderSafety.display(clean) eq clean)
+      assert(RenderSafety.terminalLine(clean) eq clean)
+      val multiline = "line1\nline2"
+      assert(RenderSafety.display(multiline) eq multiline)
+      assert(RenderSafety.terminalLine(multiline) == "line1 line2")
+      assert(RenderSafety.display("a\tb\u001b[31m\u202e\nc") == "a b?[31m?\nc")
+      assert(RenderSafety.terminalLine("a\tb\u001b[31m\u202e\nc") == "a b?[31m? c")
+
+      val secret     = "row-secret-99"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val dirtyRow   = VersionSummaryRow(
+        packageName = s"pkg\n$secret\u001b[31m",
+        version = s"1.0\t$secret\u202e",
+        newer = NewerVersionStatus.Available(s"2.0\n$secret\u001b[32m")
+      )
+      val layout = VersionSummaryRow.layoutFor(Vector(VersionSummaryRow.header, dirtyRow))
+      assert(layout.packageWidth == RenderSafety.terminalLine(dirtyRow.packageName).length)
+      assert(layout.versionWidth == RenderSafety.terminalLine(dirtyRow.version).length)
+
+      val plainTwoArg = VersionSummaryRow.renderPlainRow(dirtyRow, layout)
+      assert(!plainTwoArg.contains("\n"))
+      assert(!plainTwoArg.contains("\t"))
+      assert(!plainTwoArg.contains("\u001b"))
+      assert(!plainTwoArg.contains("\u202e"))
+      assert(plainTwoArg ==
+        s"pkg $secret?[31m  1.0 $secret?  2.0 $secret?[32m")
+
+      val plainThreeArg = VersionSummaryRow.renderPlainRow(dirtyRow, layout, redactions)
+      assert(!plainThreeArg.contains(secret))
+      assert(!plainThreeArg.contains("\n"))
+      assert(!plainThreeArg.contains("\t"))
+      assert(!plainThreeArg.contains("\u001b"))
+      assert(!plainThreeArg.contains("\u202e"))
+      assert(plainThreeArg.contains("pkg <redacted>?[31m"))
+      assert(plainThreeArg.contains("1.0 <redacted>?"))
+      assert(plainThreeArg.contains("2.0 <redacted>?[32m"))
+
+      val versionSecret     = "versions-secret-token-88"
+      val unsafeVersionYaml = s"""apiVersion: binstaller.io/v1alpha1
+                                 |kind: BinaryDistributionProfile
+                                 |metadata:
+                                 |  name: versions-safety
+                                 |spec:
+                                 |  policy:
+                                 |    appsDir: /tmp/binstaller-consumer-api/apps
+                                 |  vars: {}
+                                 |  versions:
+                                 |    alpha: "1.0.0-$versionSecret\\u2028forged\\u202e"
+                                 |    beta: "2.0.0"
+                                 |  plan:
+                                 |    - name: alpha
+                                 |      kind: binary-tool
+                                 |      spec:
+                                 |        versionRef: alpha
+                                 |        installDir: /tmp/binstaller-consumer-api/apps/alpha
+                                 |        download:
+                                 |          url: https://example.invalid/alpha
+                                 |          filename: alpha
+                                 |          checksum:
+                                 |            algorithm: sha256
+                                 |            value: $checksum
+                                 |        executables:
+                                 |          - path: bin/alpha
+                                 |    - name: beta
+                                 |      kind: binary-tool
+                                 |      spec:
+                                 |        versionRef: beta
+                                 |        installDir: /tmp/binstaller-consumer-api/apps/beta
+                                 |        download:
+                                 |          url: https://example.invalid/beta
+                                 |          filename: beta
+                                 |          checksum:
+                                 |            algorithm: sha256
+                                 |            value: $checksum
+                                 |        executables:
+                                 |          - path: bin/beta
+                                 |""".stripMargin
+      val versionsService = BinaryInstallerService.resolving(
+        ThrowingHttpTextClient(),
+        DirectBinaryInstaller(NoDownloadClient(), InstallFileSystem.nio),
+        RecordingStateStore(),
+        CountingMetadataClient(),
+        RecordingLockFileStore(),
+        resolutionOptions = ResolutionOptions(
+          Map("API_TOKEN" -> versionSecret),
+          HostPlatform("linux", "x86_64")
+        ),
+        profileSource = ProfileSource.yamlText(unsafeVersionYaml)
+      )
+      val versionsResult = versionsService.versions(legacyOptions())
+      assert(versionsResult.status == InstallerRunStatus.Succeeded)
+      assert(versionsResult.lines.size == 4)
+      assert(versionsResult.lines.forall(line =>
+        !line.contains("\n") && !line.contains("\u2028") && !line.contains("\u202e") &&
+          !line.contains(versionSecret)
+      ))
+      assert(versionsResult.versionRows.head ==
+        VersionSummaryRow("alpha", "1.0.0-<redacted>?forged?", NewerVersionStatus.Unknown))
+      val headerLine = versionsResult.lines(1)
+      val alphaLine  = versionsResult.lines(2)
+      val betaLine   = versionsResult.lines(3)
+      assert(headerLine.indexOf("version") == alphaLine.indexOf("1.0.0-<redacted>?forged?"))
+      assert(headerLine.indexOf("version") == betaLine.indexOf("2.0.0"))
+      assert(headerLine.indexOf("newer version") == alphaLine.lastIndexOf("?"))
+      assert(headerLine.indexOf("newer version") == betaLine.lastIndexOf("?"))
+
+      // ApplyStateToolStatus.fromString handles valid, unknown, and null values cleanly.
+      assert(ApplyStateToolStatus.fromString("completed").contains(ApplyStateToolStatus.Completed))
+      assert(ApplyStateToolStatus.fromString("failed").contains(ApplyStateToolStatus.Failed))
+      assert(ApplyStateToolStatus.fromString("unknown").isEmpty)
+      assert(ApplyStateToolStatus.fromString(null).isEmpty)
+
+      // UrlProvenance redirect detail lines match ToolInstallError.DownloadFailed redirect details.
+      val provenance = UrlProvenance(
+        initialUrl = "https://example.invalid/download",
+        finalUrl = "https://cdn.example.invalid/file?sig=secret",
+        redirects = Vector(UrlRedirectHop(
+          "https://example.invalid/download",
+          "https://cdn.example.invalid/file?sig=secret",
+          302
+        ))
+      )
+      val detailLines = UrlProvenance.redirectDetailLines("download", Some(provenance))
+      assert(detailLines == Vector(
+        "download initial url: https://example.invalid/download",
+        "download final url: https://cdn.example.invalid/file",
+        "download redirects: 302 https://example.invalid/download -> https://cdn.example.invalid/file"
+      ))
+      val renderedDownloadErr = ToolInstallError.render(ToolInstallError.DownloadFailed(
+        ToolName.fromString("alpha").toOption.get,
+        "https://example.invalid/download",
+        "http 500",
+        Some(provenance)
+      ))
+      assert(detailLines.forall(line => renderedDownloadErr.contains(s"  $line")))
+
+    test("CommandExecutor, CommandInput, and CommandOutput handle null boundaries safely"):
+      // CommandExecutor.process.run(null) returns a structured Left without throwing.
+      assert(
+        CommandExecutor.process.run(null) ==
+          Left(CommandExecutionError(null, "command spec must not be null", None))
+      )
+      assert(
+        CommandExecutor.processWithTimeout(null).run(null) ==
+          Left(CommandExecutionError(null, "command spec must not be null", None))
+      )
+
+      // CommandSpec with input = null works across null/non-positive timeout and process execution.
+      val nullInputOkSpec =
+        CommandSpec(Vector("/bin/sh", "-c", "exit 0"), Path.of("."), Map.empty, input = null)
+      assert(CommandExecutor.process.run(nullInputOkSpec) == Right(()))
+
+      val nullInputFailSpec = CommandSpec(
+        Vector("/bin/sh", "-c", "echo out; exit 2"),
+        Path.of("."),
+        Map.empty,
+        input = null
+      )
+      val nullInputFailRes = CommandExecutor.process.run(nullInputFailSpec)
+      assert(nullInputFailRes.left.exists(err =>
+        err.exitCode.contains(2) && err.output.stdout.trim == "out"
+      ))
+      assert(
+        CommandExecutor.processWithTimeout(null).run(nullInputOkSpec).left.exists(
+          _.message == "command timeout must not be null"
+        )
+      )
+      assert(
+        CommandExecutor.processWithTimeout(Duration.ZERO).run(nullInputOkSpec).left.exists(
+          _.message.contains("timed out")
+        )
+      )
+
+      // CommandInput.SecretLine(null) guards redact and fails fast with descriptive NPE on writeTo.
+      val nullSecretInput = CommandInput.SecretLine(null)
+      val unchanged       = "keep-me-unchanged"
+      assert(nullSecretInput.redact(unchanged) eq unchanged)
+      assert(nullSecretInput.redact(null: String) == null)
+      val sampleOutput = CommandOutput("out", "err")
+      assert(nullSecretInput.redact(sampleOutput) eq sampleOutput)
+      assert(nullSecretInput.redact(null: CommandOutput) == null)
+      assert(CommandInput.Empty.redact(null: CommandOutput) == null)
+      assert(CommandInput.Empty.redact(sampleOutput) eq sampleOutput)
+
+      val sink      = java.io.ByteArrayOutputStream()
+      val secretNpe = assertThrows[NullPointerException](nullSecretInput.writeTo(sink))
+      assert(Option(secretNpe.getMessage).exists(_.contains("secret must not be null")))
+
+      // CommandSpec and CommandExecutionError toString remain null-safe with SecretLine(null).
+      val specWithNullSecret = CommandSpec(Vector("echo"), Path.of("."), Map.empty, nullSecretInput)
+      assert(specWithNullSecret.toString.contains("CommandSpec("))
+      assert(
+        CommandExecutionError(specWithNullSecret, "boom", Some(1), null).toString.contains(
+          "CommandExecutionError("
+        )
+      )
+
+      // CommandOutput.hasOutput handles null stdout/stderr without throwing.
+      assert(!CommandOutput(null, null).hasOutput)
+      assert(!CommandOutput("", null).hasOutput)
+      assert(!CommandOutput(null, "").hasOutput)
+      assert(!CommandOutput("", "").hasOutput)
+      assert(CommandOutput("out", null).hasOutput)
+      assert(CommandOutput(null, "err").hasOutput)
+
+    test(
+      "custom non-NIO InstallPathProbe.existsNonSymlink stays consistent and ExecutableInstallMode rejects nulls"
+    ):
+      val virtualFile = Path.of("/nonexistent-virtual-probe/bin/alpha")
+      val virtualDir  = Path.of("/nonexistent-virtual-probe/share")
+      val virtualLink = Path.of("/nonexistent-virtual-probe/bin/current")
+      val virtualBoth = Path.of("/nonexistent-virtual-probe/bin/link-and-file")
+      val absentPath  = Path.of("/nonexistent-virtual-probe/missing")
+
+      val probe = new InstallPathProbe:
+        override def isRegularFile(path: Path): Boolean = path == virtualFile || path == virtualBoth
+        override def isDirectory(path: Path): Boolean   = path == virtualDir
+        override def symlinkTarget(path: Path): Option[Path] =
+          if path == virtualLink || path == virtualBoth then Some(virtualFile)
+          else None
+
+      assert(probe.existsNonSymlink(virtualFile))
+      assert(probe.existsNonSymlink(virtualDir))
+      assert(!probe.existsNonSymlink(virtualLink))
+      assert(!probe.existsNonSymlink(virtualBoth))
+      assert(!probe.existsNonSymlink(absentPath))
+
+      def assertNullRejected(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains("must not be null")))
+
+      assertNullRejected(ExecutableInstallMode.fromOctal(null))
+      assertNullRejected(ExecutableInstallMode.fromConfig(null))
+      assertNullRejected(ExecutableInstallMode.fromConfig(Some(null)))
 
   private def installer(
       httpTextClient: HttpTextClient,
@@ -1134,6 +1564,7 @@ object BinaryInstallerApiTest extends TestSuite:
     stateStore,
     metadataClient,
     lockFileStore,
+    resolutionOptions = testResolutionOptions,
     profileSource = profileSource
   )
 

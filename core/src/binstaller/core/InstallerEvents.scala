@@ -140,7 +140,11 @@ object InstallerEventObserver:
               case DownloadProgressStatus.Finished => validObserver.onProgress(
                   BinaryDownloadProgress.Finished(url, downloadedBytes, totalBytes)
                 )
-          case _ => ()
+          case _: (InstallerEvent.ResolvingStarted | InstallerEvent.PlanReady |
+                InstallerEvent.StateLoading | InstallerEvent.ToolStarted |
+                InstallerEvent.ToolPhaseChanged | InstallerEvent.LogLine |
+                InstallerEvent.ToolResult | InstallerEvent.ToolSkipped |
+                InstallerEvent.Summary) => ()
 
 private[core] final case class InstallerEventContext(
     observer: InstallerEventObserver,

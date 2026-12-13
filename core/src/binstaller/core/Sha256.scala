@@ -37,10 +37,10 @@ private[core] object Sha256:
     messageDigest.reset()
     var total    = 0L
     var exceeded = false
-    var count    = input.read(buffer)
+    checkInterrupted()
+    var count = input.read(buffer)
     while count != -1 && !exceeded do
-      if Thread.currentThread().isInterrupted then
-        throw new InterruptedException("SHA-256 hashing interrupted")
+      checkInterrupted()
       total += count
       if total > maxBytes then exceeded = true
       else
@@ -50,3 +50,6 @@ private[core] object Sha256:
     else Right(Sha256Digest.trusted(hex(messageDigest.digest())) -> total)
 
   def hex(bytes: Array[Byte]): String = hexFormat.formatHex(bytes)
+
+  private def checkInterrupted(): Unit = if Thread.currentThread().isInterrupted then
+    throw new InterruptedException("SHA-256 hashing interrupted")

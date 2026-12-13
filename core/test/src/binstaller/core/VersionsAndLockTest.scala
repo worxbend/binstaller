@@ -1842,3 +1842,316 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         assert(service.plan(opts).status == InstallerRunStatus.Failed)
         assert(service.apply(opts).status == InstallerRunStatus.Failed)
       assert(httpCalls.get() == 0)
+
+    test(
+      "lock isolates NonFatal BinaryMetadataClient throws with redaction and lets InterruptedException propagate"
+    ):
+      val tempRoot = tempDirectory("core-lock-metadata-throws")
+      val secret   = "secret-meta-token-9876"
+      val config   = writeConfig(tempRoot, lockYaml(tempRoot))
+      val lockPath = tempRoot.resolve("throwing.lock.json")
+      val redOpts  = testResolutionOptions.copy(
+        redactions = SensitiveValueRedactions(Vector(secret))
+      )
+
+      def serviceWith(metadata: BinaryMetadataClient): BinaryInstaller = testResolvingService(
+        httpTextClient = LockHttpTextClient("2.0.0", betaVersionProvenance),
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("lock must not download"),
+          InstallFileSystem.nio
+        ),
+        stateStore = ApplyStateStore.nio(tempRoot),
+        metadataClient = metadata,
+        lockFileStore = LockFileStore.nio,
+        resolutionOptions = redOpts
+      )
+
+      val exploding = RecordingBinaryMetadataClient: url =>
+        if url.endsWith("alpha-1.0.0") then
+          throw new IllegalStateException(s"metadata inspection boom ($secret)")
+        else Right(BinaryMetadata(Some(1L), UrlProvenance.direct(url), Some(digest("a" * 64))))
+      val failResult =
+        serviceWith(exploding).lock(applyOptions(config), LockOptions(lockPath.toString))
+      val failOutput = failResult.lines.mkString("\n")
+
+      assert(failResult.status == InstallerRunStatus.Failed)
+      assert(failOutput.contains("metadata inspection boom (<redacted>)"))
+      assert(!failOutput.contains(secret))
+      assert(exploding.urls == Vector("https://example.invalid/alpha-1.0.0"))
+      assert(!Files.exists(lockPath))
+
+      val nullMsgClient: BinaryMetadataClient = _ => throw new RuntimeException()
+      val nullMsgResult                       =
+        serviceWith(nullMsgClient).lock(applyOptions(config), LockOptions(lockPath.toString))
+      val nullMsgOutput = nullMsgResult.lines.mkString("\n")
+      assert(nullMsgResult.status == InstallerRunStatus.Failed)
+      assert(nullMsgOutput.contains("java.lang.RuntimeException"))
+      assert(!nullMsgOutput.contains(": null"))
+
+      val interruptedService = serviceWith(_ => throw new InterruptedException("lock cancelled"))
+      val lockOpts           = applyOptions(config)
+      val lockTarget         = LockOptions(lockPath.toString)
+      val interrupted        = assertThrows[InterruptedException]:
+        val _ = interruptedService.lock(lockOpts, lockTarget)
+      assert(interrupted.getMessage == "lock cancelled")
+
+    test(
+      "locked plan and apply isolate NonFatal BinaryMetadataClient throws and propagate InterruptedException"
+    ):
+      val tempRoot = tempDirectory("core-locked-metadata-throws")
+      val config   = writeConfig(tempRoot, lockYaml(tempRoot))
+      val lockPath = tempRoot.resolve("binstaller.lock.json")
+      writeLock(lockPath, currentLockFile(config, dynamicSize = Some(33L)))
+      val delegate = lockMetadataClient(Some(33L))
+      val opts     = applyOptions(config).copy(
+        lockPath = lockPath.toString,
+        lockedApply = LockedApplyMode.Enabled
+      )
+
+      def serviceWith(metadata: BinaryMetadataClient): BinaryInstaller = testResolvingService(
+        httpTextClient = LockHttpTextClient("2.0.0", betaVersionProvenance),
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("locked failure must not download"),
+          InstallFileSystem.nio
+        ),
+        stateStore = ApplyStateStore.nio(tempRoot),
+        metadataClient = metadata,
+        lockFileStore = LockFileStore.nio
+      )
+
+      val throwingMeta: BinaryMetadataClient = url =>
+        if url == betaDownloadProvenance.initialUrl then
+          throw new IllegalStateException("metadata check boom")
+        else delegate.metadata(url)
+      val throwingService = serviceWith(throwingMeta)
+      val planResult      = throwingService.plan(opts)
+      val applyResult     = throwingService.apply(opts)
+
+      assert(planResult.status == InstallerRunStatus.Failed)
+      assert(planResult.lines.exists(line =>
+        line.contains("tool 'beta' download metadata could not be verified") &&
+          line.contains("metadata check boom")
+      ))
+      assert(applyResult.status == InstallerRunStatus.Failed)
+      assert(applyResult.lines.exists(line =>
+        line.contains("tool 'beta' download metadata could not be verified") &&
+          line.contains("metadata check boom")
+      ))
+      assert(!Files.exists(tempRoot.resolve("apps")))
+      assert(!Files.exists(tempRoot.resolve("lock.state.json")))
+
+      val nullMsgMeta: BinaryMetadataClient = url =>
+        if url == betaDownloadProvenance.initialUrl then throw new RuntimeException()
+        else delegate.metadata(url)
+      val nullMsgResult = serviceWith(nullMsgMeta).plan(opts)
+      val nullMsgOutput = nullMsgResult.lines.mkString("\n")
+      assert(nullMsgResult.status == InstallerRunStatus.Failed)
+      assert(nullMsgOutput.contains("java.lang.RuntimeException"))
+      assert(!nullMsgOutput.contains(": null"))
+
+      val interruptMeta: BinaryMetadataClient = url =>
+        if url == betaDownloadProvenance.initialUrl then
+          throw new InterruptedException("verify cancelled")
+        else delegate.metadata(url)
+      val interruptService = serviceWith(interruptMeta)
+      val planInterrupted  = assertThrows[InterruptedException]:
+        val _ = interruptService.plan(opts)
+      assert(planInterrupted.getMessage == "verify cancelled")
+      val applyInterrupted = assertThrows[InterruptedException]:
+        val _ = interruptService.apply(opts)
+      assert(applyInterrupted.getMessage == "verify cancelled")
+
+    test(
+      "LockedApplyValidator rejects all Stage-1 tamper and drift branches with zero metadataClient calls"
+    ):
+      val tempRoot = tempDirectory("core-locked-stage1-branches")
+      val config   = writeConfig(tempRoot, lockYaml(tempRoot))
+      val baseline = currentLockFile(config, dynamicSize = Some(33L))
+      val delegate = lockMetadataClient(Some(33L))
+
+      def mapTool(name: String, update: LockFileTool => LockFileTool): LockFile =
+        baseline.copy(tools = baseline.tools.map: tool =>
+          if tool.name.value == name then update(tool) else tool)
+
+      val alphaTool = baseline.tools.find(_.name.value == "alpha").getOrElse(abort("no alpha"))
+      val betaTool  = baseline.tools.find(_.name.value == "beta").getOrElse(abort("no beta"))
+
+      val cases: Vector[(String, LockFile, String)] = Vector(
+        (
+          "schema-mismatch",
+          baseline.copy(schemaVersion = 99),
+          s"expected schema version ${LockFile.schemaVersion}, found 99"
+        ),
+        (
+          "profile-mismatch",
+          baseline.copy(profileName = "other-profile"),
+          "expected profile 'lock-profile', found 'other-profile'"
+        ),
+        (
+          "duplicate-tools",
+          baseline.copy(tools = baseline.tools ++ Vector(betaTool, alphaTool)),
+          "duplicate lock entry for tool 'alpha'"
+        ),
+        (
+          "concrete-missing-version",
+          mapTool("alpha", _.copy(resolvedVersion = None)),
+          "tool 'alpha' concrete lock has no resolved version"
+        ),
+        (
+          "dynamic-with-version-provenance",
+          mapTool("gamma", _.copy(versionProvenance = Some(betaVersionProvenance))),
+          "tool 'gamma' dynamic lock has unexpected concrete version fields"
+        ),
+        (
+          "blank-initial-url",
+          mapTool(
+            "alpha",
+            tool => tool.copy(downloadProvenance = tool.downloadProvenance.copy(initialUrl = "   "))
+          ),
+          "tool 'alpha' has incomplete download provenance"
+        ),
+        (
+          "blank-final-url",
+          mapTool(
+            "alpha",
+            tool => tool.copy(downloadProvenance = tool.downloadProvenance.copy(finalUrl = ""))
+          ),
+          "tool 'alpha' has incomplete download provenance"
+        ),
+        (
+          "concrete-tool-locked-dynamic",
+          mapTool(
+            "alpha",
+            _.copy(dynamicSource = true, resolvedVersion = None, versionProvenance = None)
+          ),
+          "tool 'alpha' is missing locked resolved version '1.0.0'"
+        ),
+        (
+          "dynamic-tool-locked-concrete",
+          mapTool("gamma", _.copy(dynamicSource = false, resolvedVersion = Some("1.0.0"))),
+          "tool 'gamma' lock is not marked as a dynamic source"
+        ),
+        (
+          "concrete-version-drift",
+          mapTool("alpha", _.copy(resolvedVersion = Some("0.9.0"))),
+          "tool 'alpha' version changed: lock has '0.9.0', resolved '1.0.0'"
+        ),
+        (
+          "version-provenance-drift",
+          mapTool(
+            "beta",
+            _.copy(versionProvenance =
+              Some(UrlProvenance.direct("https://example.invalid/other-version"))
+            )
+          ),
+          "tool 'beta' version provenance changed"
+        ),
+        (
+          "version-provenance-missing",
+          mapTool("beta", _.copy(versionProvenance = None)),
+          "tool 'beta' is missing locked version provenance"
+        ),
+        (
+          "version-provenance-unexpected",
+          mapTool("alpha", _.copy(versionProvenance = Some(betaVersionProvenance))),
+          "tool 'alpha' lock has unexpected version provenance"
+        ),
+        (
+          "locked-checksum-wrong-algorithm",
+          mapTool("alpha", _.copy(checksum = Some(LockFileChecksum("sha512", "a" * 64)))),
+          "tool 'alpha' has invalid locked checksum sha512"
+        ),
+        (
+          "manifest-checksum-drift",
+          mapTool("alpha", _.copy(checksum = Some(LockFileChecksum("sha256", "d" * 64)))),
+          "tool 'alpha' checksum changed"
+        ),
+        (
+          "download-url-drift",
+          mapTool(
+            "alpha",
+            _.copy(downloadProvenance = UrlProvenance.direct("https://example.invalid/alpha-other"))
+          ),
+          "tool 'alpha' download URL changed"
+        )
+      )
+
+      cases.foreach: (label, lockFile, expectedMessage) =>
+        val lockPath = tempRoot.resolve(s"$label.lock.json")
+        writeLock(lockPath, lockFile)
+        val metadata = RecordingBinaryMetadataClient(delegate.metadata)
+        val service  = testResolvingService(
+          httpTextClient = LockHttpTextClient("2.0.0", betaVersionProvenance),
+          installer = DirectBinaryInstaller(
+            FakeBinaryDownloadClient.failure("Stage-1 failure must not download"),
+            InstallFileSystem.nio
+          ),
+          stateStore = ApplyStateStore.nio(tempRoot),
+          metadataClient = metadata,
+          lockFileStore = LockFileStore.nio
+        )
+        val opts = applyOptions(config).copy(
+          lockPath = lockPath.toString,
+          lockedApply = LockedApplyMode.Enabled
+        )
+        val result = service.apply(opts)
+        val output = result.lines.mkString("\n")
+        assert(result.status == InstallerRunStatus.Failed)
+        assert(output.contains(expectedMessage))
+        assert(metadata.urls.isEmpty)
+
+      assert(!Files.exists(tempRoot.resolve("apps")))
+      assert(!Files.exists(tempRoot.resolve("lock.state.json")))
+
+    test(
+      "LockedApplyValidator rejects Stage-2 size drift, SHA-256 drift, and missing metadata SHA-256"
+    ):
+      val tempRoot = tempDirectory("core-locked-stage2-drift")
+      val config   = writeConfig(tempRoot, lockYaml(tempRoot))
+      val lockPath = tempRoot.resolve("binstaller.lock.json")
+      writeLock(lockPath, currentLockFile(config, dynamicSize = Some(33L)))
+      val delegate = lockMetadataClient(Some(33L))
+      val opts     = applyOptions(config).copy(
+        lockPath = lockPath.toString,
+        lockedApply = LockedApplyMode.Enabled
+      )
+
+      def verifyStage2Failure(
+          mutateBeta: BinaryMetadata => BinaryMetadata,
+          expectedMessage: String
+      ): Unit =
+        val metadata = RecordingBinaryMetadataClient: url =>
+          delegate.metadata(url).map: current =>
+            if url == betaDownloadProvenance.initialUrl then mutateBeta(current) else current
+        val service = testResolvingService(
+          httpTextClient = LockHttpTextClient("2.0.0", betaVersionProvenance),
+          installer = DirectBinaryInstaller(
+            FakeBinaryDownloadClient.failure("Stage-2 failure must not download"),
+            InstallFileSystem.nio
+          ),
+          stateStore = ApplyStateStore.nio(tempRoot),
+          metadataClient = metadata,
+          lockFileStore = LockFileStore.nio
+        )
+        val planRes  = service.plan(opts)
+        val applyRes = service.apply(opts)
+        assert(planRes.status == InstallerRunStatus.Failed)
+        assert(planRes.lines.mkString("\n").contains(expectedMessage))
+        assert(applyRes.status == InstallerRunStatus.Failed)
+        assert(applyRes.lines.mkString("\n").contains(expectedMessage))
+        assert(metadata.urls.contains(betaDownloadProvenance.initialUrl))
+
+      verifyStage2Failure(
+        _.copy(sizeBytes = Some(999L)),
+        "tool 'beta' size changed: lock has 22 bytes, current is 999 bytes"
+      )
+      verifyStage2Failure(
+        _.copy(sha256 = Some(digest("f" * 64))),
+        s"tool 'beta' sha256 changed: lock has ${"b" * 64}, current GET has ${"f" * 64}"
+      )
+      verifyStage2Failure(
+        _.copy(sha256 = None),
+        "tool 'beta' metadata verification returned no sha256"
+      )
+      assert(!Files.exists(tempRoot.resolve("apps")))
+      assert(!Files.exists(tempRoot.resolve("lock.state.json")))

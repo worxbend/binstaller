@@ -2,15 +2,20 @@ package binstaller.core
 
 import binstaller.config.PlanEntry
 
+/** Plan entry paired with its original index in `spec.plan` for stable error paths. */
+private[core] final case class IndexedPlanEntry(entry: PlanEntry, manifestIndex: Int)
+
 /**
  * Decides which plan entries take part in a run: `when` selectors first, then `--only`/`--skip`.
  */
 private[core] object ToolSelector:
 
   /** Plan entries whose `when` selector matches the host, each with its manifest index. */
-  def hostEntries(plan: Vector[PlanEntry], host: HostPlatform): Vector[(PlanEntry, Int)] =
+  def hostEntries(plan: Vector[PlanEntry], host: HostPlatform): Vector[IndexedPlanEntry] =
     val normalized = HostPlatform.normalized(host.osFamily, host.architecture)
-    plan.zipWithIndex.filter((entry, _) => matchesNormalizedHost(entry, normalized))
+    plan.zipWithIndex.collect:
+      case (entry, index) if matchesNormalizedHost(entry, normalized) =>
+        IndexedPlanEntry(entry, index)
 
   /**
    * Narrow the host entries to the ones `--only` and `--skip` keep.
@@ -23,7 +28,7 @@ private[core] object ToolSelector:
       plan: Vector[PlanEntry],
       host: HostPlatform,
       selection: ToolSelection
-  ): Either[ResolvePlanError.SelectionFailed, Vector[(PlanEntry, Int)]] =
+  ): Either[ResolvePlanError.SelectionFailed, Vector[IndexedPlanEntry]] =
     val problems = unknownNames(plan, selection) ++ hostExcludedOnlyNames(plan, host, selection)
 
     if problems.nonEmpty then Left(ResolvePlanError.SelectionFailed(problems))
@@ -54,16 +59,16 @@ private[core] object ToolSelector:
         "by its when selector"
 
   private def selectedEntries(
-      entries: Vector[(PlanEntry, Int)],
+      entries: Vector[IndexedPlanEntry],
       selection: ToolSelection
-  ): Vector[(PlanEntry, Int)] =
+  ): Vector[IndexedPlanEntry] =
     val onlyNames = selection.only.toSet
     val skipNames = selection.skip.toSet
     val included  =
       if onlyNames.isEmpty then entries
-      else entries.filter((entry, _) => onlyNames(entry.name.value))
+      else entries.filter(indexed => onlyNames(indexed.entry.name.value))
 
-    included.filterNot((entry, _) => skipNames(entry.name.value))
+    included.filterNot(indexed => skipNames(indexed.entry.name.value))
 
   private def matchesNormalizedHost(entry: PlanEntry, normalized: HostPlatform): Boolean =
     entry.when.forall: clause =>

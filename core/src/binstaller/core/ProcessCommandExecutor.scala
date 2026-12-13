@@ -2,11 +2,6 @@ package binstaller.core
 
 import binstaller.config.Diagnostics
 
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -20,84 +15,16 @@ import scala.util.Success
 import scala.util.Try
 import scala.util.Using
 
-private[core] object CommandFailureDetails:
-
-  def render(error: CommandExecutionError): String =
-    render("command", error.spec, error.message, error.exitCode, error.output)
-
-  def render(
-      context: String,
-      spec: CommandSpec,
-      message: String,
-      exitCode: Option[Int],
-      output: CommandOutput
-  ): String =
-    val command     = renderArgv(spec.argv)
-    val safeMessage = spec.input.redact(message)
-    val details     = Vector(s"  command: $command") ++
-      Vector(s"  cwd: ${spec.cwd}") ++
-      renderEnv(spec.env) ++
-      exitCode.map(code => s"  exit code: $code").toVector ++
-      renderOutputTail("stdout", spec.input.redact(output.stdout)) ++
-      renderOutputTail("stderr", spec.input.redact(output.stderr))
-    (s"$context: $command: $safeMessage" +: details).mkString("\n")
-
-  private def renderArgv(argv: Vector[String]): String =
-    argv.map(ShellRendering.quote).mkString(" ")
-
-  private def renderEnv(env: Map[String, String]): Vector[String] =
-    if env.isEmpty then Vector("  env: <empty>")
-    else
-      val rendered = env.toVector
-        .sortBy((name, _) => name)
-        .map((name, value) =>
-          s"${RenderSafety.terminalLine(name)}=${RenderSafety.envValue(name, value)}"
-        )
-        .mkString(", ")
-      Vector(s"  env: $rendered")
-
-  private def renderOutputTail(label: String, text: String): Vector[String] =
-    val maxRenderedLines = 40
-    val lines            = text.linesIterator.toVector.filterNot(_.isBlank)
-    val omitted          =
-      if lines.length > maxRenderedLines then
-        Vector(s"  $label: ... omitted ${lines.length - maxRenderedLines} earlier line(s)")
-      else Vector.empty
-    omitted ++
-      lines.takeRight(maxRenderedLines).map(line => s"  $label: ${RenderSafety.display(line)}")
-
-private[binstaller] object CommandEnvironment:
-  val trustedSystemPath: String = "/usr/bin:/bin:/usr/sbin:/sbin"
-
-  def baselineFor(env: Map[String, String]): Map[String, String] =
-    Map("PATH" -> env.get("PATH").filter(_.trim.nonEmpty).getOrElse("/usr/bin:/bin"))
-
-  val baseline: Map[String, String] = baselineFor(sys.env)
-
-  val sudoBaseline: Map[String, String] = Map("PATH" -> trustedSystemPath)
-
-private[binstaller] object TrustedExecutables:
-  val trustedSudoPaths: Vector[String] = Vector("/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo")
-
-  def resolve(candidates: Vector[String], fallback: String): String = candidates
-    .find: candidate =>
-      val path = Path.of(candidate)
-      Files.isRegularFile(path) && Files.isExecutable(path)
-    .getOrElse(fallback)
-
-  def resolveSudo(candidates: Vector[String] = trustedSudoPaths): String =
-    resolve(candidates, "sudo")
-
 private[core] final class ProcessCommandExecutor(
     timeout: Duration,
     resolveSudoExecutable: () => String = () => TrustedExecutables.resolveSudo()
 ) extends CommandExecutor:
-  private val capturedOutputLimitBytes = 64 * 1024
-  private val pipeReadBufferBytes      = 8 * 1024
-  private val reapTimeoutMillis        = 200L
-  private val postExitDrainGraceNanos  = Duration.ofSeconds(2).toNanos
-  private val postExitIdleSettleNanos  = Duration.ofMillis(25).toNanos
-  private val pipePollMillis           = 2L
+  private val reapTimeoutMillis       = 200L
+  private val postExitDrainGraceNanos = Duration.ofSeconds(2).toNanos
+
+  private enum ProcessExit:
+    case Exited(code: Int)
+    case TimedOut
 
   private final case class ProcessPipes(
       stdin: CancellableFork[Unit],
@@ -116,6 +43,7 @@ private[core] final class ProcessCommandExecutor(
       startNanos: Long,
       timeoutNanos: Long
   ):
+    private val safeInput          = effectiveInput(spec)
     private val drainDeadlineNanos = AtomicReference[Option[Long]](None)
 
     def run(): Either[CommandExecutionError, Unit] =
@@ -143,20 +71,23 @@ private[core] final class ProcessCommandExecutor(
 
     private def startPipes()(using OxUnsupervised): ProcessPipes =
       val stdin = forkCancellable:
-        try Using.resource(process.getOutputStream)(spec.input.writeTo)
+        try Using.resource(process.getOutputStream)(safeInput.writeTo)
         catch
           // An early-exiting child (e.g., cached sudo or immediate CLI error) may close stdin
           // before we finish writing; absorb IOException so stdout/stderr and the real exit
           // status are still collected instead of failing with "Broken pipe".
           case _: java.io.IOException => ()
-      val stdout = forkCancellable(readBounded(process.getInputStream, drainDeadlineNanos))
-      val stderr = forkCancellable(readBounded(process.getErrorStream, drainDeadlineNanos))
+      val stdout =
+        forkCancellable(BoundedPipeReader(process.getInputStream, drainDeadlineNanos).readAll())
+      val stderr =
+        forkCancellable(BoundedPipeReader(process.getErrorStream, drainDeadlineNanos).readAll())
       ProcessPipes(stdin, stdout, stderr)
 
-    private def waitForExit(abort: () => Unit): Option[Int] =
+    private def waitForExit(abort: () => Unit): ProcessExit =
       try
-        if process.waitFor(timeoutNanos, TimeUnit.NANOSECONDS) then Some(process.exitValue())
-        else None
+        if process.waitFor(timeoutNanos, TimeUnit.NANOSECONDS) then
+          ProcessExit.Exited(process.exitValue())
+        else ProcessExit.TimedOut
       catch
         case interrupted: InterruptedException =>
           abort()
@@ -166,20 +97,20 @@ private[core] final class ProcessCommandExecutor(
         val _ = Try(process.getOutputStream.close())
 
     private def collectOutput(
-        outcome: Option[Int],
+        outcome: ProcessExit,
         pipes: ProcessPipes,
         abort: () => Unit
-    ): CommandOutput =
-      if outcome.isEmpty then
+    ): CommandOutput = outcome match
+      case ProcessExit.TimedOut =>
         // Timed out: stop draining immediately and close pipes before joining.
         drainDeadlineNanos.set(Some(System.nanoTime()))
         closeStreamsQuietly(process)
         joinRedactedOutput(pipes, abort)
-      else
+      case ProcessExit.Exited(_) =>
         // Normal exit: drain remaining buffered output up to a short post-exit grace window bounded
-        // by the remaining command timeout; `readBounded` uses non-blocking `available()` polling
-        // so it never holds ProcessPipeInputStream's monitor inside a blocking Linux read(fd) when
-        // a reparented grandchild retains stdout/stderr.
+        // by the remaining command timeout; `BoundedPipeReader` uses non-blocking `available()`
+        // polling so it never holds ProcessPipeInputStream's monitor inside a blocking Linux
+        // read(fd) when a reparented grandchild retains stdout/stderr.
         val remainingNanos = (timeoutNanos - (System.nanoTime() - startNanos)).max(0L)
         val drainNanos     = remainingNanos.min(postExitDrainGraceNanos)
         drainDeadlineNanos.set(Some(System.nanoTime() + drainNanos))
@@ -189,38 +120,49 @@ private[core] final class ProcessCommandExecutor(
     private def joinRedactedOutput(pipes: ProcessPipes, abort: () => Unit): CommandOutput =
       try
         val _ = pipes.stdin.join()
-        spec.input.redact(CommandOutput(pipes.stdout.join(), pipes.stderr.join()))
+        safeInput.redact(CommandOutput(pipes.stdout.join(), pipes.stderr.join()))
       catch
         case interrupted: InterruptedException =>
           abort()
           throw interrupted
 
     private def outcomeToResult(
-        outcome: Option[Int],
+        outcome: ProcessExit,
         output: CommandOutput
     ): Either[CommandExecutionError, Unit] = outcome match
-      case Some(0)    => Right(())
-      case Some(exit) => Left(
+      case ProcessExit.Exited(0)    => Right(())
+      case ProcessExit.Exited(exit) => Left(
           CommandExecutionError(
             spec,
-            spec.input.redact(s"command exited with status $exit"),
+            safeInput.redact(s"command exited with status $exit"),
             Some(exit),
             output
           )
         )
-      case None =>
-        Left(CommandExecutionError(spec, spec.input.redact(timeoutMessage), None, output))
+      case ProcessExit.TimedOut =>
+        Left(CommandExecutionError(spec, safeInput.redact(timeoutMessage), None, output))
 
   def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
-    if timeout == null then
-      Left(CommandExecutionError(spec, spec.input.redact("command timeout must not be null"), None))
-    else if TimeoutDuration.isNonPositive(timeout) then
-      Left(CommandExecutionError(spec, spec.input.redact(timeoutMessage), None))
+    if spec == null then
+      Left(CommandExecutionError(null, "command spec must not be null", None))
     else
-      Try(runWithPositiveTimeout(spec)) match
-        case Success(result) => result
-        case Failure(error)  =>
-          Left(CommandExecutionError(spec, spec.input.redact(Diagnostics.describe(error)), None))
+      val safeInput = effectiveInput(spec)
+      if timeout == null then
+        Left(CommandExecutionError(
+          spec,
+          safeInput.redact("command timeout must not be null"),
+          None
+        ))
+      else if TimeoutDuration.isNonPositive(timeout) then
+        Left(CommandExecutionError(spec, safeInput.redact(timeoutMessage), None))
+      else
+        Try(runWithPositiveTimeout(spec)) match
+          case Success(result) => result
+          case Failure(error)  =>
+            Left(CommandExecutionError(spec, safeInput.redact(Diagnostics.describe(error)), None))
+
+  private def effectiveInput(spec: CommandSpec): CommandInput =
+    if spec.input == null then CommandInput.Empty else spec.input
 
   private def timeoutMessage: String = s"command timed out after ${TimeoutDuration.format(timeout)}"
 
@@ -266,90 +208,3 @@ private[core] final class ProcessCommandExecutor(
     val _ = Try(process.getOutputStream.close())
     val _ = Try(process.getInputStream.close())
     val _ = Try(process.getErrorStream.close())
-
-  // Gate reads on `input.available()` so the reader never sits inside an uninterruptible Linux
-  // `read(fd)` holding ProcessPipeInputStream's monitor; that keeps `processExited()` free to
-  // close the OS pipe fd on child exit and bounds post-exit draining even when a reparented
-  // grandchild retains stdio.
-  private def readBounded(
-      input: InputStream,
-      drainDeadlineNanos: AtomicReference[Option[Long]]
-  ): String = BoundedPipeReader(input, drainDeadlineNanos).readAll()
-
-  private final class BoundedPipeReader(
-      input: InputStream,
-      drainDeadlineNanos: AtomicReference[Option[Long]]
-  ):
-    private val output         = ByteArrayOutputStream()
-    private val buffer         = Array.ofDim[Byte](pipeReadBufferBytes)
-    private var stored         = 0
-    private var clipped        = false
-    private var idleSinceNanos = Long.MinValue
-
-    def readAll(): String =
-      try
-        var continue = true
-        while continue do continue = step()
-      finally
-        val _ = Try(input.close())
-      val suffix =
-        if clipped then s"\n... output truncated after $capturedOutputLimitBytes bytes ..."
-        else ""
-      output.toString(StandardCharsets.UTF_8) + suffix
-
-    private def step(): Boolean =
-      val available = availableBytes()
-      if available < 0 then false
-      else if available > 0 then drainAvailableChunk(available)
-      else awaitDataOrSettle()
-
-    private def availableBytes(): Int =
-      try input.available()
-      catch case _: java.io.IOException => -1
-
-    private def drainAvailableChunk(available: Int): Boolean =
-      idleSinceNanos = Long.MinValue
-      if isDrainExpired(System.nanoTime()) then false
-      else
-        val read = readChunk(available.min(buffer.length))
-        if read <= 0 then false
-        else
-          appendBounded(read)
-          true
-
-    private def readChunk(length: Int): Int =
-      try input.read(buffer, 0, length)
-      catch
-        // Forced process destruction on timeout/exit can close the pipe mid-read; keep
-        // bytes already captured so a secondary stream error never masks the primary exit.
-        case _: java.io.IOException => -1
-
-    private def appendBounded(read: Int): Unit =
-      val remaining = capturedOutputLimitBytes - stored
-      if remaining > 0 then
-        val writable = read.min(remaining)
-        output.write(buffer, 0, writable)
-        stored += writable
-        clipped = clipped || writable < read
-      else clipped = true
-
-    private def awaitDataOrSettle(): Boolean = drainDeadlineNanos.get() match
-      case None           => sleepPoll()
-      case Some(deadline) =>
-        val now = System.nanoTime()
-        if isPastDeadline(now, deadline) then false
-        else
-          if idleSinceNanos == Long.MinValue then idleSinceNanos = now
-          if now - idleSinceNanos >= postExitIdleSettleNanos then false
-          else sleepPoll()
-
-    private def isDrainExpired(now: Long): Boolean =
-      drainDeadlineNanos.get().exists(isPastDeadline(now, _))
-
-    private def isPastDeadline(now: Long, deadline: Long): Boolean = now - deadline >= 0L
-
-    private def sleepPoll(): Boolean =
-      try
-        Thread.sleep(pipePollMillis)
-        true
-      catch case _: InterruptedException => false

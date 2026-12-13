@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Installed version/checksum metadata, idempotent skip behavior, and ForceInstalled policy. */
@@ -1104,7 +1106,9 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
       Files.createDirectories(installDir.resolve("bin"))
       Files.createDirectories(installDir.resolve("share"))
-      Files.writeString(installDir.resolve("bin/alpha"), "alpha-bin")
+      val alphaBin = installDir.resolve("bin/alpha")
+      Files.writeString(alphaBin, "alpha-bin")
+      val _ = Files.setPosixFilePermissions(alphaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       Files.writeString(installDir.resolve("share/readme.txt"), "hello")
       val artifactSha = Sha256Digest.trusted("c" * 64)
 
@@ -1418,7 +1422,9 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val tempRoot   = tempDirectory("probe-root-and-prefix")
       val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
       val binDir     = Files.createDirectories(installDir.resolve("bin"))
-      Files.writeString(binDir.resolve("alpha"), "alpha-bin")
+      val alphaBin   = binDir.resolve("alpha")
+      Files.writeString(alphaBin, "alpha-bin")
+      val _ = Files.setPosixFilePermissions(alphaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       val extraDir = Files.createDirectories(installDir.resolve("share-extra"))
       Files.writeString(extraDir.resolve("file"), "unrelated-prefix")
 
@@ -1790,6 +1796,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val binFile      = Files.createDirectories(realDir.resolve("bin")).resolve("alpha")
       val payloadBytes = "alpha-norm".getBytes(StandardCharsets.UTF_8)
       Files.write(binFile, payloadBytes)
+      val _ = Files.setPosixFilePermissions(binFile, PosixFilePermissions.fromString("rwxr-xr-x"))
       val artifactSha = digest(sha256(payloadBytes))
       val written     = NioInstalledMetadataStore.writeToStagingDir(realDir, "1.0.0", artifactSha)
         .getOrElse(abort("expected metadata write"))
@@ -1865,3 +1872,171 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       ))
       assert(metadataReads == 0)
       assert(checksumChecks == 0)
+
+    test(
+      "executable POSIX mode tightening, damaged permissions, and newly declared archive executables prevent false skips"
+    ):
+      val tempRoot  = tempDirectory("meta-posix-mode-skip")
+      val bytes     = "alpha-mode-bin".getBytes(StandardCharsets.UTF_8)
+      val bytesSha  = sha256(bytes)
+      val mode0755  = PosixFilePermissions.fromString("rwxr-xr-x")
+      val mode0700  = PosixFilePermissions.fromString("rwx------")
+      val mode0644  = PosixFilePermissions.fromString("rw-r--r--")
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      def directModeYaml(modeLine: Option[String], stateFile: Option[String]): String =
+        val stateEntry = stateFile.map(s => s"    stateFile: \"$s\"").getOrElse("")
+        val modeEntry  = modeLine.map(m => s"            mode: \"$m\"").getOrElse("")
+        s"""apiVersion: binstaller.io/v1alpha1
+           |kind: BinaryDistributionProfile
+           |metadata:
+           |  name: posix-mode-skip
+           |spec:
+           |  policy:
+           |    appsDir: "$tempRoot/apps"
+           |$stateEntry
+           |  vars: {}
+           |  versions:
+           |    alpha: "1.0.0"
+           |  plan:
+           |    - name: alpha
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: alpha
+           |        installDir: "$tempRoot/apps/alpha"
+           |        download:
+           |          url: https://example.invalid/alpha-1.0.0
+           |          filename: alpha
+           |          checksum:
+           |            algorithm: sha256
+           |            value: $bytesSha
+           |        executables:
+           |          - path: bin/alpha
+           |$modeEntry
+           |""".stripMargin
+
+      // 1) Initial install gets default 0755 and skips when unchanged.
+      val defaultConfig = writeConfig(tempRoot, directModeYaml(None, None))
+      val initial       = service.apply(applyOptions(defaultConfig))
+      assert(initial.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      val binary = tempRoot.resolve("apps/alpha/bin/alpha")
+      assert(Files.getPosixFilePermissions(binary) == mode0755)
+      assert(service.apply(applyOptions(defaultConfig)).skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      // 2) Tightening manifest mode from 0755 to 0700 prevents false skip and applies 0700.
+      val tightenedConfig = writeConfig(tempRoot, directModeYaml(Some("0700"), None))
+      val tightened       = service.apply(applyOptions(tightenedConfig))
+      assert(tightened.status == InstallerRunStatus.Succeeded)
+      assert(tightened.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.getPosixFilePermissions(binary) == mode0700)
+      assert(service.apply(applyOptions(tightenedConfig)).skippedTools == 1)
+      assert(downloads.downloadCount == 2)
+
+      // 3) Stripping execute bits (chmod 0644) prevents false skip and restores 0700.
+      val _        = Files.setPosixFilePermissions(binary, mode0644)
+      val repaired = service.apply(applyOptions(tightenedConfig))
+      assert(repaired.status == InstallerRunStatus.Succeeded)
+      assert(repaired.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(Files.getPosixFilePermissions(binary) == mode0700)
+
+      // 4) State-resume skip also rejects damaged permissions (chmod 0644) and restores 0755.
+      val stateConfig = writeConfig(tempRoot, directModeYaml(None, Some("mode.state.json")))
+      val stateFirst  = service.apply(applyOptions(stateConfig))
+      assert(stateFirst.status == InstallerRunStatus.Succeeded)
+      assert(stateFirst.skippedTools == 0)
+      assert(Files.getPosixFilePermissions(binary) == mode0755)
+      assert(service.apply(applyOptions(stateConfig)).skippedTools == 1)
+      val _           = Files.setPosixFilePermissions(binary, mode0644)
+      val stateRepair = service.apply(applyOptions(stateConfig))
+      assert(stateRepair.status == InstallerRunStatus.Succeeded)
+      assert(stateRepair.skippedTools == 0)
+      assert(Files.getPosixFilePermissions(binary) == mode0755)
+
+      // 5) Newly declaring an already-extracted 0644 archive file as executable prevents skip.
+      val archive = tarGzArchive(Vector(
+        "pkg/alpha"        -> "alpha-exec",
+        "pkg/share/helper" -> "helper-script"
+      ))
+      val archiveSha       = sha256(archive)
+      val archiveDownloads = CountingDownloadClient(_ => Right(archive))
+      val archiveService   = statefulService(tempRoot, archiveDownloads)
+      def archiveModeYaml(declareHelperExecutable: Boolean): String =
+        val helperExec =
+          if declareHelperExecutable then "          - path: share/helper"
+          else ""
+        s"""apiVersion: binstaller.io/v1alpha1
+           |kind: BinaryDistributionProfile
+           |metadata:
+           |  name: archive-mode-skip
+           |spec:
+           |  policy:
+           |    appsDir: "$tempRoot/archive-apps"
+           |  vars: {}
+           |  versions:
+           |    alpha: "1.0.0"
+           |  plan:
+           |    - name: alpha
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: alpha
+           |        installDir: "$tempRoot/archive-apps/alpha"
+           |        download:
+           |          url: https://example.invalid/alpha-1.0.0.tar.gz
+           |          filename: alpha-1.0.0.tar.gz
+           |          checksum:
+           |            algorithm: sha256
+           |            value: $archiveSha
+           |          archive:
+           |            type: tar.gz
+           |            extract:
+           |              files:
+           |                - from: pkg/alpha
+           |                  to: bin/alpha
+           |              directories:
+           |                - from: pkg/share
+           |                  to: share
+           |        executables:
+           |          - path: bin/alpha
+           |$helperExec
+           |""".stripMargin
+
+      val archCfg1 = tempRoot.resolve("archive-mode-1.yaml")
+      Files.writeString(archCfg1, archiveModeYaml(declareHelperExecutable = false))
+      assert(archiveService.apply(applyOptions(archCfg1)).status == InstallerRunStatus.Succeeded)
+      assert(archiveDownloads.downloadCount == 1)
+      val helperPath = tempRoot.resolve("archive-apps/alpha/share/helper")
+      val _          = Files.setPosixFilePermissions(helperPath, mode0644)
+
+      val archCfg2 = tempRoot.resolve("archive-mode-2.yaml")
+      Files.writeString(archCfg2, archiveModeYaml(declareHelperExecutable = true))
+      val archReinstall = archiveService.apply(applyOptions(archCfg2))
+      assert(archReinstall.status == InstallerRunStatus.Succeeded)
+      assert(archReinstall.skippedTools == 0)
+      assert(archiveDownloads.downloadCount == 2)
+      assert(Files.getPosixFilePermissions(helperPath) == mode0755)
+      assert(archiveService.apply(applyOptions(archCfg2)).skippedTools == 1)
+      assert(archiveDownloads.downloadCount == 2)
+
+      // 6) Non-POSIX / virtual InstallFileSystem returning None from posixPermissions still skips.
+      val nonPosixFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] = None
+      val _             = Files.setPosixFilePermissions(binary, mode0644)
+      val directWithSha = directTool(tempRoot.resolve("apps/alpha")).copy(
+        download = ResolvedDownload(
+          "https://example.invalid/alpha-1.0.0",
+          "alpha",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            digest(bytesSha),
+            ResolvedChecksumSource.Configured
+          )),
+          None
+        )
+      )
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(directWithSha, InstallFileSystem.nio))
+      assert(InstalledToolProbe.isPreDownloadUpToDate(directWithSha, nonPosixFs))

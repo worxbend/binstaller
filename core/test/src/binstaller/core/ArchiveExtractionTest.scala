@@ -762,7 +762,64 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       assert(ArchivePathSyntax.normalize("") == Left("archive path must not be empty"))
       assert(ArchivePathSyntax.normalize(".") == Right("."))
       assert(ArchivePathSyntax.normalize("./") == Right("."))
+      assert(ArchivePathSyntax.normalize("././.") == Right("."))
+      assert(ArchivePathSyntax.normalize("./a//b/") == Right("a/b"))
+      assert(ArchivePathSyntax.normalize("a/./b") == Right("a/b"))
       assert(ArchivePathSyntax.normalize("a/./b/") == Right("a/b"))
+      assert(ArchivePathSyntax.normalize("a/.hidden/b") == Right("a/.hidden/b"))
+      assert(ArchivePathSyntax.normalize("a/...") == Right("a/..."))
+
+      // PathSyntaxRules.validate preserves exact violation priority in its single-pass scan.
+      assert(PathSyntaxRules.validate(null) == Left(PathSyntaxRules.Violation.Empty))
+      assert(PathSyntaxRules.validate("") == Left(PathSyntaxRules.Violation.Empty))
+      assert(PathSyntaxRules.validate("   ") == Left(PathSyntaxRules.Violation.Empty))
+      assert(PathSyntaxRules.validate("\u0000\t\n ") == Left(PathSyntaxRules.Violation.Empty))
+      assert(PathSyntaxRules.validate("\u007f") ==
+        Left(PathSyntaxRules.Violation.ControlCharacters))
+      assert(PathSyntaxRules.validate(" \u0000a") ==
+        Left(PathSyntaxRules.Violation.ControlCharacters))
+      assert(PathSyntaxRules.validate("C:\\..\\a\u0000") ==
+        Left(PathSyntaxRules.Violation.ControlCharacters))
+      assert(PathSyntaxRules.validate("C:\\..") == Left(PathSyntaxRules.Violation.Backslashes))
+      assert(PathSyntaxRules.validate("../\\a") == Left(PathSyntaxRules.Violation.Backslashes))
+      assert(PathSyntaxRules.validate("C:/..") == Left(PathSyntaxRules.Violation.DrivePrefixed))
+      assert(PathSyntaxRules.validate("c:../a") == Left(PathSyntaxRules.Violation.DrivePrefixed))
+      assert(PathSyntaxRules.validate("..") == Left(PathSyntaxRules.Violation.TraversalSegments))
+      assert(PathSyntaxRules.validate("../a") == Left(PathSyntaxRules.Violation.TraversalSegments))
+      assert(PathSyntaxRules.validate("a/..") == Left(PathSyntaxRules.Violation.TraversalSegments))
+      assert(PathSyntaxRules.validate("a/../b") ==
+        Left(PathSyntaxRules.Violation.TraversalSegments))
+      assert(PathSyntaxRules.validate("/..") == Left(PathSyntaxRules.Violation.TraversalSegments))
+      assert(PathSyntaxRules.validate("a//..") == Left(PathSyntaxRules.Violation.TraversalSegments))
+      assert(PathSyntaxRules.validate("a/...") == Right(()))
+      assert(PathSyntaxRules.validate("a/..b") == Right(()))
+      assert(PathSyntaxRules.validate("bin/alpha") == Right(()))
+
+      // InstalledMetadata.isReservedMetadataPathNormalized matches root and nested edge cases.
+      val normalizedStage = Path.of("/tmp/binstaller-stage").toAbsolutePath.normalize()
+      assert(InstalledMetadata.isReservedMetadataPathNormalized(
+        normalizedStage,
+        normalizedStage.resolve(InstalledMetadata.versionFileName)
+      ))
+      assert(InstalledMetadata.isReservedMetadataPathNormalized(
+        normalizedStage,
+        normalizedStage.resolve(InstalledMetadata.checksumFileName).resolve("nested")
+      ))
+      assert(!InstalledMetadata.isReservedMetadataPathNormalized(normalizedStage, normalizedStage))
+      assert(!InstalledMetadata.isReservedMetadataPathNormalized(
+        normalizedStage,
+        normalizedStage.resolve("bin").resolve(InstalledMetadata.versionFileName)
+      ))
+      assert(!InstalledMetadata.isReservedMetadataPathNormalized(
+        normalizedStage,
+        Path.of("/tmp/other").resolve(InstalledMetadata.versionFileName)
+      ))
+      val fsRoot = Path.of("/").toAbsolutePath.normalize()
+      assert(InstalledMetadata.isReservedMetadataPathNormalized(
+        fsRoot,
+        fsRoot.resolve(InstalledMetadata.versionFileName)
+      ))
+      assert(!InstalledMetadata.isReservedMetadataPathNormalized(fsRoot, fsRoot))
 
       // With >= 5 missing files, finish() must report the first declared missing file deterministically.
       val tempRoot = tempDirectory("core-archive-order")
@@ -1045,6 +1102,148 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
           () => ()
         )((entry, _) => { val _ = seen += entry.size })
         assert(seen.toVector == Vector(expected))
+
+    test("TarStreamReader rejects negative and 64-bit overflowing base-256 sizes"):
+      val negativeCases: Vector[(String, Array[Byte])] = Vector(
+        "all-ones (-1)"         -> Array.fill[Byte](12)(0xff.toByte),
+        "minimal sign bit 0x40" -> (Array(0xc0.toByte) ++ Array.fill[Byte](11)(0.toByte))
+      )
+      negativeCases.foreach: (label, sizeBytes) =>
+        expectTarReadFailure(
+          tarWithBase256Size(sizeBytes),
+          "tar entry declares a negative size",
+          s"negative base-256 $label"
+        )
+
+      val overflowCases: Vector[(String, Array[Byte])] = Vector(
+        "2^63 (Long.MaxValue + 1)" ->
+          Array[Byte](0x80.toByte, 0, 0, 0, 0x80.toByte, 0, 0, 0, 0, 0, 0, 0),
+        "2^64" ->
+          Array[Byte](0x80.toByte, 0, 0, 0x01.toByte, 0, 0, 0, 0, 0, 0, 0, 0),
+        "non-zero high marker byte" ->
+          Array[Byte](0x81.toByte, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+      )
+      overflowCases.foreach: (label, sizeBytes) =>
+        expectTarReadFailure(
+          tarWithBase256Size(sizeBytes),
+          "tar entry size exceeds supported range",
+          s"overflow base-256 $label"
+        )
+
+      // Long.MaxValue decodes without base-256 overflow and is instead rejected by the byte budget.
+      val maxLongSize = Array[Byte](
+        0x80.toByte,
+        0,
+        0,
+        0,
+        0x7f.toByte,
+        0xff.toByte,
+        0xff.toByte,
+        0xff.toByte,
+        0xff.toByte,
+        0xff.toByte,
+        0xff.toByte,
+        0xff.toByte
+      )
+      expectTarReadFailure(
+        tarWithBase256Size(maxLongSize),
+        "inflated byte limit",
+        "base-256 Long.MaxValue budget bound"
+      )
+
+    test(
+      "TarStreamReader and ArchiveExtractor reject unsupported special tar entry types (char, block, FIFO)"
+    ):
+      val tempRoot = tempDirectory("core-tar-special-types")
+      val archive  = archiveTool(
+        tempRoot.resolve("install"),
+        ArchiveType.TarGz,
+        files = Vector("pkg/special" -> "bin/alpha")
+      ).download.archive.get
+
+      Vector(('3', "char-device"), ('4', "block-device"), ('6', "fifo")).foreach:
+        (typeFlag, label) =>
+          val rawTar = tarHeader("pkg/special", 0L, typeFlag) ++ Array.ofDim[Byte](1024)
+          expectTarReadFailure(
+            rawTar,
+            s"unsupported tar entry type '$typeFlag': pkg/special",
+            s"in-memory $label"
+          )
+
+          val artifact = tempRoot.resolve(s"$label.tar.gz")
+          Files.write(artifact, tarGzArchiveWithEntryTypes(Vector(("pkg/special", "", typeFlag))))
+          val stage  = Files.createDirectory(tempRoot.resolve(s"stage-$label"))
+          val result = ArchiveExtractor.extractFile(archive, artifact, stage)
+          assert(
+            result.left.exists(_.contains(s"unsupported tar entry type '$typeFlag': pkg/special"))
+          )
+          assert(!Files.exists(stage.resolve("bin/alpha")))
+
+    test(
+      "TarStreamReader rejects negative, non-numeric, and overflowing PAX size and record-length fields"
+    ):
+      val paxSizeCases: Vector[(String, String, String)] = Vector(
+        ("negative", "-1", "tar entry declares a negative size"),
+        ("non-numeric", "not-a-number", "malformed tar extended header record"),
+        ("empty", "", "malformed tar extended header record"),
+        ("64-bit overflow", "9223372036854775808", "malformed tar extended header record"),
+        ("huge overflow", "99999999999999999999999999", "malformed tar extended header record")
+      )
+      paxSizeCases.foreach: (label, sizeValue, expectedFragment) =>
+        expectTarReadFailure(
+          tarWithRawPaxPayload(paxRecord("size", sizeValue)),
+          expectedFragment,
+          s"PAX size $label"
+        )
+
+      val paxLengthCases: Vector[(String, String)] = Vector(
+        "negative length"       -> "-5 path=a\n",
+        "non-numeric length"    -> "abc path=a\n",
+        "empty length prefix"   -> " path=a\n",
+        "32-bit int overflow"   -> "2147483648 path=a\n",
+        "massive length prefix" -> "99999999999999999999 path=a\n",
+        "length too short"      -> "2 a=b\n",
+        "missing newline"       -> "12 path=a/bx",
+        "missing space"         -> "12path=a\n"
+      )
+      paxLengthCases.foreach: (label, rawRecord) =>
+        expectTarReadFailure(
+          tarWithRawPaxPayload(rawRecord.getBytes(StandardCharsets.US_ASCII)),
+          "malformed tar extended header record",
+          s"PAX record $label"
+        )
+
+  private def freshTarBudget(): ExtractedByteBudget =
+    ExtractedByteBudget(ArchiveExtractionLimits(1024L, 4096L, 64, 10_000L))
+
+  private def expectTarReadFailure(
+      tarBytes: Array[Byte],
+      expectedFragment: String,
+      label: String
+  ): Unit =
+    val failure = scala.util.Try(
+      TarStreamReader.readEntries(
+        java.io.ByteArrayInputStream(tarBytes),
+        freshTarBudget(),
+        () => ()
+      )((_, _) => ())
+    ).failed.getOrElse(abort(s"expected tar read failure for $label"))
+    assert(failure.isInstanceOf[IllegalArgumentException])
+    assert(!failure.isInstanceOf[NumberFormatException])
+    assert(failure.getMessage.contains(expectedFragment))
+
+  private def tarWithBase256Size(sizeBytes: Array[Byte]): Array[Byte] =
+    val header = tarHeader("pkg/alpha", 0L, '0')
+    System.arraycopy(sizeBytes, 0, header, 124, sizeBytes.length)
+    header ++ Array.ofDim[Byte](1024)
+
+  private def tarWithRawPaxPayload(paxPayload: Array[Byte]): Array[Byte] =
+    val pad = (512 - (paxPayload.length % 512)) % 512
+    tarHeader("PaxHeaders/entry", paxPayload.length.toLong, 'x') ++
+      paxPayload ++
+      Array.ofDim[Byte](pad) ++
+      tarHeader("pkg/alpha", 0L, '0') ++
+      Array.ofDim[Byte](1024)
 
   /**
    * Install one tar.gz whose single member is named `evilName`, asserting the extraction failure
