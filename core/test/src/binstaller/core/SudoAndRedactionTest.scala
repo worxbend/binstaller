@@ -517,18 +517,30 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       )
       assert(negRes.left.exists(_.message.contains("timed out")))
 
+      val bgPidFile = tempRoot.resolve("bg.pid")
       val startedAt = System.nanoTime()
-      val bgRes     = CommandExecutor.processWithTimeout(java.time.Duration.ofMillis(350)).run(
-        CommandSpec(
-          Vector("sh", "-c", "sleep 5 & echo done"),
-          tempRoot,
-          CommandEnvironment.baseline
+      try
+        val bgRes = CommandExecutor.processWithTimeout(java.time.Duration.ofSeconds(1)).run(
+          CommandSpec(
+            Vector(
+              "sh",
+              "-c",
+              "sleep 10 & child=$!; printf '%s\\n' \"$child\" > bg.pid.tmp && mv bg.pid.tmp bg.pid; echo done"
+            ),
+            tempRoot,
+            CommandEnvironment.baseline
+          )
         )
-      )
-      val elapsedMs =
-        java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
-      assert(bgRes == Right(()))
-      assert(elapsedMs < 2000L)
+        val elapsedMs =
+          java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+        assert(bgRes == Right(()))
+        assert(elapsedMs < 5000L)
+        assert(Files.exists(bgPidFile))
+      finally
+        if Files.exists(bgPidFile) then
+          scala.util.Try(Files.readString(bgPidFile).trim.toLong).foreach: pid =>
+            ProcessHandle.of(pid).ifPresent: handle =>
+              val _ = handle.destroyForcibly()
 
     test(
       "SymlinkInstaller.createSudoSymlink routes directory and visibility checks through InstallFileSystem"
@@ -543,9 +555,8 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         .copy(allowSudoSymlinks = PolicyOverride.Enabled)
 
       // 1) Virtual filesystem reports path as directory -> rejected without invoking sudo or disk.
-      val dirFs = new InstallPathProbe with LocalSymlinkPort:
+      val dirFs = new StubInstallFileSystem:
         override def isDirectory(path: Path): Boolean = path == linkPath.toAbsolutePath.normalize()
-        override def existsNonSymlink(path: Path): Boolean = false
 
       val executor1 = RecordingCommandExecutor()
       val dirRes    = SymlinkInstaller.create(
@@ -559,8 +570,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(executor1.commands.isEmpty)
 
       // 2) Virtual filesystem reports non-symlink after sudo ln -> fails verification via port.
-      val nonLinkFs = new InstallPathProbe with LocalSymlinkPort:
-        override def isDirectory(path: Path): Boolean      = false
+      val nonLinkFs = new StubInstallFileSystem:
         override def existsNonSymlink(path: Path): Boolean = path ==
           linkPath.toAbsolutePath.normalize()
 
@@ -796,3 +806,92 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("reserved")
         case _                                            => false)
       assert(sudoMetaExecutor.commands.isEmpty)
+
+    test(
+      "installWithSudoBarrier with continueOnError disabled discards later prepared stages without replacing or running sudo"
+    ):
+      val tempRoot  = tempDirectory("core-sudo-barrier-failfast-discard")
+      val alphaDir  = Files.createDirectories(tempRoot.resolve("alpha"))
+      val betaDir   = Files.createDirectories(tempRoot.resolve("beta"))
+      val _         = Files.createDirectories(alphaDir.resolve("bin"))
+      val _         = Files.createDirectories(betaDir.resolve("bin"))
+      val _         = Files.writeString(alphaDir.resolve("bin/alpha"), "existing-alpha")
+      val _         = Files.writeString(betaDir.resolve("bin/beta"), "existing-beta")
+      val alphaLink = tempRoot.resolve("sudo-bin/alpha")
+      val betaLink  = tempRoot.resolve("sudo-bin/beta")
+      val alphaTool = directTool(
+        alphaDir,
+        symlinks = Vector(ResolvedSymlink(alphaLink.toString, "bin/alpha", SymlinkPrivilege.Sudo))
+      )
+      val betaTool = directTool(
+        betaDir,
+        executables = Vector(ResolvedExecutable("bin/beta", None)),
+        symlinks = Vector(ResolvedSymlink(betaLink.toString, "bin/beta", SymlinkPrivilege.Sudo))
+      ).copy(
+        name = toolName("beta"),
+        download = ResolvedDownload("https://example.invalid/beta", "beta", None, None)
+      )
+      val stagedBetaDirs = java.util.concurrent.ConcurrentLinkedQueue[Path]()
+      val replacedDirs   = java.util.concurrent.ConcurrentLinkedQueue[Path]()
+      val trackingFs     = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          val res = delegate.stageDirectBinaryFromFile(
+            installDir,
+            createDirectories,
+            executablePath,
+            artifact
+          )
+          res.foreach: staged =>
+            if installDir.toAbsolutePath.normalize() == betaDir.toAbsolutePath.normalize() then
+              val _ = stagedBetaDirs.add(staged.stagingDir)
+          res
+
+        override def replaceInstall(
+            stagedInstall: StagedInstall
+        ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
+          val _ = replacedDirs.add(stagedInstall.installDir.toAbsolutePath.normalize())
+          delegate.replaceInstall(stagedInstall)
+
+      val executor = SequencedCommandExecutor(Vector(
+        Left("sudo password required"),
+        Left("ln failed for alpha")
+      ))
+      val credentials = RecordingSudoCredentialProvider(Right(SudoPassword.fromString("secret")))
+      val installer   = DirectBinaryInstaller(
+        RoutingBinaryDownloadClient(Map(
+          "https://example.invalid/alpha" -> Right("new-alpha".getBytes(StandardCharsets.UTF_8)),
+          "https://example.invalid/beta"  -> Right("new-beta".getBytes(StandardCharsets.UTF_8))
+        )),
+        trackingFs,
+        executor,
+        credentials
+      )
+      val policy = ResolvedPolicy.restricted(tempRoot.toString).copy(
+        allowSudoSymlinks = PolicyOverride.Enabled,
+        continueOnError = PolicyOverride.Disabled
+      )
+      val plan = ResolvedPlan(policy, Vector(alphaTool, betaTool))
+
+      val result = installer.installPlanWithContext(
+        plan,
+        ApplyRunContext(
+          policy = plan.policy,
+          redactions = plan.redactions,
+          applyParallelism = parallelism(2)
+        )
+      )
+
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(stagedBetaDirs.size() == 1)
+      val betaStage = stagedBetaDirs.peek()
+      assert(!Files.exists(betaStage, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+      assert(!hasStagedInstall(tempRoot, "beta"))
+      assert(!replacedDirs.contains(betaDir.toAbsolutePath.normalize()))
+      assert(Files.readString(betaDir.resolve("bin/beta")) == "existing-beta")
+      assert(credentials.requests.map(_.toolName.value) == Vector("alpha"))
+      assert(!executor.commands.exists(_.argv.exists(_.contains(betaLink.toString))))

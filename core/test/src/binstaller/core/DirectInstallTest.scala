@@ -556,16 +556,17 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         tempRoot,
         Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
       )
-      val startedAt = System.nanoTime()
-      val cancelled = unsupervised:
+      var cancelStartedAt = 0L
+      val cancelled       = unsupervised:
         val running = forkCancellable(executor.run(spec))
-        assert(eventually(Duration.ofSeconds(2))(Files.exists(childFile)))
+        assert(eventually(Duration.ofSeconds(5))(Files.exists(childFile)))
+        cancelStartedAt = System.nanoTime()
         running.cancel()
-      val elapsed  = Duration.ofNanos(System.nanoTime() - startedAt)
+      val elapsed  = Duration.ofNanos(System.nanoTime() - cancelStartedAt)
       val childPid = Files.readString(childFile).trim.toLong
 
       assert(cancelled.left.exists(_.isInstanceOf[InterruptedException]))
-      assert(elapsed.compareTo(Duration.ofSeconds(2)) < 0)
+      assert(elapsed.compareTo(Duration.ofSeconds(10)) < 0)
       assert(processIsDead(childPid))
 
     test("process command executor captures stdout and stderr on failure"):
@@ -946,7 +947,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val tempRoot                             = tempDirectory("core-symlink-port")
       val installDir                           = tempRoot.resolve("apps/alpha")
       var recorded: Option[(Path, Path, Path)] = None
-      val stubFs                               = new InstallPathProbe with LocalSymlinkPort:
+      val stubFs                               = new StubInstallFileSystem:
         override def createLocalSymlink(
             installRoot: Path,
             path: Path,
@@ -1055,10 +1056,12 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(!Files.exists(tempRoot.resolve("gamma")))
 
     test("fail-fast streaming cancels in-flight preparation and bounds live staged directories"):
-      val tempRoot   = tempDirectory("core-stream-cancel-and-bound")
-      val betaStuck  = CountDownLatch(1)
-      val downloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
-      val tools      = Vector("alpha", "beta", "gamma").map: name =>
+      val tempRoot        = tempDirectory("core-stream-cancel-and-bound")
+      val betaStuck       = CountDownLatch(1)
+      val betaInterrupted = java.util.concurrent.atomic.AtomicBoolean(false)
+      val cancelStartedAt = java.util.concurrent.atomic.AtomicLong(0L)
+      val downloaded      = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val tools           = Vector("alpha", "beta", "gamma").map: name =>
         directTool(tempRoot.resolve(name)).copy(
           name = toolName(name),
           download = ResolvedDownload(
@@ -1076,11 +1079,16 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         ): Either[BinaryDownloadError, BinaryDownloadResult] =
           val _ = downloaded.add(url)
           if url.endsWith("/alpha") then
-            val _ = betaStuck.await(2, TimeUnit.SECONDS)
+            requireRendezvous(betaStuck, Duration.ofSeconds(5), "beta download to start")
+            val _ = cancelStartedAt.compareAndSet(0L, System.nanoTime())
             Left(BinaryDownloadError(url, "boom"))
           else if url.endsWith("/beta") then
             betaStuck.countDown()
-            Thread.sleep(30_000L)
+            try Thread.sleep(30_000L)
+            catch
+              case interrupted: InterruptedException =>
+                betaInterrupted.set(true)
+                throw interrupted
             Right(BinaryDownloadResult(
               "beta".getBytes(StandardCharsets.UTF_8),
               UrlProvenance.direct(url)
@@ -1090,8 +1098,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
               "gamma".getBytes(StandardCharsets.UTF_8),
               UrlProvenance.direct(url)
             ))
-      val startedAt = System.nanoTime()
-      val failPlan  = ResolvedPlan(
+      val failPlan = ResolvedPlan(
         ResolvedPolicy.restricted(tempRoot.toString),
         tools,
         SensitiveValueRedactions.empty
@@ -1105,10 +1112,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
             applyParallelism = parallelism(2)
           )
         )
-      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+      val cancelStart = cancelStartedAt.get()
+      assert(cancelStart > 0L)
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart)
 
       assert(failRes.status == InstallerRunStatus.Failed)
-      assert(elapsedMs < 3000L)
+      assert(betaInterrupted.get())
+      assert(elapsedMs < 10_000L)
       assert(!downloaded.iterator().asScala.exists(_.endsWith("/gamma")))
 
       // Verify peak live staged directories stay bounded by O(parallelism) across 6 tools.
@@ -1205,15 +1215,40 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(blocked.left.exists(_.contains("traverses a symbolic link")))
       assert(Using.resource(Files.list(externalDir))(_.iterator().asScala.isEmpty))
 
-      // 2) Atomically replaces an existing local symlink without leaving .symlink-tmp-* residue.
+      // 2) Atomically replaces an existing local symlink, a dangling symlink, and a regular file
+      //    without leaving .symlink-tmp-* residue.
       val linkPath = binDir.resolve("current")
       assert(InstallFileSystem.nio.createLocalSymlink(installDir, linkPath, targetV1).isRight)
       assert(Files.readSymbolicLink(linkPath) == targetV1)
       assert(InstallFileSystem.nio.createLocalSymlink(installDir, linkPath, targetV2).isRight)
       assert(Files.readSymbolicLink(linkPath) == targetV2)
+
+      val danglingPath = binDir.resolve("dangling")
+      val _            = Files.createSymbolicLink(danglingPath, binDir.resolve("does-not-exist"))
+      assert(InstallFileSystem.nio.createLocalSymlink(installDir, danglingPath, targetV1).isRight)
+      assert(Files.readSymbolicLink(danglingPath) == targetV1)
+
+      val regularPath = Files.writeString(binDir.resolve("regular-slot"), "old-file")
+      assert(InstallFileSystem.nio.createLocalSymlink(installDir, regularPath, targetV2).isRight)
+      assert(Files.isSymbolicLink(regularPath))
+      assert(Files.readSymbolicLink(regularPath) == targetV2)
+
       val tmpResidue = Using.resource(Files.list(binDir)): stream =>
         stream.iterator().asScala.exists(_.getFileName.toString.contains(".symlink-tmp-"))
       assert(!tmpResidue)
+
+      // 3) Rejects path == installRoot and symlinked installRoot.
+      val selfLink = InstallFileSystem.nio.createLocalSymlink(installDir, installDir, targetV1)
+      assert(selfLink.left.exists(_.contains("must resolve inside installDir")))
+
+      val symlinkedRoot = Files.createSymbolicLink(tempRoot.resolve("apps/sym-root"), installDir)
+      val underSymRoot  = InstallFileSystem.nio.createLocalSymlink(
+        symlinkedRoot,
+        symlinkedRoot.resolve("bin/new-link"),
+        targetV1
+      )
+      assert(underSymRoot.left.exists(_.contains("traverses a symbolic link")))
+      assert(!Files.exists(binDir.resolve("new-link"), LinkOption.NOFOLLOW_LINKS))
 
     test(
       "applyExecutableModes and verifyExecutablesUnder reject executables under a symlinked parent dir"
@@ -1249,10 +1284,12 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
     test(
       "sudo-barrier mode cancels in-flight preparations on fail-fast failure and streams non-sudo prefix tools"
     ):
-      val tempRoot   = tempDirectory("core-sudo-barrier-failfast")
-      val betaStuck  = CountDownLatch(1)
-      val downloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
-      val alpha      = directTool(tempRoot.resolve("alpha")).copy(
+      val tempRoot        = tempDirectory("core-sudo-barrier-failfast")
+      val betaStuck       = CountDownLatch(1)
+      val betaInterrupted = java.util.concurrent.atomic.AtomicBoolean(false)
+      val cancelStartedAt = java.util.concurrent.atomic.AtomicLong(0L)
+      val downloaded      = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val alpha           = directTool(tempRoot.resolve("alpha")).copy(
         name = toolName("alpha"),
         download = ResolvedDownload("https://example.invalid/alpha", "alpha", None, None),
         symlinks = Vector(ResolvedSymlink(
@@ -1288,11 +1325,16 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         ): Either[BinaryDownloadError, BinaryDownloadResult] =
           val _ = downloaded.add(url)
           if url.endsWith("/alpha") then
-            val _ = betaStuck.await(2, TimeUnit.SECONDS)
+            requireRendezvous(betaStuck, Duration.ofSeconds(5), "beta sudo download to start")
+            val _ = cancelStartedAt.compareAndSet(0L, System.nanoTime())
             Left(BinaryDownloadError(url, "alpha download failed"))
           else if url.endsWith("/beta") then
             betaStuck.countDown()
-            Thread.sleep(30_000L)
+            try Thread.sleep(30_000L)
+            catch
+              case interrupted: InterruptedException =>
+                betaInterrupted.set(true)
+                throw interrupted
             Right(BinaryDownloadResult(
               "beta".getBytes(StandardCharsets.UTF_8),
               UrlProvenance.direct(url)
@@ -1305,9 +1347,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val policy = ResolvedPolicy.restricted(tempRoot.toString).copy(
         allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled
       )
-      val plan      = ResolvedPlan(policy, Vector(alpha, beta, gamma))
-      val startedAt = System.nanoTime()
-      val result    = DirectBinaryInstaller(client, InstallFileSystem.nio).installPlanWithContext(
+      val plan   = ResolvedPlan(policy, Vector(alpha, beta, gamma))
+      val result = DirectBinaryInstaller(client, InstallFileSystem.nio).installPlanWithContext(
         plan,
         ApplyRunContext(
           policy = plan.policy,
@@ -1315,10 +1356,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           applyParallelism = parallelism(2)
         )
       )
-      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+      val cancelStart = cancelStartedAt.get()
+      assert(cancelStart > 0L)
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart)
 
       assert(result.status == InstallerRunStatus.Failed)
-      assert(elapsedMs < 3000L)
+      assert(betaInterrupted.get())
+      assert(elapsedMs < 10_000L)
       assert(!downloaded.iterator().asScala.exists(_.endsWith("/gamma")))
       assert(!hasStagedInstall(tempRoot, "alpha"))
       assert(!hasStagedInstall(tempRoot, "beta"))

@@ -787,18 +787,21 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
         assert(created == 0)
 
       // Overflowing Duration (>292 years) clamps cleanly without ArithmeticException.
-      val hugeClient = JdkBinaryDownloadClient(
+      val hugeArtifacts = ScopedArtifacts("core-http-huge-timeout")
+      val hugeClient    = JdkBinaryDownloadClient(
         StaticHttpClient(FakeHttpResponse[InputStream](
           "https://example.invalid/a",
           200,
           ByteArrayInputStream("ok".getBytes(StandardCharsets.UTF_8))
         )),
         limits = BinaryDownloadLimits(1024L, Duration.ofSeconds(Long.MaxValue)),
-        hostGuard = _ => Right(())
+        hostGuard = _ => Right(()),
+        artifactFiles = hugeArtifacts.files
       )
       val hugeRes = hugeClient.downloadArtifactWithProvenance("https://example.invalid/a")
-      assert(hugeRes.isRight)
-      hugeRes.foreach(_.discard())
+      try assert(hugeRes.isRight)
+      finally hugeRes.foreach(_.discard())
+      assert(hugeArtifacts.allDiscarded)
 
     test(
       "RuntimeHttpBody.readWithDeadline unblocks non-interruptible InputStream on timeout and cancellation"
@@ -949,20 +952,27 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
 
       val p1 = Path.of("/tmp/fake-artifact-1")
       val p2 = Path.of("/tmp/fake-artifact-2")
-      val f1 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
-        scala.util.Try(registry.register(p1))
-      )
-      assert(entered.await(2, TimeUnit.SECONDS))
-      val f2 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
-        scala.util.Try(registry.register(p2))
-      )
-      // Second caller must wait until first hook attempt completes, never bypassing registration.
-      Thread.sleep(50L)
-      assert(!f2.isDone)
-      release.countDown()
-      assert(f1.get(2, TimeUnit.SECONDS).isFailure)
-      assert(f2.get(2, TimeUnit.SECONDS).isFailure)
-      assert(registry.registeredCount == 0)
+      try
+        val f1 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
+          scala.util.Try(registry.register(p1))
+        )
+        assert(entered.await(2, TimeUnit.SECONDS))
+        val f2 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
+          scala.util.Try(registry.register(p2))
+        )
+        // Second caller must wait until first hook attempt completes, never bypassing registration.
+        Thread.sleep(50L)
+        assert(!f2.isDone)
+        release.countDown()
+        assert(
+          f1.get(2, TimeUnit.SECONDS).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
+        )
+        assert(
+          f2.get(2, TimeUnit.SECONDS).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
+        )
+        assert(hookCalls.get() == 2)
+        assert(registry.registeredCount == 0)
+      finally release.countDown()
 
     test("BoundedBinaryBodyReader coalesces Advanced progress events by byte and time thresholds"):
       // 40 chunks of 16 KiB = 640 KiB total. With constant clock, only chunk 1 (immediate),

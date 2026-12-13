@@ -58,6 +58,9 @@ private[core] final class LockHttpTextClient(text: String, provenance: UrlProven
  * once, here, so each fake states only what it is actually about — which URLs it answers, what
  * progress it emits, what concurrency it observes.
  */
+private[core] object BytesBinaryDownloadClient:
+  private[core] lazy val artifactDirectory: Path = DetachedTempDirectories.create("test-downloads")
+
 private[core] abstract class BytesBinaryDownloadClient extends BinaryDownloadClient:
 
   protected def bytesFor(
@@ -70,14 +73,25 @@ private[core] abstract class BytesBinaryDownloadClient extends BinaryDownloadCli
       progressObserver: BinaryDownloadProgressObserver
   ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
     bytesFor(url, progressObserver).map: result =>
-      val path = Files.createTempFile("binstaller-test-download-", ".artifact")
-      Files.write(path, result.bytes)
-      BinaryDownloadArtifact(
-        path,
-        result.provenance,
-        Sha256Digest.trusted(Sha256.digest(result.bytes)),
-        result.bytes.length.toLong
+      val path = Files.createTempFile(
+        BytesBinaryDownloadClient.artifactDirectory,
+        "binstaller-test-download-",
+        ".artifact"
       )
+      var wrote = false
+      try
+        val _    = Files.write(path, result.bytes)
+        val arti = BinaryDownloadArtifact(
+          path,
+          result.provenance,
+          Sha256Digest.trusted(Sha256.digest(result.bytes)),
+          result.bytes.length.toLong
+        )
+        wrote = true
+        arti
+      finally
+        if !wrote then
+          val _ = scala.util.Try(Files.deleteIfExists(path))
 
 private[core] final class FakeBinaryDownloadClient(result: Either[BinaryDownloadError, Array[Byte]])
     extends BytesBinaryDownloadClient:
@@ -436,6 +450,70 @@ private[core] final class PasswordPromptCommandExecutor extends CommandExecutor:
     if spec.argv == Vector("sudo", "-n", "true") then
       Left(CommandExecutionError(spec, "sudo password required", Some(1)))
     else Right(())
+
+private[core] class StubInstallFileSystem extends InstallFileSystem:
+
+  override def stageDirectBinaryFromFile(
+      installDir: Path,
+      createDirectories: Vector[String],
+      executablePath: String,
+      artifact: Path
+  ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+    Left(InstallFileSystemError.StagingFailed("stub: stageDirectBinaryFromFile not implemented"))
+
+  override def stageArchiveFromFile(
+      installDir: Path,
+      createDirectories: Vector[String],
+      archive: ResolvedArchive,
+      artifact: Path
+  ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+    Left(InstallFileSystemError.StagingFailed("stub: stageArchiveFromFile not implemented"))
+
+  override def isRegularFile(path: Path): Boolean = false
+
+  override def isDirectory(path: Path): Boolean = false
+
+  override def isSymbolicLink(path: Path): Boolean = false
+
+  override def existsNonSymlink(path: Path): Boolean = false
+
+  override def symlinkTarget(path: Path): Option[Path] = None
+
+  override def createLocalSymlink(
+      installRoot: Path,
+      path: Path,
+      target: Path
+  ): Either[String, Unit] = Right(())
+
+  override def applyExecutableModes(
+      stagedInstall: StagedInstall,
+      executables: Vector[ExecutableModeRequest]
+  ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] = Right(())
+
+  override def replaceInstall(
+      stagedInstall: StagedInstall
+  ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
+    Left(InstallFileSystemError.ReplacementFailed("stub: replaceInstall not implemented"))
+
+  override def discardStaged(stagedInstall: StagedInstall): Unit = ()
+
+  override def writeInstalledMetadata(
+      stagedInstall: StagedInstall,
+      version: String,
+      artifactSha256: Sha256Digest
+  ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
+    Right(InstalledMetadata(version, artifactSha256, Vector.empty))
+
+  override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] = None
+
+  override def readInstalledVersion(installDir: Path): Option[String] = None
+
+  override def verifyInstalledChecksums(
+      installDir: Path,
+      metadata: InstalledMetadata
+  ): Boolean = false
+
+  override def hasInstalledMetadata(installDir: Path): Boolean = false
 
 private[core] final class RecordingInstallFileSystem(
     stageFailure: Option[String] = None,

@@ -101,14 +101,19 @@ object NetworkGuardTest extends TestSuite with CoreTestSupport:
       assert(rebindOnly.failed.toOption.exists(_.isInstanceOf[java.net.UnknownHostException]))
 
     test("network target guard resists Turkish locale case-folding bypasses"):
-      val previous = java.util.Locale.getDefault
+      val previous        = java.util.Locale.getDefault
+      val previousDisplay = java.util.Locale.getDefault(java.util.Locale.Category.DISPLAY)
+      val previousFormat  = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT)
       try
         java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
         assert(HttpsUrl.fromString("https://METADATA.GOOGLE.INTERNAL/computeMetadata/v1/").isLeft)
         assert(HttpsUrl.fromString("https://LOCALHOST.LOCALDOMAIN/tool").isLeft)
         assert(HostPlatform.normalizeOs("LINUX") == "linux")
         assert(HostPlatform.normalizeArchitecture("MIPS64") == "mips64")
-      finally java.util.Locale.setDefault(previous)
+      finally
+        java.util.Locale.setDefault(previous)
+        java.util.Locale.setDefault(java.util.Locale.Category.DISPLAY, previousDisplay)
+        java.util.Locale.setDefault(java.util.Locale.Category.FORMAT, previousFormat)
 
     test("network target guard blocks NAT64, 6to4, IPv4-compatible, Teredo, and reserved ranges"):
       val blockedLiterals = Vector(

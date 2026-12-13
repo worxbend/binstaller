@@ -829,7 +829,9 @@ object ConfigModuleTest extends TestSuite:
         case result => abort(s"expected depth parse failure, got $result")
 
     test("Sha256Digest and HostVocabulary normalization are locale-independent under tr-TR"):
-      val previous = java.util.Locale.getDefault
+      val previous        = java.util.Locale.getDefault
+      val previousDisplay = java.util.Locale.getDefault(java.util.Locale.Category.DISPLAY)
+      val previousFormat  = java.util.Locale.getDefault(java.util.Locale.Category.FORMAT)
       try
         java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
         val upper = "ABCDEF0123456789" * 4
@@ -847,7 +849,10 @@ object ConfigModuleTest extends TestSuite:
             assert(when.flatMap(_.os).flatMap(_.family).contains("LINUX"))
             assert(when.flatMap(_.architecture).contains("I686"))
           case Left(error) => abort(s"expected tr-TR manifest to load, got $error")
-      finally java.util.Locale.setDefault(previous)
+      finally
+        java.util.Locale.setDefault(previous)
+        java.util.Locale.setDefault(java.util.Locale.Category.DISPLAY, previousDisplay)
+        java.util.Locale.setDefault(java.util.Locale.Category.FORMAT, previousFormat)
 
     test("YAML maps with 5+ entries preserve document order for values and validation errors"):
       val yaml = """apiVersion: binstaller.io/v1alpha1

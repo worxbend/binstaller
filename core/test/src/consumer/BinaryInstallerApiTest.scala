@@ -387,23 +387,26 @@ object BinaryInstallerApiTest extends TestSuite:
 
     test("BinaryDownloadArtifact supports scala.util.Using.resource cleanup via AutoCloseable"):
       val tempFile = java.nio.file.Files.createTempFile("binstaller-consumer-artifact-", ".bin")
-      java.nio.file.Files.writeString(tempFile, "payload")
-      val artifact = BinaryDownloadArtifact(
-        path = tempFile,
-        provenance = UrlProvenance.direct("https://example.invalid/alpha"),
-        sha256 = Sha256Digest.fromString(checksum).toOption.get,
-        sizeBytes = 7L
-      )
+      try
+        java.nio.file.Files.writeString(tempFile, "payload")
+        val artifact = BinaryDownloadArtifact(
+          path = tempFile,
+          provenance = UrlProvenance.direct("https://example.invalid/alpha"),
+          sha256 = Sha256Digest.fromString(checksum).toOption.get,
+          sizeBytes = 7L
+        )
 
-      val observedSize = scala.util.Using.resource(artifact): managed =>
-        assert(java.nio.file.Files.exists(managed.path))
-        managed.sizeBytes
+        val observedSize = scala.util.Using.resource(artifact): managed =>
+          assert(java.nio.file.Files.exists(managed.path))
+          managed.sizeBytes
 
-      assert(observedSize == 7L)
-      assert(!java.nio.file.Files.exists(tempFile))
-      // Repeated close/discard calls remain idempotent.
-      artifact.close()
-      artifact.discard()
+        assert(observedSize == 7L)
+        assert(!java.nio.file.Files.exists(tempFile))
+        // Repeated close/discard calls remain idempotent.
+        artifact.close()
+        artifact.discard()
+      finally
+        val _ = java.nio.file.Files.deleteIfExists(tempFile)
 
     test("InstallFileSystem.nio accepts an injectable warning sink for BinaryInstaller.useWith"):
       val warnings = scala.collection.mutable.ArrayBuffer.empty[String]

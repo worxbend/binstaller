@@ -1294,3 +1294,135 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(result.skippedTools == 2)
       assert(skippedEventNames == Vector("alpha", "beta"))
       assert(result.lines.map(_.takeWhile(_ != ':')) == Vector("skipped alpha", "skipped beta"))
+
+    test(
+      "DirectBinaryInstaller delivers redacted/scrubbed onDownloadFailed via serialized events for Left errors, throwing clients, and throwing observers"
+    ):
+      val tempRoot   = tempDirectory("core-events-download-failed")
+      val secret     = "top-secret-token-42"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val alphaUrl   = s"https://example.invalid/$secret/alpha\u001b[31m"
+      val betaUrl    = "https://example.invalid/beta"
+      val alpha      = directTool(tempRoot.resolve("alpha")).copy(
+        name = toolName("alpha"),
+        download = ResolvedDownload(alphaUrl, "alpha", None, None)
+      )
+      val beta = directTool(tempRoot.resolve("beta")).copy(
+        name = toolName("beta"),
+        download = ResolvedDownload(betaUrl, "beta", None, None),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val policy = ResolvedPolicy.restricted(tempRoot.toString).copy(
+        continueOnError = binstaller.config.PolicyOverride.Enabled
+      )
+
+      // 1) Parallel Left(BinaryDownloadError) goes through InstallerEventContext.serialized with
+      //    redacted secret and stripped ANSI control sequences, while beta still installs.
+      val recordedFailures  = java.util.concurrent.ConcurrentLinkedQueue[(String, String, String)]()
+      val recordingObserver = new InstallerEventObserver:
+        override def onEvent(event: InstallerEvent): Unit = ()
+        override def onDownloadFailed(
+            tool: binstaller.config.ToolName,
+            url: String,
+            reason: String
+        ): Unit =
+          val _ = recordedFailures.add((tool.value, url, reason))
+
+      val leftClient = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          if url == alphaUrl then
+            Left(BinaryDownloadError(url, s"HTTP 500 with $secret\u001b[31m\rspoof"))
+          else
+            Right(BinaryDownloadResult(
+              "beta-ok".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+
+      val leftPlan = ResolvedPlan(policy, Vector(alpha, beta), redactions)
+      val leftRes = DirectBinaryInstaller(leftClient, InstallFileSystem.nio).installPlanWithContext(
+        leftPlan,
+        ApplyRunContext(
+          policy = policy,
+          redactions = redactions,
+          eventContext = InstallerEventContext.start(recordingObserver),
+          applyParallelism = parallelism(2)
+        )
+      )
+      assert(leftRes.status == InstallerRunStatus.Failed)
+      assert(Files.readString(tempRoot.resolve("beta/bin/beta")) == "beta-ok")
+      assert(recordedFailures.size() == 1)
+      val firstFailure = recordedFailures.poll()
+      assert(firstFailure._1 == "alpha")
+      assert(!firstFailure._2.contains(secret) && !firstFailure._2.contains("\u001b"))
+      assert(firstFailure._2.contains("<redacted>"))
+      assert(!firstFailure._3.contains(secret) && !firstFailure._3.contains("\u001b") &&
+        !firstFailure._3.contains("\r"))
+      assert(firstFailure._3.contains("<redacted>"))
+
+      // 2) Throwing BinaryDownloadClient still emits redacted/scrubbed onDownloadFailed via the
+      //    serialized event sink before propagating the exception.
+      val throwClient = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          throw new IllegalStateException(s"socket blew up for $secret\u001b[31m\rnext")
+
+      val throwPlan = ResolvedPlan(policy, Vector(alpha), redactions)
+      val throwRes  =
+        DirectBinaryInstaller(throwClient, InstallFileSystem.nio).installPlanWithContext(
+          throwPlan,
+          ApplyRunContext(
+            policy = policy,
+            redactions = redactions,
+            eventContext = InstallerEventContext.start(recordingObserver),
+            applyParallelism = parallelism(2)
+          )
+        )
+      assert(throwRes.status == InstallerRunStatus.Failed)
+      assert(!throwRes.lines.mkString("\n").contains(secret))
+      assert(!throwRes.lines.mkString("\n").contains("\u001b"))
+      assert(recordedFailures.size() == 1)
+      val throwFailure = recordedFailures.poll()
+      assert(throwFailure._1 == "alpha")
+      assert(!throwFailure._2.contains(secret) && !throwFailure._2.contains("\u001b"))
+      assert(throwFailure._2.contains("<redacted>"))
+      assert(!throwFailure._3.contains(secret) && !throwFailure._3.contains("\u001b") &&
+        !throwFailure._3.contains("\r"))
+      assert(throwFailure._3.contains("<redacted>"))
+
+      // 3) A throwing observer.onDownloadFailed must not abort the run or block sibling installs.
+      val gammaDir = tempRoot.resolve("gamma")
+      val gamma    = directTool(gammaDir).copy(
+        name = toolName("gamma"),
+        download = ResolvedDownload("https://example.invalid/gamma", "gamma", None, None),
+        executables = Vector(ResolvedExecutable("bin/gamma", None))
+      )
+      val observerCalls    = java.util.concurrent.atomic.AtomicInteger(0)
+      val throwingObserver = new InstallerEventObserver:
+        override def onEvent(event: InstallerEvent): Unit = ()
+        override def onDownloadFailed(
+            tool: binstaller.config.ToolName,
+            url: String,
+            reason: String
+        ): Unit =
+          val _ = observerCalls.incrementAndGet()
+          throw new RuntimeException("observer onDownloadFailed crashed")
+
+      val siblingPlan = ResolvedPlan(policy, Vector(alpha, gamma), redactions)
+      val siblingRes  = DirectBinaryInstaller(leftClient, InstallFileSystem.nio)
+        .installPlanWithContext(
+          siblingPlan,
+          ApplyRunContext(
+            policy = policy,
+            redactions = redactions,
+            eventContext = InstallerEventContext.start(throwingObserver),
+            applyParallelism = parallelism(2)
+          )
+        )
+      assert(siblingRes.status == InstallerRunStatus.Failed)
+      assert(observerCalls.get() == 1)
+      assert(Files.readString(gammaDir.resolve("bin/gamma")) == "beta-ok")

@@ -1151,6 +1151,36 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(InstalledMetadata.readVersion(dirChecksumInstall).contains("1.0.0"))
       assert(InstalledMetadata.read(dirChecksumInstall).isEmpty)
 
+      // 4) writeToStagingDir ignores symlinked files and symlinked directories inside stagingDir
+      //    without following them outside.
+      val externalDir  = Files.createDirectories(tempRoot.resolve("external-secret-dir"))
+      val externalFile = Files.writeString(tempRoot.resolve("external-secret.txt"), "secret-file")
+      val _            = Files.writeString(externalDir.resolve("nested.txt"), "secret-dir-file")
+      val linkStage    = Files.createDirectories(tempRoot.resolve("stage-with-links"))
+      val _            = Files.createDirectories(linkStage.resolve("bin"))
+      val _            = Files.writeString(linkStage.resolve("bin/alpha"), "real-alpha")
+      val _            = Files.createSymbolicLink(linkStage.resolve("bin/link-file"), externalFile)
+      val _            = Files.createSymbolicLink(linkStage.resolve("link-dir"), externalDir)
+      val writtenLinks = InstalledMetadata.writeToStagingDir(linkStage, "1.0.0", artifactSha)
+        .getOrElse(abort("expected writeToStagingDir with internal symlinks to succeed"))
+      assert(writtenLinks.fileChecksums.map(_.relativePath) == Vector("bin/alpha"))
+
+      // 5) verifyChecksums rejects empty fileChecksums and escaping relative paths even if the
+      //    outside target exists with a matching digest.
+      assert(!InstalledMetadata.verifyChecksums(
+        linkStage,
+        InstalledMetadata("1.0.0", artifactSha, Vector.empty)
+      ))
+      val externalDigest = digest(sha256("secret-file".getBytes(StandardCharsets.UTF_8)))
+      assert(!InstalledMetadata.verifyChecksums(
+        linkStage,
+        InstalledMetadata(
+          "1.0.0",
+          artifactSha,
+          Vector(InstalledFileChecksum("../external-secret.txt", externalDigest))
+        )
+      ))
+
     test(
       "InstalledToolProbe detects newly added archive.extract.directories and missing or added createDirectories"
     ):
@@ -1267,12 +1297,10 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       var installedVer   = Option("1.0.0")
       var fileExists     = true
 
-      val probeFs = new InstallPathProbe with InstalledMetadataPort:
+      val probeFs = new StubInstallFileSystem:
         override def isRegularFile(path: Path): Boolean              = fileExists
         override def isDirectory(path: Path): Boolean                = true
-        override def isSymbolicLink(path: Path): Boolean             = false
         override def existsNonSymlink(path: Path): Boolean           = fileExists
-        override def symlinkTarget(path: Path): Option[Path]         = None
         override def readInstalledVersion(dir: Path): Option[String] =
           versionReads += 1
           installedVer
@@ -1307,3 +1335,106 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         probeFs
       ))
       assert(metadataReads == 0 && checksumChecks == 0)
+
+    test(
+      "sudo-symlink tool skips without downloading or invoking sudo when intact, and repairs missing or drifted symlinks"
+    ):
+      val tempRoot   = tempDirectory("meta-sudo-skip-drift")
+      val appsDir    = tempRoot.resolve("apps")
+      val sudoBinDir = Files.createDirectories(tempRoot.resolve("sudo-bin"))
+      val sudoLink   = sudoBinDir.resolve("alpha")
+      val installDir = appsDir.resolve("alpha")
+      val payload    = "alpha-sudo-bin".getBytes(StandardCharsets.UTF_8)
+      val payloadSha = sha256(payload)
+      val yaml       = s"""apiVersion: binstaller.io/v1alpha1
+                          |kind: BinaryDistributionProfile
+                          |metadata:
+                          |  name: sudo-skip-drift
+                          |spec:
+                          |  policy:
+                          |    appsDir: "$appsDir"
+                          |    allowSudoSymlinks: true
+                          |  vars: {}
+                          |  versions:
+                          |    alpha: "1.0.0"
+                          |  plan:
+                          |    - name: alpha
+                          |      kind: binary-tool
+                          |      spec:
+                          |        versionRef: alpha
+                          |        installDir: "$installDir"
+                          |        download:
+                          |          url: https://example.invalid/alpha
+                          |          filename: alpha
+                          |          checksum:
+                          |            algorithm: sha256
+                          |            value: $payloadSha
+                          |        executables:
+                          |          - path: bin/alpha
+                          |        symlinks:
+                          |          - path: "$sudoLink"
+                          |            target: bin/alpha
+                          |            sudo: true
+                          |""".stripMargin
+      val config      = writeConfig(tempRoot, yaml)
+      val downloads   = CountingDownloadClient(_ => Right(payload))
+      val commands    = java.util.concurrent.ConcurrentLinkedQueue[Vector[String]]()
+      val credentials = RecordingSudoCredentialProvider(Right(SudoPassword.fromString("secret")))
+      val executor    = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          val _ = commands.add(spec.argv)
+          if spec.argv == Vector("sudo", "-n", "true") then
+            Left(CommandExecutionError(spec, "password required", Some(1)))
+          else
+            val targetPath = Path.of(spec.argv(spec.argv.length - 2))
+            val linkPath   = Path.of(spec.argv.last)
+            val _          = Files.deleteIfExists(linkPath)
+            val _          = Files.createSymbolicLink(linkPath, targetPath)
+            Right(())
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(downloads, InstallFileSystem.nio, executor, credentials),
+        stateStore = ApplyStateStore.nio(tempRoot)
+      )
+
+      // 1) Initial install downloads once, prompts sudo credentials, and creates the sudo symlink.
+      val initial = service.apply(applyOptions(config))
+      assert(initial.status == InstallerRunStatus.Succeeded)
+      assert(initial.skippedTools == 0)
+      assert(downloads.downloadCount == 1)
+      assert(commands.size() == 2)
+      assert(credentials.requests.size == 1)
+      assert(Files.readSymbolicLink(sudoLink) ==
+        installDir.resolve("bin/alpha").toAbsolutePath.normalize())
+
+      // 2) Second apply skips pre-download with zero downloads, zero sudo commands, and zero prompts.
+      val commandsBeforeSkip = commands.size()
+      val promptsBeforeSkip  = credentials.requests.size
+      val skipped            = service.apply(applyOptions(config))
+      assert(skipped.status == InstallerRunStatus.Succeeded)
+      assert(skipped.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+      assert(commands.size() == commandsBeforeSkip)
+      assert(credentials.requests.size == promptsBeforeSkip)
+
+      // 3) Deleting the sudo symlink triggers reinstall and re-invokes sudo ln.
+      Files.delete(sudoLink)
+      val afterDelete = service.apply(applyOptions(config))
+      assert(afterDelete.status == InstallerRunStatus.Succeeded)
+      assert(afterDelete.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(commands.size() == commandsBeforeSkip + 2)
+      assert(Files.readSymbolicLink(sudoLink) ==
+        installDir.resolve("bin/alpha").toAbsolutePath.normalize())
+
+      // 4) Drifting the sudo symlink to a different target triggers reinstall and repairs it.
+      val driftedTarget = Files.writeString(tempRoot.resolve("other-bin"), "other")
+      Files.delete(sudoLink)
+      Files.createSymbolicLink(sudoLink, driftedTarget)
+      val afterDrift = service.apply(applyOptions(config))
+      assert(afterDrift.status == InstallerRunStatus.Succeeded)
+      assert(afterDrift.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(commands.size() == commandsBeforeSkip + 4)
+      assert(Files.readSymbolicLink(sudoLink) ==
+        installDir.resolve("bin/alpha").toAbsolutePath.normalize())

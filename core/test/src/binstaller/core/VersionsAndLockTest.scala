@@ -1148,3 +1148,163 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           msg.contains("missing lock entry for tool 'beta'")
         case _ => false)
       assert(metadataCalls == 0)
+
+    test(
+      "locked apply succeeds end-to-end, skips concrete and lock-pinned dynamic tools via metadata, repairs artifact digest drift, and enforces locked digests under --force-installed"
+    ):
+      val tempRoot   = tempDirectory("core-locked-apply-e2e")
+      val appsDir    = tempRoot.resolve("apps")
+      val alphaBytes = "alpha-locked-v1".getBytes(StandardCharsets.UTF_8)
+      val gammaBytes = "gamma-dynamic-locked-v1".getBytes(StandardCharsets.UTF_8)
+      val alphaSha   = sha256(alphaBytes)
+      val gammaSha   = sha256(gammaBytes)
+      val alphaUrl   = "https://example.invalid/alpha-1.0.0"
+      val gammaUrl   = "https://example.invalid/latest/gamma"
+      // Omit stateFile so idempotent skips are proved exclusively through InstalledMetadata.
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: locked-e2e
+                    |spec:
+                    |  policy:
+                    |    appsDir: "$appsDir"
+                    |  vars: {}
+                    |  versions:
+                    |    alpha: "1.0.0"
+                    |    gamma:
+                    |      dynamic:
+                    |        type: latest-url
+                    |        note: latest endpoint
+                    |  plan:
+                    |    - name: alpha
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: alpha
+                    |        installDir: "$appsDir/alpha"
+                    |        download:
+                    |          url: $alphaUrl
+                    |          filename: alpha
+                    |          checksum:
+                    |            algorithm: sha256
+                    |            value: $alphaSha
+                    |        executables:
+                    |          - path: bin/alpha
+                    |    - name: gamma
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: gamma
+                    |        installDir: "$appsDir/gamma"
+                    |        download:
+                    |          url: $gammaUrl
+                    |          filename: gamma
+                    |        executables:
+                    |          - path: bin/gamma
+                    |""".stripMargin
+      val config   = writeConfig(tempRoot, yaml)
+      val lockPath = tempRoot.resolve("binstaller.lock.json")
+      val metadata = RoutingBinaryMetadataClient(Map(
+        alphaUrl -> BinaryMetadata(
+          Some(alphaBytes.length.toLong),
+          UrlProvenance.direct(alphaUrl),
+          Some(digest(alphaSha))
+        ),
+        gammaUrl -> BinaryMetadata(
+          Some(gammaBytes.length.toLong),
+          UrlProvenance.direct(gammaUrl),
+          Some(digest(gammaSha))
+        )
+      ))
+
+      final case class LockedHarness(
+          service: BinaryInstallerService,
+          downloaded: java.util.concurrent.ConcurrentLinkedQueue[String]
+      )
+
+      def makeService(payloads: Map[String, Array[Byte]]): LockedHarness =
+        val downloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
+        val client     = new BytesBinaryDownloadClient:
+          protected def bytesFor(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadResult] =
+            val _ = downloaded.add(url)
+            payloads.get(url)
+              .toRight(BinaryDownloadError(url, s"unexpected URL $url"))
+              .map(bytes => BinaryDownloadResult(bytes, UrlProvenance.direct(url)))
+        val service = BinaryInstallerService.resolving(
+          FakeHttpTextClient(""),
+          DirectBinaryInstaller(client, InstallFileSystem.nio),
+          ApplyStateStore.nio(tempRoot),
+          metadata,
+          LockFileStore.nio
+        )
+        LockedHarness(service, downloaded)
+
+      val lockedOptions = applyOptions(config).copy(
+        lockPath = lockPath.toString,
+        lockedApply = LockedApplyMode.Enabled
+      )
+
+      // 0) Create the lock file via `lock`.
+      val lockHarness = makeService(Map.empty)
+      val lockRes = lockHarness.service.lock(applyOptions(config), LockOptions(lockPath.toString))
+      assert(lockRes.status == InstallerRunStatus.Succeeded)
+      assert(lockHarness.downloaded.isEmpty)
+
+      // 1) Initial `--locked` apply installs both concrete and dynamic tools and writes metadata.
+      val run1 = makeService(Map(alphaUrl -> alphaBytes, gammaUrl -> gammaBytes))
+      val res1 = run1.service.apply(lockedOptions)
+      assert(res1.status == InstallerRunStatus.Succeeded)
+      assert(res1.skippedTools == 0)
+      assert(run1.downloaded.size() == 2)
+      assert(Files.readString(appsDir.resolve("alpha/bin/alpha")) == "alpha-locked-v1")
+      assert(Files.readString(appsDir.resolve("gamma/bin/gamma")) == "gamma-dynamic-locked-v1")
+      val alphaMeta = InstalledMetadata.read(appsDir.resolve("alpha"))
+        .getOrElse(abort("expected alpha metadata"))
+      val gammaMeta = InstalledMetadata.read(appsDir.resolve("gamma"))
+        .getOrElse(abort("expected gamma metadata"))
+      assert(alphaMeta.version == "1.0.0")
+      assert(alphaMeta.artifactSha256 == digest(alphaSha))
+      assert(gammaMeta.version == "dynamic latest-url")
+      assert(gammaMeta.artifactSha256 == digest(gammaSha))
+
+      // 2) Second `--locked` apply skips both concrete and lock-pinned dynamic tools with 0 downloads.
+      val run2 = makeService(Map(alphaUrl -> alphaBytes, gammaUrl -> gammaBytes))
+      val res2 = run2.service.apply(lockedOptions)
+      assert(res2.status == InstallerRunStatus.Succeeded)
+      assert(res2.skippedTools == 2)
+      assert(run2.downloaded.isEmpty)
+
+      // 3) Rewriting gamma's on-disk artifactSha256 to a different digest forces reinstall of gamma
+      //    while alpha remains skipped.
+      val driftedArtifactSha = digest("0" * 64)
+      Files.writeString(
+        appsDir.resolve("gamma").resolve(InstalledMetadata.checksumFileName),
+        InstalledMetadata.renderChecksumFile(driftedArtifactSha, gammaMeta.fileChecksums)
+      )
+      val run3 = makeService(Map(alphaUrl -> alphaBytes, gammaUrl -> gammaBytes))
+      val res3 = run3.service.apply(lockedOptions)
+      assert(res3.status == InstallerRunStatus.Succeeded)
+      assert(res3.skippedTools == 1)
+      assert(run3.downloaded.size() == 1)
+      assert(run3.downloaded.peek() == gammaUrl)
+      assert(
+        InstalledMetadata.read(appsDir.resolve("gamma")).map(_.artifactSha256).contains(
+          digest(gammaSha)
+        )
+      )
+
+      // 4) `--locked --force-installed` reinstalls both tools and still enforces locked digests.
+      val run4 = makeService(Map(alphaUrl -> alphaBytes, gammaUrl -> gammaBytes))
+      val res4 = run4.service.apply(lockedOptions.copy(forceInstalled = ForceInstalled.Enabled))
+      assert(res4.status == InstallerRunStatus.Succeeded)
+      assert(res4.skippedTools == 0)
+      assert(run4.downloaded.size() == 2)
+
+      val tamperedGamma = "tampered-gamma-bytes!!".getBytes(StandardCharsets.UTF_8)
+      val run5          = makeService(Map(alphaUrl -> alphaBytes, gammaUrl -> tamperedGamma))
+      val res5 = run5.service.apply(lockedOptions.copy(forceInstalled = ForceInstalled.Enabled))
+      assert(res5.status == InstallerRunStatus.Failed)
+      assert(res5.lines.exists(_.contains("checksum: sha256 expected")))
+      assert(run5.downloaded.size() >= 1)
+      assert(Files.readString(appsDir.resolve("gamma/bin/gamma")) == "gamma-dynamic-locked-v1")
