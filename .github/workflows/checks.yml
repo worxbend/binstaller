@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Lint shell scripts
-        run: shellcheck scripts/install.sh .github/scripts/tag-commit.sh
+        run: shellcheck -o all scripts/install.sh .github/scripts/tag-commit.sh
 
   test:
     name: Test on ${{ matrix.os }} / JDK ${{ matrix.java }}

@@ -9,6 +9,7 @@ import binstaller.core.SudoPassword
 
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOError
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.PrintWriter
@@ -28,11 +29,10 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
     val safeOperation = RenderSafety.terminalLine(request.operation)
     Option(System.console()) match
       case None          => requestFromDevTty(safeOperation)
-      case Some(console) =>
-        err.println(s"sudo password required for $safeOperation")
-        err.flush()
-        TerminalSudoCredentialProvider.passwordFromChars(
-          Option(console.readPassword("sudo password: "))
+      case Some(console) => TerminalSudoCredentialProvider.readPasswordFromConsole(
+          safeOperation,
+          err,
+          prompt => console.readPassword("%s", prompt)
         )
 
   private def requestFromDevTty(operation: String): Either[SudoCredentialError, SudoPassword] =
@@ -49,11 +49,7 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
           try readPasswordFromDevTty(operation, input, output)
           finally output.close()
         finally input.close()
-      catch
-        case error: Exception => Left(SudoCredentialError.Unavailable(
-            "sudo credentials required, but terminal password input is unavailable " +
-              s"(${Diagnostics.describe(error)})"
-          ))
+      catch case error: Exception => TerminalSudoCredentialProvider.unavailable(error)
 
   private def readPasswordFromDevTty(
       operation: String,
@@ -90,7 +86,7 @@ private[cli] final class TerminalSudoCredentialProvider(err: PrintWriter)
   private def setDevTtyEcho(enabled: Boolean): Either[String, Unit] =
     val mode = if enabled then "echo" else "-echo"
     TerminalSudoCredentialProvider.runBoundedProcess(
-      argv = Vector("stty", mode),
+      argv = Vector(TerminalSudoCredentialProvider.resolveSttyExecutable(), mode),
       inputFile = Some(Path.of("/dev/tty")),
       timeoutMillis = TerminalSudoCredentialProvider.sttyTimeoutMillis
     )
@@ -103,8 +99,43 @@ private[cli] object TerminalSudoCredentialProvider:
   /** Bounded timeout for `stty` so a wedged PTY or SIGTTOU cannot hang prompts or JVM shutdown. */
   private[cli] val sttyTimeoutMillis: Long = 5_000L
 
-  private[cli] def minimalEnvironment(): Map[String, String] =
-    Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
+  /** Brief bounded wait after `destroyForcibly` to reap a timed-out or interrupted child. */
+  private val reapTimeoutMillis: Long = 200L
+
+  private[cli] val trustedSttyPaths: Vector[String] = Vector("/bin/stty", "/usr/bin/stty")
+
+  private[cli] def resolveSttyExecutable(
+      candidates: Vector[String] = trustedSttyPaths
+  ): String = candidates
+    .find: candidate =>
+      val path = Path.of(candidate)
+      Files.isRegularFile(path) && Files.isExecutable(path)
+    .getOrElse("stty")
+
+  private[cli] def minimalEnvironment(
+      env: Map[String, String] = sys.env
+  ): Map[String, String] =
+    val path = env.get("PATH").filter(_.trim.nonEmpty).getOrElse("/usr/bin:/bin")
+    Map("PATH" -> path)
+
+  private[cli] def readPasswordFromConsole(
+      operation: String,
+      err: PrintWriter,
+      readPassword: String => Array[Char]
+  ): Either[SudoCredentialError, SudoPassword] =
+    val safeOperation = RenderSafety.terminalLine(operation)
+    err.println(s"sudo password required for $safeOperation")
+    err.flush()
+    try passwordFromChars(Option(readPassword("sudo password: ")))
+    catch
+      case error: IOError   => unavailable(error)
+      case error: Exception => unavailable(error)
+
+  private[cli] def unavailable(error: Throwable): Either[SudoCredentialError, SudoPassword] =
+    Left(SudoCredentialError.Unavailable(
+      "sudo credentials required, but terminal password input is unavailable " +
+        s"(${Diagnostics.describe(error)})"
+    ))
 
   private[cli] def readPasswordFromStream(
       operation: String,
@@ -148,7 +179,7 @@ private[cli] object TerminalSudoCredentialProvider:
       try
         val completed = process.waitFor(timeoutMillis.max(1L), TimeUnit.MILLISECONDS)
         if !completed then
-          val _ = process.destroyForcibly()
+          terminateAndReap(process)
           Left(s"$label timed out")
         else
           process.exitValue() match
@@ -156,7 +187,7 @@ private[cli] object TerminalSudoCredentialProvider:
             case code => Left(s"$label exited with status $code")
       catch
         case _: InterruptedException =>
-          val _ = process.destroyForcibly()
+          terminateAndReap(process)
           Thread.currentThread().interrupt()
           Left(s"$label interrupted")
       finally
@@ -165,6 +196,12 @@ private[cli] object TerminalSudoCredentialProvider:
         val _ = Try(process.getErrorStream.close())
     catch
       case error: Exception => Left(s"$label failed (${Diagnostics.describe(error)})")
+
+  private def terminateAndReap(process: Process): Unit =
+    val _ = process.destroyForcibly()
+    try
+      val _ = process.waitFor(reapTimeoutMillis, TimeUnit.MILLISECONDS)
+    catch case _: InterruptedException => Thread.currentThread().interrupt()
 
   private def readPasswordBytes(
       input: InputStream,

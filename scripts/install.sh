@@ -46,6 +46,40 @@ quote_sh_single() {
   printf "'%s'" "${escaped}"
 }
 
+require_min_glibc() {
+  actual="$1"
+  required="$2"
+  v1="${actual}"
+  v2="${required}"
+  while [ -n "${v1}" ] || [ -n "${v2}" ]; do
+    p1="${v1%%.*}"
+    p2="${v2%%.*}"
+    case "${v1}" in
+      *.*) v1="${v1#*.}" ;;
+      *) v1="" ;;
+    esac
+    case "${v2}" in
+      *.*) v2="${v2#*.}" ;;
+      *) v2="" ;;
+    esac
+    p1="${p1:-0}"
+    p2="${p2:-0}"
+    while [ "${p1}" != "0" ] && [ "${p1#0}" != "${p1}" ]; do
+      p1="${p1#0}"
+    done
+    while [ "${p2}" != "0" ] && [ "${p2#0}" != "${p2}" ]; do
+      p2="${p2#0}"
+    done
+    if [ "${p1}" -gt "${p2}" ]; then
+      return 0
+    fi
+    if [ "${p1}" -lt "${p2}" ]; then
+      die "glibc ${actual} is too old; binstaller requires glibc ${required} or newer"
+    fi
+  done
+  return 0
+}
+
 nl='
 '
 case "${INSTALL_DIR}" in
@@ -87,20 +121,33 @@ target="${os}-${arch}"
 min_glibc="2.39"
 
 if [ "${os}" = "linux" ]; then
-  require ldd
-  libc_output="$(ldd --version 2>&1 || true)"
-  libc_line="$(printf '%s\n' "${libc_output}" | sed -n '1p')"
-  case "${libc_line}" in
-    *"GNU libc"* | *GLIBC*) ;;
-    *) die "unsupported C library: ${libc_line:-unknown} (binstaller requires glibc ${min_glibc} or newer)" ;;
+  glibc_version=""
+  if command -v getconf >/dev/null 2>&1; then
+    getconf_libc="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    case "${getconf_libc}" in
+      "glibc "*)
+        glibc_version="$(printf '%s\n' "${getconf_libc}" | sed -n 's/^glibc \([0-9][0-9.]*\).*/\1/p')"
+        ;;
+      *) ;;
+    esac
+  fi
+  if [ -z "${glibc_version}" ]; then
+    require ldd
+    libc_output="$(ldd --version 2>&1 || true)"
+    libc_line="$(printf '%s\n' "${libc_output}" | sed -n '1p')"
+    case "${libc_line}" in
+      *"GNU libc"* | *GLIBC*) ;;
+      *) die "unsupported C library: ${libc_line:-unknown} (binstaller requires glibc ${min_glibc} or newer)" ;;
+    esac
+    glibc_version="$(printf '%s\n' "${libc_line}" | sed -n 's/.* \([0-9][0-9.]*\)$/\1/p')"
+  fi
+  case "${glibc_version}" in
+    "" | .* | *. | *..* | *[!0-9.]*)
+      die "could not determine the glibc version (binstaller requires glibc ${min_glibc} or newer)"
+      ;;
+    *) ;;
   esac
-  glibc_version="$(printf '%s\n' "${libc_line}" | sed -n 's/.* \([0-9][0-9.]*\)$/\1/p')"
-  [ -n "${glibc_version}" ] ||
-    die "could not determine the glibc version (binstaller requires glibc ${min_glibc} or newer)"
-  sorted_versions="$(printf '%s\n%s\n' "${min_glibc}" "${glibc_version}" | sort -V)"
-  oldest="$(printf '%s\n' "${sorted_versions}" | sed -n '1p')"
-  [ "${oldest}" = "${min_glibc}" ] ||
-    die "glibc ${glibc_version} is too old; binstaller requires glibc ${min_glibc} or newer"
+  require_min_glibc "${glibc_version}" "${min_glibc}"
 fi
 
 if [ "${VERSION}" = "latest" ]; then

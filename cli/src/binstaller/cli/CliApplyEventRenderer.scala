@@ -52,7 +52,7 @@ private[cli] final class CliApplyEventRenderer(
       case DownloadProgressStatus.Started =>
         val row = downloadRow(progress, animationStep = 0)
         activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = -1))
-        display.startTool(row.toolName, activeDownloads.keysIterator.toVector, renderActiveRow)
+        display.startTool(activeRows)
       case DownloadProgressStatus.Advanced =>
         val previous    = activeDownloads.get(progress.toolName)
         val nextStep    = previous.map(_.row.animationStep + 1).getOrElse(1)
@@ -60,46 +60,33 @@ private[cli] final class CliApplyEventRenderer(
         val priorBucket = previous.map(_.lastBucket).getOrElse(-1)
         activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = priorBucket))
         display.updateTool(
-          row.toolName,
-          concurrent =>
+          shouldRender = concurrent =>
             val bucket = ProgressRowFormatter.progressBucket(row, concurrent)
             if bucket != priorBucket then
               activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = bucket))
               true
             else false
           ,
-          renderActiveRow
+          activeLines = activeRows
         )
       case DownloadProgressStatus.Finished =>
         val previous = activeDownloads.remove(progress.toolName)
         val step     = previous.map(_.row.animationStep).getOrElse(0)
         val row      = downloadRow(progress, animationStep = step)
-        display.completeTool(
-          row.toolName,
-          formatter.renderCompleted(row),
-          renderActiveRow,
-          hasRemainingActive = activeDownloads.nonEmpty
-        )
+        display.completeTool(formatter.renderCompleted(row), activeRows)
 
   private def retireFromResult(toolName: ToolName, status: ToolResultStatus): Unit = status match
     case ToolResultStatus.Failed    => retireAsFailed(toolName)
     case ToolResultStatus.Completed => retireSilently(toolName)
 
   private def retireAsFailed(toolName: ToolName): Unit = activeDownloads.remove(toolName).foreach:
-    state =>
-      display.completeTool(
-        toolName,
-        formatter.renderFailed(state.row),
-        renderActiveRow,
-        hasRemainingActive = activeDownloads.nonEmpty
-      )
+    state => display.completeTool(formatter.renderFailed(state.row), activeRows)
 
   private def retireSilently(toolName: ToolName): Unit =
-    if activeDownloads.remove(toolName).nonEmpty then
-      display.retireTool(toolName, renderActiveRow, hasRemainingActive = activeDownloads.nonEmpty)
+    if activeDownloads.remove(toolName).nonEmpty then display.retireTool(activeRows)
 
-  private def renderActiveRow(toolName: ToolName): Option[String] =
-    activeDownloads.get(toolName).map(state => formatter.renderActive(state.row))
+  private def activeRows: Vector[String] =
+    activeDownloads.valuesIterator.map(state => formatter.renderActive(state.row)).toVector
 
   private def downloadRow(
       progress: InstallerEvent.DownloadProgress,
@@ -120,120 +107,81 @@ private final case class ActiveDownloadState(row: DownloadRow, lastBucket: Int)
  * Terminal cursor state for apply progress: a single in-place line while one download runs, or a
  * bounded multi-line block redrawn under the cursor once downloads overlap.
  *
- * Finished or failed downloads are printed once permanently above the active block and removed from
- * `progressBlockTools`, bounding the live block height to the active concurrency instead of the
- * manifest size so cursor-up movement never exceeds the terminal viewport.
+ * Finished or failed downloads are printed once permanently above the active block while the caller
+ * supplies the remaining active rows in order, bounding the live block height to the active
+ * concurrency instead of the manifest size so cursor-up movement never exceeds the terminal
+ * viewport.
  */
 private[cli] final class ProgressBlockDisplay(out: PrintWriter, outputStyle: CliOutputStyle):
-  private var concurrentLineMode: Boolean          = false
-  private var progressBlockTools: Vector[ToolName] = Vector.empty
-  private var progressBlockHeight: Int             = 0
-  private var activeLinePresent: Boolean           = false
+  private var concurrentLineMode: Boolean = false
+  private var progressBlockHeight: Int    = 0
+  private var activeLinePresent: Boolean  = false
 
-  def startTool(
-      toolName: ToolName,
-      activeTools: Vector[ToolName],
-      renderRow: ToolName => Option[String]
-  ): Unit = if outputStyle.supportsAnsi then
-    if !concurrentLineMode && activeTools.size > 1 then
-      clearActiveLine()
-      concurrentLineMode = true
-      progressBlockTools = activeTools
-      redraw(renderRow)
-    else if concurrentLineMode then
-      add(toolName)
-      redraw(renderRow)
-    else renderRow(toolName).foreach(renderInPlace)
+  def startTool(activeLines: => Vector[String]): Unit =
+    if outputStyle.supportsAnsi then renderActiveLines(activeLines)
 
   def updateTool(
-      toolName: ToolName,
       shouldRender: Boolean => Boolean,
-      renderRow: ToolName => Option[String]
+      activeLines: => Vector[String]
   ): Unit = if outputStyle.supportsAnsi && shouldRender(concurrentLineMode) then
-    if concurrentLineMode then redraw(renderRow)
-    else renderRow(toolName).foreach(renderInPlace)
+    renderActiveLines(activeLines)
 
-  def completeTool(
-      toolName: ToolName,
-      terminalLine: String,
-      renderActive: ToolName => Option[String],
-      hasRemainingActive: Boolean
-  ): Unit =
+  def completeTool(terminalLine: String, activeLines: => Vector[String]): Unit =
     if !outputStyle.supportsAnsi then
       out.println(terminalLine)
       out.flush()
     else if concurrentLineMode then
-      completeInBlock(toolName, terminalLine, renderActive)
-      if !hasRemainingActive then finish()
+      val remaining = activeLines
+      renderBlock(committedLine = Some(terminalLine), activeLines = remaining)
+      if remaining.isEmpty then finish()
     else renderCompleted(terminalLine)
 
-  def retireTool(
-      toolName: ToolName,
-      renderActive: ToolName => Option[String],
-      hasRemainingActive: Boolean
-  ): Unit = if outputStyle.supportsAnsi then
+  def retireTool(activeLines: => Vector[String]): Unit = if outputStyle.supportsAnsi then
     if concurrentLineMode then
-      removeFromBlock(toolName, renderActive)
-      if !hasRemainingActive then finish()
+      val remaining = activeLines
+      renderBlock(committedLine = None, activeLines = remaining)
+      if remaining.isEmpty then finish()
     else clearActiveLine()
 
   def finish(): Unit =
     if concurrentLineMode then
-      out.flush()
+      if progressBlockHeight > 0 then
+        renderBlock(committedLine = None, activeLines = Vector.empty)
+      else out.flush()
       concurrentLineMode = false
-      progressBlockTools = Vector.empty
       progressBlockHeight = 0
       activeLinePresent = false
     else clearActiveLine()
 
-  private def add(toolName: ToolName): Unit = if !progressBlockTools.contains(toolName) then
-    progressBlockTools = progressBlockTools :+ toolName
+  private def renderActiveLines(lines: Vector[String]): Unit =
+    if !concurrentLineMode && lines.size > 1 then
+      clearActiveLine()
+      concurrentLineMode = true
+      renderBlock(committedLine = None, activeLines = lines)
+    else if concurrentLineMode then renderBlock(committedLine = None, activeLines = lines)
+    else lines.headOption.foreach(renderInPlace)
 
-  private def redraw(renderRow: ToolName => Option[String]): Unit =
-    val lines = progressBlockTools.flatMap(renderRow)
-    if progressBlockHeight > 0 then out.print(s"\u001b[${progressBlockHeight}A")
-    lines.foreach: line =>
-      printClipped(s"\r\u001b[2K$line\u001b[K\n")
-    clearVacatedRows(progressBlockHeight - lines.size)
-    out.flush()
-    progressBlockHeight = lines.size
-
-  private def completeInBlock(
-      toolName: ToolName,
-      terminalLine: String,
-      renderActive: ToolName => Option[String]
+  private def renderBlock(
+      committedLine: Option[String],
+      activeLines: Vector[String]
   ): Unit =
     val previousHeight = progressBlockHeight
-    progressBlockTools = progressBlockTools.filterNot(_ == toolName)
-    val activeLines = progressBlockTools.flatMap(renderActive)
     if previousHeight > 0 then out.print(s"\u001b[${previousHeight}A")
-    printClipped(s"\r\u001b[2K$terminalLine\u001b[K\n")
-    activeLines.foreach: line =>
-      printClipped(s"\r\u001b[2K$line\u001b[K\n")
-    clearVacatedRows(previousHeight - (1 + activeLines.size))
-    out.flush()
-    progressBlockHeight = activeLines.size
-
-  private def removeFromBlock(
-      toolName: ToolName,
-      renderActive: ToolName => Option[String]
-  ): Unit =
-    val previousHeight = progressBlockHeight
-    progressBlockTools = progressBlockTools.filterNot(_ == toolName)
-    val activeLines = progressBlockTools.flatMap(renderActive)
-    if previousHeight > 0 then out.print(s"\u001b[${previousHeight}A")
-    activeLines.foreach: line =>
-      printClipped(s"\r\u001b[2K$line\u001b[K\n")
-    clearVacatedRows(previousHeight - activeLines.size)
+    committedLine.foreach(printClearedRow)
+    activeLines.foreach(printClearedRow)
+    val written = committedLine.size + activeLines.size
+    clearVacatedRows(previousHeight - written)
     out.flush()
     progressBlockHeight = activeLines.size
 
   private def clearVacatedRows(count: Int): Unit = if count > 0 then
     var index = 0
     while index < count do
-      printClipped("\r\u001b[2K\u001b[K\n")
+      printClearedRow("")
       index += 1
     out.print(s"\u001b[${count}A")
+
+  private def printClearedRow(line: String): Unit = printClipped(s"\r\u001b[2K$line\u001b[K\n")
 
   private def renderInPlace(line: String): Unit =
     printClipped(s"\r$line\u001b[K")

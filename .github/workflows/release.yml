@@ -136,9 +136,6 @@ jobs:
           echo "🔥 Building CLI app with Mill target app.nativeImage"
           native_ref="$(./mill show app.nativeImage | sed -n 's/^"\(.*\)"$/\1/p' | tail -n 1)"
           image_path="${native_ref#ref:v0:*:}"
-          if [[ "${image_path}" == "${native_ref}" && ! -f "${image_path}" ]]; then
-            image_path="${native_ref}"
-          fi
 
           if [[ -z "${image_path}" || ! -f "${image_path}" ]]; then
             echo "❌ Native image was not produced at expected path: ${image_path}" >&2
@@ -151,19 +148,25 @@ jobs:
 
       - name: 📦 Package native CLI artifact
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          NATIVE_IMAGE_PATH: ${{ steps.native-image.outputs.path }}
         run: |
-          version="${{ steps.version.outputs.value }}"
-          target="${{ matrix.target }}"
+          version="${RELEASE_VERSION}"
+          target="${RELEASE_TARGET}"
           package_root="dist/binstaller-${version}-${target}"
           archive="binstaller-${version}-${target}.tar.gz"
 
           echo "::group::📦 Package ${archive}"
           mkdir -p "${package_root}"
-          cp "${{ steps.native-image.outputs.path }}" "${package_root}/binstaller"
+          cp "${NATIVE_IMAGE_PATH}" "${package_root}/binstaller"
           chmod +x "${package_root}/binstaller"
 
           echo "::group::🧪 Native CLI smoke test"
-          "${package_root}/binstaller" --help >/tmp/binstaller-help.txt
+          smoke_dir="${RUNNER_TEMP}/binstaller-smoke"
+          mkdir -p "${smoke_dir}"
+          "${package_root}/binstaller" --help >"${smoke_dir}/help.txt"
           echo "✅ Native CLI starts and renders help"
           reported_version="$("${package_root}/binstaller" --version)"
           if [[ "${reported_version}" != "binstaller ${version#v}" ]]; then
@@ -174,22 +177,20 @@ jobs:
           # Forced color initializes the dependency lazy vals that reach sun.misc.Unsafe. TERM is set
           # because TERM=dumb or NO_COLOR would win over FORCE_COLOR and skip that code path.
           env -u NO_COLOR TERM=xterm FORCE_COLOR=1 "${package_root}/binstaller" --help \
-            >/dev/null 2>/tmp/binstaller-help-stderr.txt
-          if [[ -s /tmp/binstaller-help-stderr.txt ]]; then
+            >/dev/null 2>"${smoke_dir}/help-stderr.txt"
+          if [[ -s "${smoke_dir}/help-stderr.txt" ]]; then
             echo "❌ Native CLI help writes to stderr:" >&2
-            cat /tmp/binstaller-help-stderr.txt >&2
+            cat "${smoke_dir}/help-stderr.txt" >&2
             exit 1
           fi
           echo "✅ Native CLI help prints no JDK warnings"
-          "${package_root}/binstaller" plan --config config.example.yaml >/tmp/binstaller-plan.txt
+          "${package_root}/binstaller" plan --config config.example.yaml >"${smoke_dir}/plan.txt"
           echo "✅ Native CLI runs plan"
-          "${package_root}/binstaller" versions --config config.example.yaml >/tmp/binstaller-versions.txt
+          "${package_root}/binstaller" versions --config config.example.yaml >"${smoke_dir}/versions.txt"
           echo "✅ Native CLI runs versions"
           # apply and lock run without the network: the only tool of a temporary manifest is skipped,
           # so nothing is downloaded, and every file stays under the runner temp directory.
           native_cli="${PWD}/${package_root}/binstaller"
-          smoke_dir="${RUNNER_TEMP}/binstaller-smoke"
-          mkdir -p "${smoke_dir}"
           cat > "${smoke_dir}/smoke.yaml" <<MANIFEST
           apiVersion: binstaller.io/v1alpha1
           kind: BinaryDistributionProfile
@@ -340,8 +341,10 @@ jobs:
 
       - name: 🧰 Add example config
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
         run: |
-          version="${{ steps.version.outputs.value }}"
+          version="${RELEASE_VERSION}"
           example="release-artifacts/config.example.${version}.yaml"
 
           echo "::group::🧰 Example config"
@@ -362,18 +365,21 @@ jobs:
 
       - name: 🔎 Verify release artifacts
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
         run: |
+          version="${RELEASE_VERSION}"
           echo "::group::🔎 Artifact inventory"
           mapfile -t archives < <(find release-artifacts -type f -name '*.tar.gz' | sort)
           printf '📦 %s\n' "${archives[@]}"
           echo "::endgroup::"
 
           if [[ "${#archives[@]}" -lt 1 ]]; then
-            echo "❌ No build artifacts found for ${{ steps.version.outputs.value }}" >&2
+            echo "❌ No build artifacts found for ${version}" >&2
             exit 1
           fi
 
-          example="release-artifacts/config.example.${{ steps.version.outputs.value }}.yaml"
+          example="release-artifacts/config.example.${version}.yaml"
           if [[ ! -f "${example}" || ! -f "${example}.sha256" ]]; then
             echo "❌ Missing example config or checksum" >&2
             exit 1
@@ -389,7 +395,7 @@ jobs:
           echo "::group::🧾 Required target check"
           expected_targets=(linux-amd64 linux-arm64 macos-amd64 macos-arm64)
           for target in "${expected_targets[@]}"; do
-            archive="release-artifacts/binstaller-${{ steps.version.outputs.value }}-${target}.tar.gz"
+            archive="release-artifacts/binstaller-${version}-${target}.tar.gz"
             checksum="${archive}.sha256"
             if [[ ! -f "${archive}" || ! -f "${checksum}" ]]; then
               echo "❌ Missing release artifact or checksum for ${target}" >&2
@@ -421,9 +427,10 @@ jobs:
       - name: 🚀 Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ steps.version.outputs.value }}
         shell: bash
         run: |
-          version="${{ steps.version.outputs.value }}"
+          version="${RELEASE_VERSION}"
           notes=$'🚀 Automated binstaller release for '"${version}"$'.\n\nInstall on Linux:\n\n```\ncurl --proto \'=https\' --tlsv1.2 -sSfL https://github.com/'"${GITHUB_REPOSITORY}"$'/releases/latest/download/install.sh | sh\n```\n\nArtifacts:\n- 🐧 Linux amd64 GraalVM native CLI\n- 🐧 Linux arm64 GraalVM native CLI\n- 🍎 macOS amd64 GraalVM native CLI\n- 🍎 macOS arm64 GraalVM native CLI\n- 🧰 Example configuration\n- 📜 install.sh\n\nEach release asset includes a SHA-256 checksum where applicable and a keyless Sigstore bundle tied to this GitHub Actions workflow identity.'
 
           if gh release view "${version}" >/dev/null 2>&1; then

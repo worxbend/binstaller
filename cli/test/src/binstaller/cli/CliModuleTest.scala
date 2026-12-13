@@ -24,6 +24,7 @@ import binstaller.core.InstallerPhase
 import binstaller.core.InstallerResult
 import binstaller.core.NewerVersionStatus
 import binstaller.core.InstallerRunStatus
+import binstaller.core.SudoCredentialError
 import binstaller.core.ToolResultStatus
 import binstaller.core.VersionSummaryRow
 import binstaller.core.VersionTransition
@@ -42,12 +43,16 @@ import utest.*
 import scala.jdk.CollectionConverters.*
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOError
+import java.io.IOException
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
@@ -519,6 +524,32 @@ object CliModuleTest extends TestSuite:
       assert(styled.contains("\u001b["))
       assert(plain.contains("1.0  beta"))
       assert(plain.linesIterator.exists(line => line.startsWith("alpha") && line.endsWith("-")))
+
+    test("styled empty versions selection colors the header row and preserves trailing lines"):
+      val emptySelection = InstallerResult(
+        Vector(
+          "binstaller versions",
+          "package  version  newer version",
+          "note: all tools skipped"
+        ),
+        InstallerRunStatus.Succeeded,
+        versionRows = Vector.empty
+      )
+      val ansiLines = CliVersionsOutput.colorLines(emptySelection, CliOutputStyle.Ansi)
+      assert(ansiLines.size == 3)
+      assert(ansiLines(0).contains("\u001b["))
+      assert(ansiLines(1).contains("\u001b["))
+      assert(ansiLines(2) == "note: all tools skipped")
+      assert(ansiLines.map(stripAnsi) == emptySelection.lines)
+
+      val stubSingleLine = InstallerResult(
+        Vector("binstaller versions placeholder for config.yaml"),
+        InstallerRunStatus.Succeeded,
+        versionRows = Vector.empty
+      )
+      val styledStub = CliVersionsOutput.colorLines(stubSingleLine, CliOutputStyle.Ansi)
+      assert(styledStub.size == 1)
+      assert(styledStub.map(stripAnsi) == stubSingleLine.lines)
 
     test("versions honours --only and reports an unknown tool"):
       // `versions` used to resolve the whole manifest and ignore the selection flags, so a caller
@@ -1325,12 +1356,49 @@ object CliModuleTest extends TestSuite:
       assert(under70.contains(fansi.Color.Cyan("50%").toString))
       assert(under70.contains(fansi.Color.Cyan("█" * 15).toString))
 
-      // 3) formatBytes across B / KiB / MiB / GiB
-      assert(ProgressRowFormatter.formatBytes(0L) == "0 B")
-      assert(ProgressRowFormatter.formatBytes(1023L) == "1023 B")
-      assert(ProgressRowFormatter.formatBytes(1024L) == "1.0 KiB")
-      assert(ProgressRowFormatter.formatBytes(1536L * 1024L) == "1.5 MiB")
-      assert(ProgressRowFormatter.formatBytes(2L * 1024L * 1024L * 1024L) == "2.0 GiB")
+      // 3) formatBytes across B / KiB / MiB / GiB, independent of JVM format Locale
+      val previousFormatLocale = Locale.getDefault(Locale.Category.FORMAT)
+      try
+        Locale.setDefault(Locale.Category.FORMAT, Locale.GERMANY)
+        assert(ProgressRowFormatter.formatBytes(0L) == "0 B")
+        assert(ProgressRowFormatter.formatBytes(1023L) == "1023 B")
+        assert(ProgressRowFormatter.formatBytes(1024L) == "1.0 KiB")
+        assert(ProgressRowFormatter.formatBytes(1536L * 1024L) == "1.5 MiB")
+        assert(ProgressRowFormatter.formatBytes(2L * 1024L * 1024L * 1024L) == "2.0 GiB")
+      finally Locale.setDefault(Locale.Category.FORMAT, previousFormatLocale)
+
+      // 3b) progressBucket clamps ratios to [0.0, 1.0] so oversized responses stop redrawing
+      def bucketRow(downloaded: Long, total: Option[Long], step: Int = 0): DownloadRow =
+        DownloadRow(
+          alpha,
+          "https://example.invalid/alpha",
+          downloadedBytes = downloaded,
+          totalBytes = total,
+          status = DownloadProgressStatus.Advanced,
+          version = Some("1.0.0"),
+          animationStep = step
+        )
+
+      assert(ProgressRowFormatter.progressBucket(bucketRow(-50L, Some(100L)), concurrent = false) ==
+        0)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(-50L, Some(100L)), concurrent = true) ==
+        0)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(47L, Some(100L)), concurrent = false) ==
+        47)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(47L, Some(100L)), concurrent = true) ==
+        40)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(100L, Some(100L)), concurrent = false) ==
+        100)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(100L, Some(100L)), concurrent = true) ==
+        100)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(500L, Some(100L)), concurrent = false) ==
+        100)
+      assert(ProgressRowFormatter.progressBucket(bucketRow(500L, Some(100L)), concurrent = true) ==
+        100)
+      assert(ProgressRowFormatter.progressBucket(
+        bucketRow(50L, None, step = 7),
+        concurrent = true
+      ) == 7)
 
       // 4) Control-character scrubbing in version and URL filename, blank version, and fallback.
       val dirtyVersion = plainFmt.renderActive(DownloadRow(
@@ -1424,9 +1492,14 @@ object CliModuleTest extends TestSuite:
         Duration.ZERO,
         Some("1.0.0")
       ))
-      // Interrupt before either finishes.
+      // Interrupt before either finishes: finish() must clear the 2 live rows and reset state.
+      val beforeInterruptPos = ansiBuffer.toString.length
       ansiRenderer.finish()
       val afterInterruptPos = ansiBuffer.toString.length
+      val interruptCleanup  = ansiBuffer.toString.substring(beforeInterruptPos, afterInterruptPos)
+      assert(interruptCleanup.startsWith("\u001b[2A"))
+      assert(interruptCleanup.endsWith("\u001b[2A"))
+      assert(interruptCleanup.contains("\r\u001b[2K\u001b[K\n"))
 
       // New single download after finish() must NOT use concurrent block cursor-up movement.
       ansiRenderer.onEvent(InstallerEvent.DownloadProgress(
@@ -1453,6 +1526,50 @@ object CliModuleTest extends TestSuite:
       val postResetPlain = stripAnsi(postResetRaw)
       assert(maxCursorUpLines(postResetRaw) == 0)
       assert(postResetPlain.contains("✅ completed gamma (3.0.0)"))
+
+      // 1b) Normal concurrent completion leaves progressBlockHeight at 0, so finish() emits nothing.
+      val normalBuffer   = StringWriter()
+      val normalRenderer =
+        CliApplyEventRenderer(PrintWriter(normalBuffer, true), CliOutputStyle.Ansi)
+      normalRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      normalRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      normalRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        100L,
+        Some(100L),
+        DownloadProgressStatus.Finished,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      normalRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        100L,
+        Some(100L),
+        DownloadProgressStatus.Finished,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      val beforeNormalFinish = normalBuffer.toString.length
+      normalRenderer.finish()
+      assert(normalBuffer.toString.substring(beforeNormalFinish).isEmpty)
 
       // 2) Concurrent overlapping downloads in CliOutputStyle.Plain emit no ANSI or CR controls.
       val plainBuffer   = StringWriter()
@@ -1540,6 +1657,76 @@ object CliModuleTest extends TestSuite:
       assert(overflowOut.toString(StandardCharsets.UTF_8).endsWith("sudo password: \n"))
 
       assert(TerminalSudoCredentialProvider.minimalEnvironment().keySet == Set("PATH"))
+      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map.empty) == Map(
+        "PATH" -> "/usr/bin:/bin"
+      ))
+      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map("PATH" -> "")) == Map(
+        "PATH" -> "/usr/bin:/bin"
+      ))
+      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map("PATH" -> "   ")) == Map(
+        "PATH" -> "/usr/bin:/bin"
+      ))
+      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map("PATH" -> "/custom/bin")) == Map(
+        "PATH" -> "/custom/bin"
+      ))
+
+      // resolveSttyExecutable selects the first executable regular file, skips directories,
+      // and falls back to bare "stty" when no trusted candidate exists.
+      val sttyRoot = tempDirectory("cli-stty-resolve")
+      val sttyDir  = Files.createDirectory(sttyRoot.resolve("dir-stty"))
+      val fakeStty = Files.writeString(sttyRoot.resolve("stty"), "#!/bin/sh\n")
+      val _        = Files.setPosixFilePermissions(
+        fakeStty,
+        PosixFilePermissions.fromString("rwxr-xr-x")
+      )
+      val nonExec = Files.writeString(sttyRoot.resolve("stty-noexec"), "not exec")
+      assert(
+        TerminalSudoCredentialProvider.resolveSttyExecutable(Vector(
+          sttyRoot.resolve("missing").toString,
+          sttyDir.toString,
+          nonExec.toString,
+          fakeStty.toString
+        )) == fakeStty.toString
+      )
+      assert(
+        TerminalSudoCredentialProvider.resolveSttyExecutable(Vector(
+          sttyRoot.resolve("missing").toString,
+          sttyDir.toString,
+          nonExec.toString
+        )) == "stty"
+      )
+
+      // readPasswordFromConsole converts IOError and Exception into Unavailable and scrubs chars.
+      val ioErrorWriter = StringWriter()
+      val ioErrorResult = TerminalSudoCredentialProvider.readPasswordFromConsole(
+        "sudo symlink",
+        PrintWriter(ioErrorWriter, true),
+        _ => throw IOError(IOException("terminal disconnected"))
+      )
+      assert(ioErrorResult match
+        case Left(SudoCredentialError.Unavailable(msg)) =>
+          msg.contains("terminal password input is unavailable") &&
+          msg.contains("terminal disconnected")
+        case _ => false)
+
+      val runtimeErrResult = TerminalSudoCredentialProvider.readPasswordFromConsole(
+        "sudo symlink",
+        PrintWriter(StringWriter(), true),
+        _ => throw IllegalStateException("console closed")
+      )
+      assert(runtimeErrResult match
+        case Left(SudoCredentialError.Unavailable(msg)) => msg.contains("console closed")
+        case _                                          => false)
+
+      val consoleChars  = "secret".toCharArray
+      val consoleResult = TerminalSudoCredentialProvider.readPasswordFromConsole(
+        "sudo symlink",
+        PrintWriter(StringWriter(), true),
+        _ => consoleChars
+      )
+      assert(consoleResult.isRight)
+      assert(consoleChars.forall(_ == '\u0000'))
+
       val timedOut = TerminalSudoCredentialProvider.runBoundedProcess(
         argv = Vector("sleep", "10"),
         inputFile = None,

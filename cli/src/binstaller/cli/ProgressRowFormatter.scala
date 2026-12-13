@@ -5,6 +5,7 @@ import binstaller.core.DownloadProgressStatus
 import binstaller.core.RenderSafety
 
 import java.net.URI
+import java.util.Locale
 
 private[cli] final case class DownloadRow(
     toolName: ToolName,
@@ -20,35 +21,27 @@ private[cli] final class ProgressRowFormatter(outputStyle: CliOutputStyle):
   private val width                     = 30
   private val indeterminateSegmentWidth = 6
 
-  def renderActive(row: DownloadRow): String =
+  def renderActive(row: DownloadRow): String = renderRow(row, "⬇ downloading", fansi.Color.Cyan)
+
+  def renderCompleted(row: DownloadRow): String = renderRow(row, "✅ completed", fansi.Color.Green)
+
+  def renderFailed(row: DownloadRow): String = renderRow(row, "❌ failed", fansi.Color.Red)
+
+  private def renderRow(row: DownloadRow, statusLabel: String, statusColor: fansi.Attrs): String =
     val label = downloadLabel(row)
     val bar   = progressBar(row)
     val bytes = ProgressRowFormatter.byteText(row.downloadedBytes, row.totalBytes)
     // Progress text is rendered in-place only for the CLI surface; URL-derived labels are scrubbed
     // before they reach the terminal row.
-    s"${outputStyle.color("⬇ downloading")(fansi.Color.Cyan)} " +
-      s"$label $bar ${outputStyle.color(bytes)(fansi.Color.Cyan)}"
-
-  def renderCompleted(row: DownloadRow): String =
-    val label = downloadLabel(row)
-    val bar   = progressBar(row)
-    val bytes = ProgressRowFormatter.byteText(row.downloadedBytes, row.totalBytes)
-    s"${outputStyle.color("✅ completed")(fansi.Color.Green)} " +
-      s"$label $bar ${outputStyle.color(bytes)(fansi.Color.Green)}"
-
-  def renderFailed(row: DownloadRow): String =
-    val label = downloadLabel(row)
-    val bar   = progressBar(row)
-    val bytes = ProgressRowFormatter.byteText(row.downloadedBytes, row.totalBytes)
-    s"${outputStyle.color("❌ failed")(fansi.Color.Red)} " +
-      s"$label $bar ${outputStyle.color(bytes)(fansi.Color.Red)}"
+    s"${outputStyle.color(statusLabel)(statusColor)} " +
+      s"$label $bar ${outputStyle.color(bytes)(statusColor)}"
 
   private def progressBar(row: DownloadRow): String = row.totalBytes.filter(_ > 0L) match
     case Some(total) => determinateProgressBar(row.downloadedBytes, total)
     case None        => indeterminateProgressBar(row.status, row.animationStep)
 
   private def determinateProgressBar(downloadedBytes: Long, total: Long): String =
-    val ratio  = (downloadedBytes.toDouble / total.toDouble).max(0.0).min(1.0)
+    val ratio  = ProgressRowFormatter.progressRatio(downloadedBytes, total)
     val filled = (ratio * width).round.toInt
     val pct    = (ratio * 100.0).round.toInt
     val empty  = width - filled
@@ -102,10 +95,13 @@ private[cli] final class ProgressRowFormatter(outputStyle: CliOutputStyle):
 
 private[cli] object ProgressRowFormatter:
 
+  def progressRatio(downloadedBytes: Long, total: Long): Double =
+    (downloadedBytes.toDouble / total.toDouble).max(0.0).min(1.0)
+
   def progressBucket(row: DownloadRow, concurrent: Boolean): Int =
     row.totalBytes.filter(_ > 0L) match
       case Some(total) =>
-        val percent = ((row.downloadedBytes.toDouble / total.toDouble) * 100.0).floor.toInt
+        val percent = (progressRatio(row.downloadedBytes, total) * 100.0).floor.toInt
         if concurrent then (percent / 10) * 10 else percent
       case None => row.animationStep
 
@@ -130,7 +126,10 @@ private[cli] object ProgressRowFormatter:
     val kib = 1024.0
     val mib = kib * 1024.0
     val gib = mib * 1024.0
-    if bytes >= gib then f"${bytes / gib}%.1f GiB"
-    else if bytes >= mib then f"${bytes / mib}%.1f MiB"
-    else if bytes >= kib then f"${bytes / kib}%.1f KiB"
+    if bytes >= gib then formatUnit(bytes / gib, "GiB")
+    else if bytes >= mib then formatUnit(bytes / mib, "MiB")
+    else if bytes >= kib then formatUnit(bytes / kib, "KiB")
     else s"$bytes B"
+
+  private def formatUnit(value: Double, unit: String): String =
+    java.lang.String.format(Locale.ROOT, "%.1f %s", java.lang.Double.valueOf(value), unit)

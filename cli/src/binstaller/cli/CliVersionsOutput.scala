@@ -14,6 +14,15 @@ import binstaller.core.VersionSummaryRow
  */
 private[cli] object CliVersionsOutput:
 
+  private val emptyHeaderLayout: VersionSummaryRow.Layout =
+    VersionSummaryRow.layoutFor(Vector(VersionSummaryRow.header))
+
+  private val plainEmptyHeaderLine: String =
+    val header = VersionSummaryRow.header
+    s"${header.packageName.padTo(emptyHeaderLayout.packageWidth, ' ')}  " +
+      s"${header.version.padTo(emptyHeaderLayout.versionWidth, ' ')}  " +
+      NewerVersionStatus.render(header.newer)
+
   def colorLines(
       result: InstallerResult,
       outputStyle: CliOutputStyle
@@ -25,9 +34,11 @@ private[cli] object CliVersionsOutput:
           val trailing = result.lines.drop(2 + result.versionRows.size)
           (boldColor(title, fansi.Color.Magenta, outputStyle) +:
             colorTable(result.versionRows, outputStyle)) ++ trailing
-        case title +: _ => boldColor(title, fansi.Color.Magenta, outputStyle) +:
-            result.lines.drop(1)
-        case empty => empty
+        case title +: headerLine +: trailing if headerLine == plainEmptyHeaderLine =>
+          val styledHeader = colorHeader(VersionSummaryRow.header, emptyHeaderLayout, outputStyle)
+          boldColor(title, fansi.Color.Magenta, outputStyle) +: styledHeader +: trailing
+        case title +: rest => boldColor(title, fansi.Color.Magenta, outputStyle) +: rest
+        case empty         => empty
 
   private def colorTable(
       rows: Vector[VersionSummaryRow],
