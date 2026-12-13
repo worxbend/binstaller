@@ -17,13 +17,43 @@ import upickle.default.write
 /** Service, lock-file, and state-file factories shared by the apply and lock test suites. */
 private[core] trait ServiceFactories extends CoreTestPrimitives:
 
+  protected val noNetworkMetadataClient: BinaryMetadataClient =
+    RoutingBinaryMetadataClient(Map.empty)
+
+  protected val noNetworkInstaller: DirectBinaryInstaller = DirectBinaryInstaller(
+    FakeBinaryDownloadClient.failure("unexpected network download in test"),
+    InstallFileSystem.nio
+  )
+
+  /**
+   * Build a resolving service with failing-fast download and metadata stubs by default so tests
+   * never wire live JDK HTTP clients unless explicitly exercising JDK HTTP transport.
+   */
+  protected def testResolvingService(
+      httpTextClient: HttpTextClient = FakeHttpTextClient(""),
+      installer: DirectBinaryInstaller = noNetworkInstaller,
+      stateStore: ApplyStateStore = ApplyStateStore.cwd,
+      metadataClient: BinaryMetadataClient = noNetworkMetadataClient,
+      lockFileStore: LockFileStore = LockFileStore.nio,
+      resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment(),
+      profileSource: ProfileSource = ProfileSource.yamlFile
+  ): BinaryInstallerService = BinaryInstallerService.resolving(
+    httpTextClient,
+    installer,
+    stateStore,
+    metadataClient,
+    lockFileStore,
+    resolutionOptions,
+    profileSource
+  )
+
   protected def statefulService(
       cwd: Path,
       downloadClient: BinaryDownloadClient
-  ): BinaryInstallerService = BinaryInstallerService.resolving(
-    FakeHttpTextClient(""),
-    DirectBinaryInstaller(downloadClient, InstallFileSystem.nio),
-    ApplyStateStore.nio(cwd)
+  ): BinaryInstallerService = testResolvingService(
+    httpTextClient = FakeHttpTextClient(""),
+    installer = DirectBinaryInstaller(downloadClient, InstallFileSystem.nio),
+    stateStore = ApplyStateStore.nio(cwd)
   )
 
   protected def lockedApplyService(

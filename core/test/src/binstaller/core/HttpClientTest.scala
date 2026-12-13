@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import ox.forkCancellable
 import ox.unsupervised
 import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 /** The JDK HTTP clients: redirect provenance, redirect refusal, body limits, and artifact files. */
 object HttpClientTest extends TestSuite with CoreTestSupport:
@@ -684,7 +685,7 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       )
       val threw = scala.util.Try(files.create()).failed.toOption
       assert(threw.exists(_.isInstanceOf[IllegalStateException]))
-      assert(Files.list(dir).iterator().asScala.isEmpty)
+      assert(Using.resource(Files.list(dir))(_.iterator().asScala.isEmpty))
 
       val before   = DownloadArtifactFiles.registeredExitDeletionCount
       val realFile = Files.createTempFile(dir, "binstaller-download-", ".artifact")

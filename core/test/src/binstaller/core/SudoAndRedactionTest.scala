@@ -30,15 +30,15 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         Vector("https://example.invalid/alpha", "https://example.invalid/beta")
       )
       val credentials = ConcurrentTrackingSudoCredentialProvider()
-      val service     = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(
+      val service     = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(
           client,
           InstallFileSystem.nio,
           PasswordPromptCommandExecutor(),
           credentials
         ),
-        ApplyStateStore.nio(tempRoot)
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
 
       val result = service.apply(applyOptions(config).copy(applyParallelism = parallelism(2)))
@@ -362,10 +362,10 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         commandExecutor,
         credentials
       )
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        installer,
-        ApplyStateStore.nio(tempRoot)
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = installer,
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
       val config   = writeConfig(tempRoot, sudoSymlinkYaml(tempRoot, installDir, stateFile))
       val observer = RecordingInstallerEventObserver()
@@ -609,3 +609,54 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       )
       assert(nonLinkRes.left.exists(_.toString.contains("not a symbolic link")))
       assert(executor2.commands.nonEmpty)
+
+    test(
+      "verifySudoSymlinkIfVisible rejects a regular file left at the sudo link path on real filesystem"
+    ):
+      val tempRoot   = tempDirectory("core-sudo-postcheck-real")
+      val installDir = Files.createDirectory(tempRoot.resolve("alpha"))
+      val binDir     = Files.createDirectory(installDir.resolve("bin"))
+      val _          = Files.writeString(binDir.resolve("alpha"), "bin")
+      val staleFile  = Files.writeString(tempRoot.resolve("sudo-link"), "regular-file")
+      val executor   = RecordingCommandExecutor()
+      val tool       = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink(staleFile.toString, "bin/alpha", SymlinkPrivilege.Sudo))
+      )
+
+      val result = createSymlinks(tool, executor)
+
+      assert(result.left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) =>
+          msg.contains("not a symbolic link after sudo ln")
+        case _ => false)
+      assert(executor.commands.size == 2)
+      assert(Files.isRegularFile(staleFile, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+      assert(Files.readString(staleFile) == "regular-file")
+
+    test("SymlinkInstaller.create short-circuits after the first symlink failure"):
+      val tempRoot   = tempDirectory("core-symlink-short-circuit")
+      val installDir = Files.createDirectory(tempRoot.resolve("alpha"))
+      val binDir     = Files.createDirectory(installDir.resolve("bin"))
+      val _          = Files.writeString(binDir.resolve("alpha"), "bin")
+      val firstLink  = tempRoot.resolve("first-sudo-link")
+      val secondLink = tempRoot.resolve("second-sudo-link")
+      val executor   = SequencedCommandExecutor(Vector(Right(()), Left("ln failed on first")))
+      val tool       = directTool(
+        installDir,
+        symlinks = Vector(
+          ResolvedSymlink(firstLink.toString, "bin/alpha", SymlinkPrivilege.Sudo),
+          ResolvedSymlink(secondLink.toString, "bin/alpha", SymlinkPrivilege.Sudo)
+        )
+      )
+
+      val result = createSymlinks(tool, executor)
+
+      assert(result.left.exists:
+        case ToolInstallError.SymlinkFailed(_, path, _, msg) =>
+          path == firstLink.toAbsolutePath.normalize().toString &&
+          msg.contains("ln failed on first")
+        case _ => false)
+      // Only `sudo -n true` and `sudo -n ln` for the first symlink ran; second was never attempted.
+      assert(executor.commands.size == 2)
+      assert(!executor.commands.exists(_.argv.contains(secondLink.toString)))

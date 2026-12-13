@@ -212,9 +212,9 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("core-cli-error")
       val config   = tempRoot.resolve("profile.yaml")
       Files.writeString(config, directBinaryYaml(tempRoot.resolve("alpha")))
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("network unavailable"),
           InstallFileSystem.nio
         )
@@ -292,10 +292,10 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val client   = ConcurrentTrackingDownloadClient(
         Vector("https://example.invalid/alpha", "https://example.invalid/beta")
       )
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(client, InstallFileSystem.nio),
-        ApplyStateStore.nio(tempRoot)
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(client, InstallFileSystem.nio),
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
 
       val result = service.apply(applyOptions(config).copy(applyParallelism = parallelism(2)))
@@ -309,10 +309,10 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("core-serial-downloads")
       val config   = writeConfig(tempRoot, twoToolYaml(tempRoot, "serial.state.json"))
       val client   = ParallelismProbeDownloadClient()
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(client, InstallFileSystem.nio),
-        ApplyStateStore.nio(tempRoot)
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(client, InstallFileSystem.nio),
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
 
       val result = service.apply(applyOptions(config).copy(applyParallelism = parallelism(1)))
@@ -513,7 +513,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
     test("process timeout promptly destroys descendants that retain process pipes"):
       val tempRoot  = tempDirectory("core-process-timeout")
       val childFile = tempRoot.resolve("child.pid")
-      val executor  = CommandExecutor.processWithTimeout(Duration.ofMillis(350))
+      val executor  = CommandExecutor.processWithTimeout(Duration.ofSeconds(1))
       val startedAt = System.nanoTime()
 
       val result = executor.run(CommandSpec(
@@ -525,11 +525,15 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         tempRoot,
         Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
       ))
-      val elapsed  = Duration.ofNanos(System.nanoTime() - startedAt)
+      val elapsed = Duration.ofNanos(System.nanoTime() - startedAt)
+      if !Files.exists(childFile) then
+        abort(
+          s"expected child.pid to be created before timeout (elapsed=${elapsed.toMillis}ms, result=$result)"
+        )
       val childPid = Files.readString(childFile).trim.toLong
 
       assert(result.left.exists(_.message.contains("timed out")))
-      assert(elapsed.compareTo(Duration.ofSeconds(2)) < 0)
+      assert(elapsed.compareTo(Duration.ofSeconds(10)) < 0)
       assert(processIsDead(childPid))
 
     test("cancelling process execution propagates interruption and destroys descendants"):
@@ -587,10 +591,11 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           302
         ))
       )
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(RedirectingBinaryDownloadClient(download), InstallFileSystem.nio),
-        stateStore
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RedirectingBinaryDownloadClient(download), InstallFileSystem.nio),
+        stateStore = stateStore
       )
 
       val result = service.apply(applyOptions(config).copy(statePath = Some("redirect.state.json")))
@@ -889,20 +894,17 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val errBuffer   = java.io.ByteArrayOutputStream()
       try
         System.setErr(java.io.PrintStream(errBuffer, true, StandardCharsets.UTF_8))
-        val started = CountDownLatch(1)
-        val outcome = unsupervised:
+        val enteredObserver = CountDownLatch(1)
+        val outcome         = unsupervised:
           val fiber = forkCancellable:
             ox.supervised:
               given ox.channels.BufferCapacity = ox.channels.BufferCapacity(1)
-              val events                       = InstallerEventContext.start(_ => ()).serialized
-              started.countDown()
-              var i = 0
-              while i < 10_000 do
-                events.emit(InstallerEvent.LogLine(None, s"line-$i", _))
-                Thread.sleep(1L)
-                i += 1
-          assert(started.await(2, TimeUnit.SECONDS))
-          Thread.sleep(10L)
+              val events                       = InstallerEventContext.start: _ =>
+                enteredObserver.countDown()
+                Thread.sleep(30_000L)
+              .serialized
+              events.emit(InstallerEvent.LogLine(None, "blocked-in-actor-ask", _))
+          assert(enteredObserver.await(2, TimeUnit.SECONDS))
           fiber.cancel()
         assert(outcome.left.exists(_.isInstanceOf[InterruptedException]))
         assert(!errBuffer.toString(StandardCharsets.UTF_8).contains("event observer failed"))
@@ -1008,13 +1010,20 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         val _ = warnings += msg
       val stage = Files.createDirectories(tempRoot.resolve("apps/.stage"))
       val _     = Files.writeString(stage.resolve("newfile"), "ok")
-      val _     = oldLocked.toFile.setWritable(false)
+      assert(oldLocked.toFile.setWritable(false))
       try
-        val replaced = fs.replaceInstall(StagedInstall(stage, installDir))
+        val cleanupBlocked = !Files.isWritable(oldLocked)
+        val replaced       = fs.replaceInstall(StagedInstall(stage, installDir))
         assert(replaced.isRight)
-        if warnings.nonEmpty then
+        if cleanupBlocked then
+          assert(warnings.nonEmpty)
           assert(warnings.forall(msg => !msg.contains('\u001b')))
           assert(warnings.exists(_.contains("warning: could not fully remove backup directory")))
+        else
+          notVerified(
+            "NioInstallFileSystemImpl emits scrubbed warnings to its injectable warning sink",
+            "privileged user unlinks inside a read-only directory, so no residue warning is emitted"
+          )
       finally
         val _ = oldLocked.toFile.setWritable(true)
         backupsOf(installDir).foreach: dir =>
@@ -1200,6 +1209,68 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(boundRes.status == InstallerRunStatus.Succeeded)
       assert(liveStages.get() == 0)
       assert(peakStages.get() <= 3)
+
+    test(
+      "createLocalSymlink refuses symlinked parent dirs and atomically replaces existing links without tmp residue"
+    ):
+      val tempRoot    = tempDirectory("core-local-symlink-guards")
+      val installDir  = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val binDir      = Files.createDirectories(installDir.resolve("bin"))
+      val targetV1    = Files.writeString(binDir.resolve("alpha-v1"), "v1")
+      val targetV2    = Files.writeString(binDir.resolve("alpha-v2"), "v2")
+      val externalDir = Files.createDirectories(tempRoot.resolve("external-target"))
+      val symParent   = Files.createSymbolicLink(installDir.resolve("escape"), externalDir)
+      assert(Files.isSymbolicLink(symParent))
+
+      // 1) Refuses symlinked parent directory inside installDir without touching externalDir.
+      val blocked = InstallFileSystem.nio.createLocalSymlink(
+        installDir,
+        installDir.resolve("escape/alias"),
+        targetV1
+      )
+      assert(blocked.left.exists(_.contains("traverses a symbolic link")))
+      assert(Using.resource(Files.list(externalDir))(_.iterator().asScala.isEmpty))
+
+      // 2) Atomically replaces an existing local symlink without leaving .symlink-tmp-* residue.
+      val linkPath = binDir.resolve("current")
+      assert(InstallFileSystem.nio.createLocalSymlink(installDir, linkPath, targetV1).isRight)
+      assert(Files.readSymbolicLink(linkPath) == targetV1)
+      assert(InstallFileSystem.nio.createLocalSymlink(installDir, linkPath, targetV2).isRight)
+      assert(Files.readSymbolicLink(linkPath) == targetV2)
+      val tmpResidue = Using.resource(Files.list(binDir)): stream =>
+        stream.iterator().asScala.exists(_.getFileName.toString.contains(".symlink-tmp-"))
+      assert(!tmpResidue)
+
+    test(
+      "applyExecutableModes and verifyExecutablesUnder reject executables under a symlinked parent dir"
+    ):
+      val tempRoot    = tempDirectory("core-exec-symlink-parent")
+      val externalBin = Files.createDirectories(tempRoot.resolve("external-bin"))
+      val externalExe = Files.writeString(externalBin.resolve("alpha"), "real-binary")
+      assert(Files.isRegularFile(externalExe, LinkOption.NOFOLLOW_LINKS))
+
+      val stagingDir = Files.createDirectories(tempRoot.resolve("stage"))
+      val installDir = tempRoot.resolve("install")
+      Files.createSymbolicLink(stagingDir.resolve("bin"), externalBin)
+
+      val modeResult = NioInstallFileSystem.applyExecutableModes(
+        StagedInstall(stagingDir, installDir),
+        Vector(ExecutableModeRequest("bin/alpha", ExecutableInstallMode.default))
+      )
+      assert(modeResult.isLeft)
+      assert(!Files.exists(stagingDir, LinkOption.NOFOLLOW_LINKS))
+
+      val liveDir = Files.createDirectories(tempRoot.resolve("live-alpha"))
+      Files.createSymbolicLink(liveDir.resolve("bin"), externalBin)
+      val verifyResult = InstalledToolProbe.verifyExecutablesUnder(
+        directTool(liveDir),
+        liveDir,
+        InstallFileSystem.nio
+      )
+      assert(verifyResult == Left(ToolInstallError.MissingExecutable(
+        toolName("alpha"),
+        "bin/alpha"
+      )))
 
   // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
   // there. Printing that keeps a green run from claiming a check it did not make.

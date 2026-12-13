@@ -196,12 +196,11 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         "https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl" ->
           Right("new".getBytes(StandardCharsets.UTF_8))
       ))
-      def serviceResolving(version: String): BinaryInstallerService =
-        BinaryInstallerService.resolving(
-          FakeHttpTextClient(version),
-          DirectBinaryInstaller(downloads, InstallFileSystem.nio),
-          ApplyStateStore.nio(tempRoot)
-        )
+      def serviceResolving(version: String): BinaryInstallerService = testResolvingService(
+        httpTextClient = FakeHttpTextClient(version),
+        installer = DirectBinaryInstaller(downloads, InstallFileSystem.nio),
+        stateStore = ApplyStateStore.nio(tempRoot)
+      )
       assert(
         serviceResolving("v1.33.0").apply(applyOptions(config)).status ==
           InstallerRunStatus.Succeeded
@@ -243,10 +242,11 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("core-state-writes")
       val config   = writeConfig(tempRoot, twoToolYaml(tempRoot, "writes.state.json"))
       val store    = RecordingApplyStateStore(ApplyStateStore.nio(tempRoot))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
-        store
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        stateStore = store
       )
 
       val result = service.apply(applyOptions(config))
@@ -273,10 +273,11 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
 
         def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
           Left(ApplyStateError.WriteFailed(path, "disk full"))
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
-        failingStore
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        stateStore = failingStore
       )
 
       val result = service.apply(applyOptions(config))
@@ -457,13 +458,13 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("core-events-success")
       val config   = writeConfig(tempRoot, directBinaryYaml(tempRoot.resolve("alpha")))
       val observer = RecordingInstallerEventObserver()
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(
           ProgressingBinaryDownloadClient("alpha-binary".getBytes(StandardCharsets.UTF_8)),
           InstallFileSystem.nio
         ),
-        ApplyStateStore.nio(tempRoot)
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
 
       val result = service.applyWithEvents(applyOptions(config), observer)
@@ -598,10 +599,11 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
     test("a throwing event observer does not fail the install it observes"):
       val tempRoot = tempDirectory("core-events-throwing-observer")
       val config   = writeConfig(tempRoot, directBinaryYaml(tempRoot.resolve("alpha")))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
-        ApplyStateStore.nio(tempRoot)
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
 
       val result = service.applyWithEvents(
@@ -1036,3 +1038,79 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       ox.supervised:
         given ox.channels.BufferCapacity = ox.channels.BufferCapacity(2)
         assert(noneCtx.serialized eq noneCtx)
+
+    test("reset-state recovers cleanly from a truncated or corrupt JSON state file"):
+      val tempRoot  = tempDirectory("core-reset-corrupt-json")
+      val stateFile = "corrupt.state.json"
+      val config    = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+      Files.writeString(tempRoot.resolve(stateFile), """{"schemaVersion": 1, "tools": [""")
+      val service = statefulService(tempRoot, RoutingBinaryDownloadClient.success)
+
+      val failedWithoutReset = service.apply(applyOptions(config))
+      assert(failedWithoutReset.status == InstallerRunStatus.Failed)
+      assert(failedWithoutReset.lines.exists(_.contains("state decode failed")))
+
+      val resetResult = service.apply(applyOptions(config).copy(resetState = ResetState.Enabled))
+      assert(resetResult.status == InstallerRunStatus.Succeeded)
+      val recovered = loadState(tempRoot, stateFile)
+      assert(recovered.profileName == "resume-profile")
+      assert(recovered.tools.map(t => t.name.value -> t.status) == Vector(
+        "alpha" -> ApplyStateToolStatus.Completed,
+        "beta"  -> ApplyStateToolStatus.Completed
+      ))
+
+    test(
+      "final state flush failure after reset-state or on-disk skips fails with redacted state write error"
+    ):
+      val tempRoot  = tempDirectory("core-flush-error")
+      val stateFile = "flush.state.json"
+      val secret    = "flush-secret-token-42"
+      val config    = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+
+      // Populate verified on-disk installs + metadata first.
+      val seedService = statefulService(tempRoot, RoutingBinaryDownloadClient.success)
+      assert(seedService.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+
+      val delegate     = ApplyStateStore.nio(tempRoot)
+      val failingStore = new ApplyStateStore:
+        def cwd: Path                                                          = delegate.cwd
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = delegate.load(path)
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          Left(ApplyStateError.WriteFailed(path, s"disk full for $secret"))
+
+      val options = ResolutionOptions(
+        Map("API_TOKEN" -> secret),
+        HostPlatform("linux", "amd64")
+      )
+      val failingService = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("already installed tools must skip"),
+          InstallFileSystem.nio
+        ),
+        stateStore = failingStore,
+        resolutionOptions = options
+      )
+
+      // 1) --reset-state skips all tools on disk, then hits flushIfDirty() and fails redacted.
+      val resetFlushResult = failingService.apply(
+        applyOptions(config).copy(resetState = ResetState.Enabled)
+      )
+      assert(resetFlushResult.status == InstallerRunStatus.Failed)
+      assert(resetFlushResult.skippedTools == 2)
+      assert(resetFlushResult.lines.exists(line =>
+        line.startsWith("state write failed:") &&
+          line.contains("<redacted>") &&
+          !line.contains(secret)
+      ))
+
+      // 2) Missing state file + on-disk skips also marks stateDirty and surfaces redacted flushError.
+      Files.deleteIfExists(tempRoot.resolve(stateFile))
+      val skipFlushResult = failingService.apply(applyOptions(config))
+      assert(skipFlushResult.status == InstallerRunStatus.Failed)
+      assert(skipFlushResult.skippedTools == 2)
+      assert(skipFlushResult.lines.exists(line =>
+        line.startsWith("state write failed:") &&
+          line.contains("<redacted>") &&
+          !line.contains(secret)
+      ))

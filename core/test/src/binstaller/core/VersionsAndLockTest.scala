@@ -16,9 +16,9 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
 
   val tests: Tests = Tests:
     test("versions output includes package version summary table"):
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        testResolutionOptions
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        resolutionOptions = testResolutionOptions
       )
       val result = service.versions(applyOptions(exampleConfigPath))
 
@@ -50,8 +50,8 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
     test("versions output reports newer GitHub release for pinned downloads"):
       val tempRoot = tempDirectory("core-github-latest")
       val config   = writeConfig(tempRoot, githubReleaseYaml(tempRoot, "0.40.0"))
-      val service  = BinaryInstallerService.resolving(
-        RoutingHttpTextClient(Map(
+      val service  = testResolvingService(
+        httpTextClient = RoutingHttpTextClient(Map(
           "https://api.github.com/repos/jj-vcs/jj/releases/latest" -> Right(HttpTextResponse(
             """{"tag_name":"v0.41.0"}""",
             UrlProvenance.direct("https://api.github.com/repos/jj-vcs/jj/releases/latest")
@@ -119,8 +119,8 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
     test("versions output flags unavailable GitHub release metadata without failing"):
       val tempRoot = tempDirectory("core-github-unavailable")
       val config   = writeConfig(tempRoot, githubReleaseYaml(tempRoot, "0.40.0"))
-      val service  = BinaryInstallerService.resolving(
-        RoutingHttpTextClient(Map(
+      val service  = testResolvingService(
+        httpTextClient = RoutingHttpTextClient(Map(
           "https://api.github.com/repos/jj-vcs/jj/releases/latest" ->
             Left(HttpTextError(
               "https://api.github.com/repos/jj-vcs/jj/releases/latest",
@@ -352,8 +352,8 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val tempRoot        = tempDirectory("core-checksum-ambiguous")
       val checksumFileUrl = "https://example.invalid/releases/1.0.0/SHA256SUMS"
       val config          = writeConfig(tempRoot, checksumDiscoveryYaml(tempRoot, checksumFileUrl))
-      val service         = BinaryInstallerService.resolving(
-        RoutingHttpTextClient(Map(
+      val service         = testResolvingService(
+        httpTextClient = RoutingHttpTextClient(Map(
           checksumFileUrl -> Right(HttpTextResponse(
             s"${"a" * 64}  linux/alpha-1.0.0.tar.gz\n${"b" * 64}  darwin/alpha-1.0.0.tar.gz\n",
             UrlProvenance.direct(checksumFileUrl)
@@ -375,8 +375,8 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val tempRoot        = tempDirectory("core-checksum-missing-file")
       val checksumFileUrl = "https://example.invalid/releases/1.0.0/SHA256SUMS"
       val config          = writeConfig(tempRoot, checksumDiscoveryYaml(tempRoot, checksumFileUrl))
-      val service         = BinaryInstallerService.resolving(
-        RoutingHttpTextClient(Map(
+      val service         = testResolvingService(
+        httpTextClient = RoutingHttpTextClient(Map(
           checksumFileUrl -> Left(HttpTextError(checksumFileUrl, "HTTP 404"))
         ))
       )
@@ -394,21 +394,21 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val existingFile    = tempRoot.resolve("apps/alpha/bin/alpha")
       Files.createDirectories(existingFile.getParent)
       Files.writeString(existingFile, "existing")
-      val service = BinaryInstallerService.resolving(
-        RoutingHttpTextClient(Map(
+      val service = testResolvingService(
+        httpTextClient = RoutingHttpTextClient(Map(
           checksumFileUrl -> Right(HttpTextResponse(
             s"${"0" * 64}  alpha-1.0.0.tar.gz\n",
             UrlProvenance.direct(checksumFileUrl)
           ))
         )),
-        DirectBinaryInstaller(
+        installer = DirectBinaryInstaller(
           RoutingBinaryDownloadClient(Map(
             "https://example.invalid/releases/1.0.0/alpha-1.0.0.tar.gz" ->
               Right("replacement".getBytes(StandardCharsets.UTF_8))
           )),
           InstallFileSystem.nio
         ),
-        ApplyStateStore.nio(tempRoot)
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
 
       val result = service.apply(applyOptions(config))

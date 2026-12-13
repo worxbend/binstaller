@@ -1039,3 +1039,114 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         )
       )
       assert(InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
+
+    test(
+      "tampering or deleting a non-executable archive file triggers reinstall and restores content"
+    ):
+      val tempRoot = tempDirectory("meta-archive-nonexec-tamper")
+      val archive  = tarGzArchive(Vector(
+        "pkg/alpha"     -> "alpha-exec",
+        "pkg/share/doc" -> "original-doc"
+      ))
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: archive-tamper
+                    |spec:
+                    |  policy:
+                    |    appsDir: "$tempRoot/apps"
+                    |  vars: {}
+                    |  versions:
+                    |    alpha: "1.0.0"
+                    |  plan:
+                    |    - name: alpha
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: alpha
+                    |        installDir: "$tempRoot/apps/alpha"
+                    |        download:
+                    |          url: https://example.invalid/alpha-1.0.0.tar.gz
+                    |          filename: alpha-1.0.0.tar.gz
+                    |          archive:
+                    |            type: tar.gz
+                    |            extract:
+                    |              files:
+                    |                - from: pkg/alpha
+                    |                  to: bin/alpha
+                    |              directories:
+                    |                - from: pkg/share
+                    |                  to: share
+                    |        executables:
+                    |          - path: bin/alpha
+                    |""".stripMargin
+      val config    = writeConfig(tempRoot, yaml)
+      val downloads = CountingDownloadClient(_ => Right(archive))
+      val service   = statefulService(tempRoot, downloads)
+      val docFile   = tempRoot.resolve("apps/alpha/share/doc")
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      assert(Files.readString(docFile) == "original-doc")
+
+      // Unchanged archive install skips without downloading again.
+      val skipped = service.apply(applyOptions(config))
+      assert(skipped.status == InstallerRunStatus.Succeeded)
+      assert(skipped.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      // 1) Tampering with the non-executable file triggers reinstall and restores it.
+      Files.writeString(docFile, "tampered-doc")
+      val afterTamper = service.apply(applyOptions(config))
+      assert(afterTamper.status == InstallerRunStatus.Succeeded)
+      assert(afterTamper.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.readString(docFile) == "original-doc")
+
+      // 2) Deleting the non-executable file triggers reinstall and restores it.
+      Files.delete(docFile)
+      val afterDelete = service.apply(applyOptions(config))
+      assert(afterDelete.status == InstallerRunStatus.Succeeded)
+      assert(afterDelete.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(Files.readString(docFile) == "original-doc")
+
+    test(
+      "InstalledMetadata rejects symlinked stagingDir, invalid versions, and directories at metadata paths"
+    ):
+      val tempRoot    = tempDirectory("meta-dir-and-staging-guards")
+      val realStage   = Files.createDirectories(tempRoot.resolve("real-stage"))
+      val binDir      = Files.createDirectories(realStage.resolve("bin"))
+      val _           = Files.writeString(binDir.resolve("alpha"), "bin")
+      val symStage    = Files.createSymbolicLink(tempRoot.resolve("sym-stage"), realStage)
+      val artifactSha = Sha256Digest.trusted("d" * 64)
+
+      // 1) writeToStagingDir rejects symlinked stagingDir.
+      val symStageRes = InstalledMetadata.writeToStagingDir(symStage, "1.0.0", artifactSha)
+      assert(symStageRes.left.exists(_.contains("non-symlink directory")))
+
+      // 2) writeToStagingDir rejects invalid versions (blank, newline, NUL).
+      Vector("", "   ", "1.0.0\n2.0.0", "1.0.0\u0000").foreach: badVersion =>
+        val invalidRes = InstalledMetadata.writeToStagingDir(realStage, badVersion, artifactSha)
+        assert(invalidRes.left.exists(_.contains("invalid version value")))
+
+      // 3) read and readVersion reject directories placed at .binstaller-version / .binstaller-checksum.
+      val dirVersionInstall = Files.createDirectories(tempRoot.resolve("dir-version"))
+      Files.createDirectory(dirVersionInstall.resolve(InstalledMetadata.versionFileName))
+      Files.writeString(
+        dirVersionInstall.resolve(InstalledMetadata.checksumFileName),
+        InstalledMetadata.renderChecksumFile(
+          artifactSha,
+          Vector(InstalledFileChecksum("bin/alpha", artifactSha))
+        )
+      )
+      assert(InstalledMetadata.readVersion(dirVersionInstall).isEmpty)
+      assert(InstalledMetadata.read(dirVersionInstall).isEmpty)
+
+      val dirChecksumInstall = Files.createDirectories(tempRoot.resolve("dir-checksum"))
+      Files.writeString(
+        dirChecksumInstall.resolve(InstalledMetadata.versionFileName),
+        InstalledMetadata.renderVersionFile("1.0.0")
+      )
+      Files.createDirectory(dirChecksumInstall.resolve(InstalledMetadata.checksumFileName))
+      assert(InstalledMetadata.readVersion(dirChecksumInstall).contains("1.0.0"))
+      assert(InstalledMetadata.read(dirChecksumInstall).isEmpty)

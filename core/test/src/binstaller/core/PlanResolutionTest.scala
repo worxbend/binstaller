@@ -17,9 +17,9 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
   private def selectionService(
       yaml: String,
       responses: Map[String, Either[HttpTextError, HttpTextResponse]]
-  ): BinaryInstallerService = BinaryInstallerService.resolving(
-    RoutingHttpTextClient(responses),
-    DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+  ): BinaryInstallerService = testResolvingService(
+    httpTextClient = RoutingHttpTextClient(responses),
+    installer = DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
     resolutionOptions = testResolutionOptions,
     profileSource = ProfileSource.yamlText(yaml)
   )
@@ -344,9 +344,10 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
     test("a plan renders from an in-memory manifest, without touching the filesystem"):
       // The manifest source is a boundary like every other. A configPath that does not exist
       // proves the use case never reaches the disk to find one.
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient(""),
-        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
         resolutionOptions = testResolutionOptions,
         profileSource = ProfileSource.yamlText(shellSyntaxYaml)
       )
@@ -478,9 +479,10 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
     test("a deselected tool with a resolver version is compared without a request"):
       val tempRoot = tempDirectory("core-only-resolver-install-dir")
       val client   = RecordingHttpTextClient()
-      val service  = BinaryInstallerService.resolving(
-        client,
-        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+      val service  = testResolvingService(
+        httpTextClient = client,
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
         resolutionOptions = testResolutionOptions,
         profileSource =
           ProfileSource.yamlText(lockYaml(tempRoot).replace("/apps/beta\"", "/apps/alpha\""))
@@ -577,7 +579,7 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
     test("plan renders strict policy failures with typed suggestions"):
       val tempRoot = tempDirectory("core-strict-policy-output")
       val config   = writeConfig(tempRoot, strictPolicyYaml())
-      val service  = BinaryInstallerService.resolving(FakeHttpTextClient(""))
+      val service  = testResolvingService(httpTextClient = FakeHttpTextClient(""))
 
       val planResult = service.plan(InstallerOptions(
         configPath = config.toString,

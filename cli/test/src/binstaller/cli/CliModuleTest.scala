@@ -9,6 +9,8 @@ import binstaller.core.BinaryDownloadClient
 import binstaller.core.BinaryDownloadError
 import binstaller.core.BinaryDownloadProgress
 import binstaller.core.BinaryDownloadProgressObserver
+import binstaller.core.BinaryMetadataClient
+import binstaller.core.BinaryMetadataError
 import binstaller.core.DirectBinaryInstaller
 import binstaller.core.DownloadProgressStatus
 import binstaller.core.ForceInstalled
@@ -29,6 +31,7 @@ import binstaller.core.ToolResultStatus
 import binstaller.core.VersionSummaryRow
 import binstaller.core.VersionTransition
 import binstaller.core.VersionTransitionOutcome
+import binstaller.core.LockFileStore
 import binstaller.core.LockedApplyMode
 import binstaller.core.LockOptions
 import binstaller.core.ResetState
@@ -40,7 +43,6 @@ import binstaller.core.UrlRedirectHop
 import picocli.CommandLine
 import utest.*
 
-import scala.jdk.CollectionConverters.*
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOError
@@ -48,8 +50,12 @@ import java.io.IOException
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
 import java.util.Locale
@@ -70,14 +76,32 @@ object CliModuleTest extends TestSuite:
     val _         = createdTempDirectories.add(directory)
     directory
 
-  override def utestAfterAll(): Unit =
-    createdTempDirectories.forEach(deleteRecursively)
-    createdTempDirectories.clear()
+  private lazy val cliArtifactsDir: Path = tempDirectory("cli-artifacts")
 
-  private def deleteRecursively(path: java.nio.file.Path): Unit = if Files.exists(path) then
-    scala.util.Using.resource(Files.walk(path)): stream =>
-      stream.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach: child =>
-        val _ = scala.util.Try(Files.deleteIfExists(child))
+  private[cli] def createTrackedArtifactFile(): Path =
+    Files.createTempFile(cliArtifactsDir, "binstaller-cli-download-", ".artifact")
+
+  override def utestAfterAll(): Unit =
+    Iterator.continually(createdTempDirectories.poll()).takeWhile(_ != null).foreach(
+      deleteRecursively
+    )
+
+  private def deleteRecursively(path: java.nio.file.Path): Unit =
+    if Files.exists(path, LinkOption.NOFOLLOW_LINKS) then
+      val visitor = new SimpleFileVisitor[Path]:
+        override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
+          val _ = scala.util.Try(Files.deleteIfExists(file))
+          FileVisitResult.CONTINUE
+
+        override def visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+          val _ = scala.util.Try(Files.deleteIfExists(file))
+          FileVisitResult.CONTINUE
+
+        override def postVisitDirectory(dir: Path, exc: IOException): FileVisitResult =
+          val _ = scala.util.Try(Files.deleteIfExists(dir))
+          FileVisitResult.CONTINUE
+
+      val _ = scala.util.Try(Files.walkFileTree(path, visitor))
 
   val tests: Tests = Tests:
     test("terminal password conversion copies and clears the mutable input buffer"):
@@ -464,8 +488,8 @@ object CliModuleTest extends TestSuite:
       assert(result.out.linesIterator.count(_.contains("sudo ln -sfn")) == 5)
 
     test("versions output shows package summary without URL provenance"):
-      val service = BinaryInstallerService.resolving(
-        RedirectingHttpTextClient(
+      val service = testResolvingService(
+        httpTextClient = RedirectingHttpTextClient(
           "v1.34.0",
           UrlProvenance(
             "https://dl.k8s.io/release/stable.txt",
@@ -477,7 +501,7 @@ object CliModuleTest extends TestSuite:
             ))
           )
         ),
-        exampleResolutionOptions
+        resolutionOptions = exampleResolutionOptions
       )
 
       val result = runCli(Vector("versions", "--config", configExamplePath.toString), service)
@@ -554,9 +578,9 @@ object CliModuleTest extends TestSuite:
     test("versions honours --only and reports an unknown tool"):
       // `versions` used to resolve the whole manifest and ignore the selection flags, so a caller
       // passing --only got every tool anyway, with no indication the flag had been dropped.
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        exampleResolutionOptions
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        resolutionOptions = exampleResolutionOptions
       )
 
       val selected = runCli(
@@ -647,9 +671,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-progress")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ProgressBinaryDownloadClient("alpha-binary".getBytes),
           InstallFileSystem.nio
         )
@@ -691,9 +715,9 @@ object CliModuleTest extends TestSuite:
           downloadUrl = "https://example.invalid/yazi.zip"
         )
       )
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ProgressBinaryDownloadClient("yazi-binary!".getBytes),
           InstallFileSystem.nio
         )
@@ -718,9 +742,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-progress-plain")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ProgressBinaryDownloadClient("alpha-binary".getBytes),
           InstallFileSystem.nio
         )
@@ -747,9 +771,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-indeterminate-progress")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           IndeterminateProgressBinaryDownloadClient("alpha-binary".getBytes),
           InstallFileSystem.nio
         )
@@ -777,9 +801,9 @@ object CliModuleTest extends TestSuite:
         "https://example.invalid/alpha-1.0.0" -> "alpha-v1-bin".getBytes,
         "https://example.invalid/alpha-2.0.0" -> "alpha-v2-bin".getBytes
       ))
-      val service = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(downloads, InstallFileSystem.nio)
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(downloads, InstallFileSystem.nio)
       )
 
       val configV1 = writeConfig(
@@ -915,9 +939,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-progress-no-wrap")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ProgressBinaryDownloadClient("alpha-binary".getBytes),
           InstallFileSystem.nio
         )
@@ -971,9 +995,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-result-colour")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, progressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ProgressBinaryDownloadClient("alpha-binary".getBytes),
           InstallFileSystem.nio
         )
@@ -990,9 +1014,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-parallel-progress")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, parallelProgressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ConcurrentProgressBinaryDownloadClient(Map(
             "https://example.invalid/alpha" -> "alpha-binary".getBytes,
             "https://example.invalid/beta"  -> "beta-binary".getBytes
@@ -1028,9 +1052,9 @@ object CliModuleTest extends TestSuite:
       val tempRoot = tempDirectory("cli-parallel-progress-no-wrap")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, parallelProgressYaml(appsDir))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           ConcurrentProgressBinaryDownloadClient(Map(
             "https://example.invalid/alpha" -> "alpha-binary".getBytes,
             "https://example.invalid/beta"  -> "beta-binary".getBytes
@@ -1105,9 +1129,9 @@ object CliModuleTest extends TestSuite:
         multiToolProgressYaml(appsDir, Vector("alpha", "beta", "gamma"), continueOnError = true)
       )
 
-      val seqService = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val seqService = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           MidFailureDownloadClient(
             failingUrls = Set("https://example.invalid/alpha"),
             payloads = Map(
@@ -1138,9 +1162,9 @@ object CliModuleTest extends TestSuite:
         tempRoot,
         multiToolProgressYaml(parAppsDir, Vector("alpha", "beta", "gamma"), continueOnError = true)
       )
-      val parService = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val parService = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           MidFailureDownloadClient(
             failingUrls = Set("https://example.invalid/alpha"),
             payloads = Map(
@@ -1170,9 +1194,9 @@ object CliModuleTest extends TestSuite:
       val appsDir  = tempRoot.resolve("apps")
       val tools    = Vector("alpha", "beta", "gamma", "delta")
       val config   = writeConfig(tempRoot, multiToolProgressYaml(appsDir, tools))
-      val service  = BinaryInstallerService.resolving(
-        FakeHttpTextClient("v1.34.0"),
-        DirectBinaryInstaller(
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
           WaveConcurrentDownloadClient(
             tools.map(name => s"https://example.invalid/$name" -> s"$name-binary".getBytes).toMap,
             firstWaveSize = 2
@@ -1246,6 +1270,260 @@ object CliModuleTest extends TestSuite:
       val plain = stripAnsi(raw)
       assert(plain.contains("❌ failed alpha (1.0.0)"))
       assert(!raw.contains("\u001b[2A"))
+
+    test(
+      "CliApplyEventRenderer erases vacated rows on silent retirement in concurrent block mode and exits block mode cleanly"
+    ):
+      val buffer   = StringWriter()
+      val renderer = CliApplyEventRenderer(PrintWriter(buffer, true), CliOutputStyle.Ansi)
+      val alpha    = ToolName.trusted("alpha")
+      val beta     = ToolName.trusted("beta")
+      val gamma    = ToolName.trusted("gamma")
+
+      renderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      renderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+
+      // Silently retire alpha while beta remains active: block shrinks from 2 rows to 1 and erases
+      // the vacated second row with cursor-up adjustment.
+      val beforeFirstRetire = buffer.toString.length
+      renderer.onEvent(InstallerEvent.ToolSkipped(alpha, "already installed", None, Duration.ZERO))
+      val firstRetireDelta = buffer.toString.substring(beforeFirstRetire)
+      assert(firstRetireDelta.contains("\u001b[2A"))
+      assert(stripAnsi(firstRetireDelta).contains("beta"))
+      assert(!stripAnsi(firstRetireDelta).contains("alpha"))
+      assert(firstRetireDelta.contains("\u001b[?7l\r\u001b[2K\u001b[K\n\u001b[?7h\u001b[1A"))
+
+      // Silently retire the last active tool via post-download phase: erases final row and exits
+      // concurrent block mode.
+      val beforeSecondRetire = buffer.toString.length
+      renderer.onEvent(InstallerEvent.ToolPhaseChanged(
+        beta,
+        InstallerPhase.VerifyingChecksum,
+        Duration.ZERO
+      ))
+      val secondRetireDelta = buffer.toString.substring(beforeSecondRetire)
+      assert(secondRetireDelta.contains("\u001b[1A"))
+      assert(secondRetireDelta.contains("\u001b[?7l\r\u001b[2K\u001b[K\n\u001b[?7h\u001b[1A"))
+
+      // A subsequent single download renders in single-line in-place mode (no block clear / newline).
+      val beforeGamma = buffer.toString.length
+      renderer.onEvent(InstallerEvent.DownloadProgress(
+        gamma,
+        "https://example.invalid/gamma",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      val gammaDelta = buffer.toString.substring(beforeGamma)
+      assert(stripAnsi(gammaDelta).contains("gamma"))
+      assert(!gammaDelta.contains("\u001b[2K"))
+      assert(!gammaDelta.contains("\n"))
+      renderer.finish()
+
+    test(
+      "ProgressRowFormatter.progressBucket and CliApplyEventRenderer suppress duplicate-bucket Advanced redraws"
+    ):
+      def row(downloaded: Long, total: Option[Long], step: Int = 3): DownloadRow = DownloadRow(
+        ToolName.trusted("alpha"),
+        "https://example.invalid/alpha",
+        downloadedBytes = downloaded,
+        totalBytes = total,
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0"),
+        animationStep = step
+      )
+
+      // 1% buckets in single-line mode.
+      assert(ProgressRowFormatter.progressBucket(row(0L, Some(1000L)), concurrent = false) == 0)
+      assert(ProgressRowFormatter.progressBucket(row(9L, Some(1000L)), concurrent = false) == 0)
+      assert(ProgressRowFormatter.progressBucket(row(10L, Some(1000L)), concurrent = false) == 1)
+      assert(ProgressRowFormatter.progressBucket(row(19L, Some(1000L)), concurrent = false) == 1)
+      assert(ProgressRowFormatter.progressBucket(row(20L, Some(1000L)), concurrent = false) == 2)
+      assert(
+        ProgressRowFormatter.progressBucket(row(1000L, Some(1000L)), concurrent = false) == 100
+      )
+
+      // 10% buckets in concurrent mode.
+      assert(ProgressRowFormatter.progressBucket(row(0L, Some(1000L)), concurrent = true) == 0)
+      assert(ProgressRowFormatter.progressBucket(row(99L, Some(1000L)), concurrent = true) == 0)
+      assert(ProgressRowFormatter.progressBucket(row(100L, Some(1000L)), concurrent = true) == 10)
+      assert(ProgressRowFormatter.progressBucket(row(199L, Some(1000L)), concurrent = true) == 10)
+      assert(ProgressRowFormatter.progressBucket(row(200L, Some(1000L)), concurrent = true) == 20)
+      assert(ProgressRowFormatter.progressBucket(row(1000L, Some(1000L)), concurrent = true) == 100)
+
+      // Indeterminate / zero-total falls back to animationStep in both modes.
+      assert(ProgressRowFormatter.progressBucket(row(50L, None, step = 7), concurrent = false) == 7)
+      assert(ProgressRowFormatter.progressBucket(row(50L, None, step = 7), concurrent = true) == 7)
+      assert(
+        ProgressRowFormatter.progressBucket(row(50L, Some(0L), step = 4), concurrent = true) == 4
+      )
+
+      // Single-line renderer throttles duplicate 1%-bucket Advanced updates.
+      val singleBuf      = StringWriter()
+      val singleRenderer = CliApplyEventRenderer(PrintWriter(singleBuf, true), CliOutputStyle.Ansi)
+      val alpha          = ToolName.trusted("alpha")
+      val beta           = ToolName.trusted("beta")
+      singleRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(1000L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      singleRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        10L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      val afterOnePercent = singleBuf.toString.length
+      singleRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        15L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      assert(singleBuf.toString.length == afterOnePercent)
+      singleRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        20L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      assert(singleBuf.toString.length > afterOnePercent)
+      singleRenderer.finish()
+
+      // Concurrent renderer throttles duplicate 10%-bucket Advanced updates.
+      val concBuf      = StringWriter()
+      val concRenderer = CliApplyEventRenderer(PrintWriter(concBuf, true), CliOutputStyle.Ansi)
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(1000L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(1000L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        100L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      val afterTenPercent = concBuf.toString.length
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        150L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        199L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      assert(concBuf.toString.length == afterTenPercent)
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        200L,
+        Some(1000L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      assert(concBuf.toString.length > afterTenPercent)
+      concRenderer.finish()
+
+    test(
+      "CliApplyEventRenderer.onDownloadFailed prints failure in Plain mode and ignores inactive tools"
+    ):
+      val plainBuf      = StringWriter()
+      val plainRenderer = CliApplyEventRenderer(PrintWriter(plainBuf, true), CliOutputStyle.Plain)
+      val alpha         = ToolName.trusted("alpha")
+      val unknown       = ToolName.trusted("unknown")
+
+      // Inactive tool before any start is a no-op.
+      plainRenderer.onDownloadFailed(unknown, "https://example.invalid/unknown", "timeout")
+      assert(plainBuf.toString.isEmpty)
+
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.2.3")
+      ))
+      assert(plainBuf.toString.isEmpty)
+
+      plainRenderer.onDownloadFailed(alpha, "https://example.invalid/alpha", "connection reset")
+      val afterFail = plainBuf.toString
+      assert(afterFail.contains("failed alpha (1.2.3)"))
+      assert(!afterFail.contains("\u001b["))
+
+      // Repeated failure for already-retired tool and unknown tool are no-ops.
+      plainRenderer.onDownloadFailed(alpha, "https://example.invalid/alpha", "duplicate")
+      plainRenderer.onDownloadFailed(unknown, "https://example.invalid/unknown", "missing")
+      assert(plainBuf.toString == afterFail)
+      plainRenderer.finish()
+
+      // ANSI mode also ignores onDownloadFailed for an inactive tool.
+      val ansiBuf      = StringWriter()
+      val ansiRenderer = CliApplyEventRenderer(PrintWriter(ansiBuf, true), CliOutputStyle.Ansi)
+      ansiRenderer.onDownloadFailed(unknown, "https://example.invalid/unknown", "missing")
+      assert(ansiBuf.toString.isEmpty)
+      ansiRenderer.finish()
 
     test(
       "ProgressRowFormatter uses unified rounded percentage thresholds for bar and percent color"
@@ -1893,17 +2171,40 @@ object CliModuleTest extends TestSuite:
   private val exampleResolutionOptions: ResolutionOptions =
     ResolutionOptions.fromEnvironment().copy(hostPlatform = HostPlatform("linux", "amd64"))
 
-  private val resolvingService: BinaryInstallerService = BinaryInstallerService.resolving(
-    FakeHttpTextClient("v1.34.0"),
-    DirectBinaryInstaller.default,
+  private val noNetworkMetadataClient: BinaryMetadataClient = url =>
+    Left(BinaryMetadataError(url, s"unexpected metadata request in CLI test: $url"))
+
+  private val noNetworkDownloadClient: BinaryDownloadClient = (url, _) =>
+    Left(BinaryDownloadError(url, s"unexpected download request in CLI test: $url"))
+
+  private val noNetworkInstaller: DirectBinaryInstaller =
+    DirectBinaryInstaller(noNetworkDownloadClient, InstallFileSystem.nio)
+
+  private def testResolvingService(
+      httpTextClient: HttpTextClient,
+      installer: DirectBinaryInstaller = noNetworkInstaller,
+      stateStore: ApplyStateStore = ApplyStateStore.cwd,
+      metadataClient: BinaryMetadataClient = noNetworkMetadataClient,
+      lockFileStore: LockFileStore = LockFileStore.nio,
+      resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment()
+  ): BinaryInstallerService = BinaryInstallerService.resolving(
+    httpTextClient,
+    installer,
+    stateStore,
+    metadataClient,
+    lockFileStore,
+    resolutionOptions
+  )
+
+  private val resolvingService: BinaryInstallerService = testResolvingService(
+    httpTextClient = FakeHttpTextClient("v1.34.0"),
     resolutionOptions = exampleResolutionOptions
   )
 
   private def resolvingServiceWithStateRoot(stateRoot: Path): BinaryInstallerService =
-    BinaryInstallerService.resolving(
-      FakeHttpTextClient("v1.34.0"),
-      DirectBinaryInstaller.default,
-      ApplyStateStore.nio(stateRoot),
+    testResolvingService(
+      httpTextClient = FakeHttpTextClient("v1.34.0"),
+      stateStore = ApplyStateStore.nio(stateRoot),
       resolutionOptions = exampleResolutionOptions
     )
 
@@ -1992,7 +2293,7 @@ private def requireRendezvous(latch: CountDownLatch, description: String): Unit 
  * Core has an equivalent base for its own fakes, but that one is `private[core]`.
  */
 private def testArtifact(url: String, bytes: Array[Byte]): BinaryDownloadArtifact =
-  val path = Files.createTempFile("binstaller-cli-download-", ".artifact")
+  val path = CliModuleTest.createTrackedArtifactFile()
   Files.write(path, bytes)
   val hex = java.security.MessageDigest
     .getInstance("SHA-256")

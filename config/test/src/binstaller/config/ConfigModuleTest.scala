@@ -828,12 +828,25 @@ object ConfigModuleTest extends TestSuite:
           assert(!message.contains("mapping keys must be strings"))
         case result => abort(s"expected depth parse failure, got $result")
 
-    test("Sha256Digest normalization is locale-independent"):
+    test("Sha256Digest and HostVocabulary normalization are locale-independent under tr-TR"):
       val previous = java.util.Locale.getDefault
       try
         java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
         val upper = "ABCDEF0123456789" * 4
         assert(Sha256Digest.fromString(upper).map(_.value) == Right("abcdef0123456789" * 4))
+        assert(HostVocabulary.osFamily("LINUX").contains("linux"))
+        assert(HostVocabulary.osFamily("DARWIN").contains("darwin"))
+        assert(HostVocabulary.osFamily("WINDOWS").contains("windows"))
+        assert(HostVocabulary.hostOsFamily("WINDOWS 11").contains("windows"))
+        assert(HostVocabulary.architecture("I686").contains("386"))
+
+        val selectorYaml = whenYaml("os:\n          family: LINUX\n        architecture: I686")
+        ConfigModule.loadString(selectorYaml) match
+          case Right(profile) =>
+            val when = profile.spec.plan.head.when
+            assert(when.flatMap(_.os).flatMap(_.family).contains("LINUX"))
+            assert(when.flatMap(_.architecture).contains("I686"))
+          case Left(error) => abort(s"expected tr-TR manifest to load, got $error")
       finally java.util.Locale.setDefault(previous)
 
     test("YAML maps with 5+ entries preserve document order for values and validation errors"):

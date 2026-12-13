@@ -14,9 +14,9 @@ object PlanOutputTest extends TestSuite with CoreTestSupport:
   private val inMemoryOptions: InstallerOptions =
     applyOptions(Path.of("/nonexistent/never-read.yaml"))
 
-  private def planService(yaml: String): BinaryInstallerService = BinaryInstallerService.resolving(
-    FakeHttpTextClient(""),
-    DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+  private def planService(yaml: String): BinaryInstallerService = testResolvingService(
+    httpTextClient = FakeHttpTextClient(""),
+    installer = DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
     resolutionOptions = testResolutionOptions,
     profileSource = ProfileSource.yamlText(yaml)
   )
