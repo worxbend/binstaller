@@ -8,7 +8,6 @@ import ox.flow.Flow
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
-import scala.util.control.NonFatal
 
 /** GitHub release metadata used to annotate `versions` output. */
 private[core] object GitHubReleaseVersions:
@@ -70,10 +69,19 @@ private[core] object GitHubReleaseVersions:
         case VersionOrder.Equal | VersionOrder.Less => NewerVersionStatus.UpToDate
         case VersionOrder.Unknown                   => NewerVersionStatus.Unknown
 
-  private def latestTag(repo: GitHubRepo, httpTextClient: HttpTextClient): Either[String, String] =
-    val fetched =
-      try httpTextClient.getText(repo.latestReleaseApiUrl).left.map(_.message)
-      catch case NonFatal(error) => Left(Diagnostics.describe(error))
+  private[core] def latestTag(
+      repo: GitHubRepo,
+      httpTextClient: HttpTextClient
+  ): Either[String, String] =
+    val apiUrl  = repo.latestReleaseApiUrl
+    val fetched = PortBoundary
+      .invoke("HTTP text client", "text", HttpTextError(apiUrl, _))(
+        httpTextClient.getText(apiUrl)
+      )
+      .left.map(error =>
+        if error.message == null then "HTTP text client returned null error message"
+        else error.message
+      )
     fetched.flatMap(parseLatestTag)
 
   private def parseLatestTag(json: String): Either[String, String] =

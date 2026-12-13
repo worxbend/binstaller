@@ -167,26 +167,44 @@ private[core] final class ExtractionRun(
       val _ = createdParents.add(parent)
 
   def targetsFor(name: String): Vector[Path] =
-    var first: Path                               = null
+    var first                                     = explicitFileTarget(name)
     var many: mutable.Builder[Path, Vector[Path]] = null
-    plan.files.get(name) match
-      case Some(entry) =>
-        val _ = matchedFiles.add(name)
-        first = entry.target
-      case None => ()
-    val prefixes = plan.directoryPrefixes
-    var index    = 0
+    val prefixes                                  = plan.directoryPrefixes
+    var index                                     = 0
     while index < prefixes.length do
       val prefix = prefixes(index)
       if name.startsWith(prefix.prefix) then
         val resolved = resolveDirectoryTarget(name, prefix)
         if first == null then first = resolved
-        else
-          if many == null then
-            many = Vector.newBuilder[Path]
-            val _ = many += first
-          val _ = many += resolved
+        else many = appendAdditionalTarget(first, many, resolved)
       index += 1
+    recordMatchedTargets(name, first, many)
+
+  private def explicitFileTarget(name: String): Path = plan.files.get(name) match
+    case Some(entry) =>
+      val _ = matchedFiles.add(name)
+      entry.target
+    case None => null
+
+  private def appendAdditionalTarget(
+      first: Path,
+      many: mutable.Builder[Path, Vector[Path]],
+      next: Path
+  ): mutable.Builder[Path, Vector[Path]] =
+    val builder =
+      if many != null then many
+      else
+        val created = Vector.newBuilder[Path]
+        val _       = created += first
+        created
+    val _ = builder += next
+    builder
+
+  private def recordMatchedTargets(
+      name: String,
+      first: Path,
+      many: mutable.Builder[Path, Vector[Path]]
+  ): Vector[Path] =
     if first == null then Vector.empty
     else if many == null then
       recordTarget(name, first)

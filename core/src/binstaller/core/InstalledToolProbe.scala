@@ -183,19 +183,13 @@ private[core] object InstalledToolProbe:
           archive.directories.forall(entry => archiveDirectoryPresent(entry.to)))
 
     private def regularFilePresent(relative: String): Boolean =
-      SafePaths.resolveInsideNormalized(normalizedRoot, relative).exists: path =>
-        !SafePaths.hasSymlinkSegmentWith(normalizedRoot, path, fileSystem.isSymbolicLink) &&
-          fileSystem.isRegularFile(path)
+      hasSafeEntry(SafePaths.resolveInsideNormalized(normalizedRoot, relative))(
+        fileSystem.isRegularFile
+      )
 
-    private def archiveDirectoryPresent(relative: String): Boolean =
-      RelativeInstallPath.fromString(relative, allowCurrentDirectory = true).toOption.exists:
-        validated =>
-          val target =
-            if validated.path.toString.isEmpty then Right(normalizedRoot)
-            else SafePaths.resolveInsideNormalized(normalizedRoot, relative)
-          target.exists: path =>
-            !SafePaths.hasSymlinkSegmentWith(normalizedRoot, path, fileSystem.isSymbolicLink) &&
-              fileSystem.isDirectory(path)
+    private def archiveDirectoryPresent(relative: String): Boolean = hasSafeEntry(
+      SafePaths.resolveInsideNormalized(normalizedRoot, relative, allowCurrentDirectory = true)
+    )(fileSystem.isDirectory)
 
     private def executableModesMatch: Boolean = tool.executables.forall: executable =>
       SafePaths.resolveInsideNormalized(normalizedRoot, executable.path).exists: resolved =>
@@ -207,9 +201,14 @@ private[core] object InstalledToolProbe:
       else if fileSystem.isSymbolicLink(normalizedRoot) then false
       else
         tool.createDirectories.forall: relative =>
-          SafePaths.resolveInsideNormalized(normalizedRoot, relative).exists: dir =>
-            !SafePaths.hasSymlinkSegmentWith(normalizedRoot, dir, fileSystem.isSymbolicLink) &&
-              fileSystem.isDirectory(dir)
+          hasSafeEntry(SafePaths.resolveInsideNormalized(normalizedRoot, relative))(
+            fileSystem.isDirectory
+          )
+
+    private def hasSafeEntry(resolved: Either[String, Path])(matches: Path => Boolean): Boolean =
+      resolved.exists: path =>
+        !SafePaths.hasSymlinkSegmentWith(normalizedRoot, path, fileSystem.isSymbolicLink) &&
+          matches(path)
 
     private def installedSymlinkMatches(symlink: ResolvedSymlink): Boolean =
       // A link that apply would refuse to create cannot be in place, so a `Left` never matches.
@@ -329,14 +328,20 @@ private[core] object InstalledToolProbe:
       InstalledMetadata.normalizeEntryPath(iter.next().relativePath).foreach: path =>
         if remainingFiles.nonEmpty then
           val _ = remainingFiles.remove(path)
-        var index = remainingDirs.length - 1
-        while index >= 0 do
-          if path.startsWith(remainingDirs(index)) then
-            val last = remainingDirs.length - 1
-            if index != last then remainingDirs(index) = remainingDirs(last)
-            val _ = remainingDirs.remove(last)
-          index -= 1
+        removeCoveredDirPrefixes(path, remainingDirs)
     remainingFiles.isEmpty && remainingDirs.isEmpty
+
+  private def removeCoveredDirPrefixes(
+      path: String,
+      remainingDirs: mutable.ArrayBuffer[String]
+  ): Unit =
+    var index = remainingDirs.length - 1
+    while index >= 0 do
+      if path.startsWith(remainingDirs(index)) then
+        val last = remainingDirs.length - 1
+        if index != last then remainingDirs(index) = remainingDirs(last)
+        val _ = remainingDirs.remove(last)
+      index -= 1
 
   private def preDownloadExpectedVersion(tool: ResolvedTool): Option[String] = tool.version match
     case ResolvedVersion.Concrete(value, _)  => Some(value)

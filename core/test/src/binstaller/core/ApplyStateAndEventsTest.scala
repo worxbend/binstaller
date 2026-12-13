@@ -22,6 +22,45 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         "            target: bin/alpha\n"
     )
 
+  /** Minimal multi-tool profile with pinned direct binaries and an explicit state file. */
+  private def multiToolStateYaml(
+      tempRoot: Path,
+      stateFile: String,
+      toolNames: Vector[String]
+  ): String =
+    val appsDir      = tempRoot.resolve("apps")
+    val versionsYaml = toolNames.map(name => s"""    $name: "1.0.0"""").mkString("\n")
+    val planYaml     = toolNames
+      .map: name =>
+        s"""    - name: $name
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: $name
+           |        installDir: "$appsDir/$name"
+           |        createDirectories:
+           |          - bin
+           |        download:
+           |          url: https://example.invalid/$name
+           |          filename: $name
+           |        executables:
+           |          - path: bin/$name""".stripMargin
+      .mkString("\n")
+    s"""
+       |apiVersion: binstaller.io/v1alpha1
+       |kind: BinaryDistributionProfile
+       |metadata:
+       |  name: duplicate-state-profile
+       |spec:
+       |  policy:
+       |    appsDir: "$appsDir"
+       |    stateFile: "$stateFile"
+       |  vars: {}
+       |  versions:
+       |$versionsYaml
+       |  plan:
+       |$planYaml
+       |""".stripMargin
+
   val tests: Tests = Tests:
     test("installer event context measures elapsed time from injected monotonic clock"):
       var now     = 1_000L
@@ -1494,9 +1533,9 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val urlB       = s"https://example.invalid/b?tok=$secretB"
       val safeA      = "https://example.invalid/a?tok=<redacted>"
       val safeB      = "https://example.invalid/b?tok=<redacted>"
-      val observed   = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val observed   = java.util.concurrent.ConcurrentLinkedQueue[(Long, String)]()
       val ctx        = InstallerEventContext.start:
-        case p: InstallerEvent.DownloadProgress => val _ = observed.add(p.url)
+        case p: InstallerEvent.DownloadProgress => val _ = observed.add((p.downloadedBytes, p.url))
         case _                                  => ()
       val observer = ApplyEventAdapter.downloadProgressObserver(
         directTool(Path.of("/tmp/alpha")),
@@ -1508,12 +1547,16 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         () =>
           var i = 0
           while i < 200 do
-            val url = if (i + idx) % 2 == 0 then urlA else urlB
-            observer.onProgress(BinaryDownloadProgress.Advanced(url, i.toLong, Some(200L)))
+            val encodedBytes = (i + idx).toLong
+            val url          = if encodedBytes % 2L == 0L then urlA else urlB
+            observer.onProgress(BinaryDownloadProgress.Advanced(url, encodedBytes, Some(204L)))
             i += 1)
-      val urls = observed.asScala.toVector
-      assert(urls.size == 800)
-      assert(urls.forall(u => u == safeA || u == safeB))
+      val events = observed.asScala.toVector
+      assert(events.size == 800)
+      assert(events.count((bytes, _) => bytes % 2L == 0L) == 400)
+      assert(events.count((bytes, _) => bytes % 2L != 0L) == 400)
+      assert(events.forall: (bytes, url) =>
+        if bytes % 2L == 0L then url == safeA else url == safeB)
 
       // observerFailed scrubs ANSI escapes, bidi overrides, and newlines before printing to stderr.
       val capturedErr = java.io.ByteArrayOutputStream()
@@ -2541,10 +2584,19 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       def listEntries(dir: Path): java.util.Set[Path] =
         scala.util.Using.resource(Files.list(dir))(_.collect(java.util.stream.Collectors.toSet()))
 
-      val cwd          = Path.of("").toAbsolutePath.normalize()
-      val cwdParent    = Option(cwd.getParent)
-      val beforeCwd    = listEntries(cwd)
-      val beforeParent = cwdParent.map(listEntries)
+      def tempFiles(dir: Path): Set[Path] = scala.util.Using.resource(Files.list(dir)): stream =>
+        stream
+          .iterator()
+          .asScala
+          .filter: entry =>
+            val name = entry.getFileName.toString
+            name.startsWith(".") && name.contains(".tmp-")
+          .toSet
+
+      val cwd            = Path.of("").toAbsolutePath.normalize()
+      val cwdParent      = Option(cwd.getParent)
+      val beforeCwdTemps = tempFiles(cwd)
+      val beforeParent   = cwdParent.map(parent => parent -> tempFiles(parent))
 
       val nonFilePaths = Vector(
         Path.of("."),
@@ -2580,8 +2632,8 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(PersistedJson.writeAtomically(null, "{}") == Left("path must name a file"))
       assert(PersistedJson.writeJsonAtomically(null, validState) == Left("path must name a file"))
       assert(tempPathInvocations == 0)
-      assert(listEntries(cwd) == beforeCwd)
-      cwdParent.foreach(p => assert(beforeParent.contains(listEntries(p))))
+      assert((tempFiles(cwd) -- beforeCwdTemps).isEmpty)
+      beforeParent.foreach((parent, before) => assert((tempFiles(parent) -- before).isEmpty))
       assert(listEntries(subDir).isEmpty)
       assert(listEntries(tempRoot) == java.util.Set.of(subDir))
 
@@ -2772,3 +2824,152 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         val _ = Thread.interrupted()
       assert(!Thread.currentThread().isInterrupted)
       assert(interruptedObserved.result() == Vector(alpha.name))
+
+    test(
+      "StatefulApplyRunner preserves duplicate state rows for untouched tools and collapses updated tools"
+    ):
+      val tempRoot  = tempDirectory("core-state-duplicate-preserving")
+      val stateFile = "dup.state.json"
+      val config    = writeConfig(
+        tempRoot,
+        multiToolStateYaml(tempRoot, stateFile, Vector("alpha", "beta", "gamma", "delta"))
+      )
+      val appsDir  = tempRoot.resolve("apps")
+      val alphaDir = appsDir.resolve("alpha").toString
+      val betaDir  = appsDir.resolve("beta").toString
+      val gammaDir = appsDir.resolve("gamma").toString
+      val deltaDir = appsDir.resolve("delta").toString
+
+      // Install alpha and gamma cleanly first so both have valid on-disk executables and metadata.
+      val bootstrap = statefulService(
+        tempRoot,
+        FakeBinaryDownloadClient.success("tool-binary".getBytes(StandardCharsets.UTF_8))
+      ).apply(
+        applyOptions(config).copy(selection = ToolSelection(Vector("alpha", "gamma"), Vector.empty))
+      )
+      assert(bootstrap.status == InstallerRunStatus.Succeeded)
+      val baseState = loadState(tempRoot, stateFile)
+
+      val alphaCompleted = ApplyStateTool(
+        name = toolName("alpha"),
+        status = ApplyStateToolStatus.Completed,
+        installDir = Some(alphaDir),
+        message = None,
+        download = Some(UrlProvenance.direct("https://example.invalid/alpha"))
+      )
+      val alphaFailed = ApplyStateTool(
+        name = toolName("alpha"),
+        status = ApplyStateToolStatus.Failed,
+        installDir = None,
+        message = Some("stale alpha failure")
+      )
+      val betaFailed = ApplyStateTool(
+        name = toolName("beta"),
+        status = ApplyStateToolStatus.Failed,
+        installDir = None,
+        message = Some("initial beta failure")
+      )
+      val betaCompleted = ApplyStateTool(
+        name = toolName("beta"),
+        status = ApplyStateToolStatus.Completed,
+        installDir = Some(betaDir),
+        message = None,
+        download = Some(UrlProvenance.direct("https://example.invalid/beta"))
+      )
+      val gammaFailed = ApplyStateTool(
+        name = toolName("gamma"),
+        status = ApplyStateToolStatus.Failed,
+        installDir = None,
+        message = Some("initial gamma failure")
+      )
+      val gammaCompleted = ApplyStateTool(
+        name = toolName("gamma"),
+        status = ApplyStateToolStatus.Completed,
+        installDir = Some(gammaDir),
+        message = None,
+        download = Some(UrlProvenance.direct("https://example.invalid/gamma"))
+      )
+      val deltaFirst = ApplyStateTool(
+        name = toolName("delta"),
+        status = ApplyStateToolStatus.Failed,
+        installDir = None,
+        message = Some("delta first row")
+      )
+      val deltaSecond = ApplyStateTool(
+        name = toolName("delta"),
+        status = ApplyStateToolStatus.Completed,
+        installDir = Some(deltaDir),
+        message = None,
+        download = Some(UrlProvenance.direct("https://example.invalid/delta"))
+      )
+
+      val seededState = baseState.copy(tools =
+        Vector(
+          alphaCompleted,
+          alphaFailed,
+          betaFailed,
+          betaCompleted,
+          gammaFailed,
+          gammaCompleted,
+          deltaFirst,
+          deltaSecond
+        )
+      )
+      val store = ApplyStateStore.nio(tempRoot)
+      store.save(tempRoot.resolve(stateFile), seededState) match
+        case Right(())   => ()
+        case Left(error) => abort(s"failed to seed duplicate state: $error")
+
+      // Pass 1: select alpha (Completed first -> pre-skip via first row) and gamma (Failed first
+      // -> up-to-date on disk -> onVerifiedSkip updates DuplicatePreserving and finish() flushes).
+      val noDownloadService = statefulService(
+        tempRoot,
+        FakeBinaryDownloadClient.failure("must not download verified or state-skipped tools")
+      )
+      val verifiedSkipResult = noDownloadService.apply(
+        applyOptions(config).copy(selection = ToolSelection(Vector("alpha", "gamma"), Vector.empty))
+      )
+      assert(verifiedSkipResult.status == InstallerRunStatus.Succeeded)
+      assert(verifiedSkipResult.skippedTools == 2)
+      assert(
+        verifiedSkipResult.lines.exists(_.contains("skipped alpha: already completed in state"))
+      )
+      assert(verifiedSkipResult.lines.exists(_.contains("skipped gamma: already installed")))
+      assert(loadState(tempRoot, stateFile).tools == Vector(
+        alphaCompleted,
+        alphaFailed,
+        betaFailed,
+        betaCompleted,
+        deltaFirst,
+        deltaSecond,
+        gammaCompleted
+      ))
+
+      // Pass 2: select alpha, beta, and gamma while leaving delta unselected. Beta has Failed
+      // first and is absent on disk, so it retries and onTerminal collapses both beta rows into a
+      // single trailing Completed entry while untouched alpha and unselected delta keep both rows.
+      val betaOnlyService = statefulService(
+        tempRoot,
+        RoutingBinaryDownloadClient(Map(
+          "https://example.invalid/beta" -> Right("beta-retried".getBytes(StandardCharsets.UTF_8))
+        ))
+      )
+      val retryResult = betaOnlyService.apply(
+        applyOptions(config).copy(selection =
+          ToolSelection(Vector("alpha", "beta", "gamma"), Vector.empty)
+        )
+      )
+      assert(retryResult.status == InstallerRunStatus.Succeeded)
+      assert(retryResult.skippedTools == 2)
+      assert(retryResult.lines.exists(_.contains("skipped alpha: already completed in state")))
+      assert(retryResult.lines.exists(_.contains("installed beta")))
+      assert(retryResult.lines.exists(_.contains("skipped gamma: already completed in state")))
+      assert(Files.readString(appsDir.resolve("beta/bin/beta")) == "beta-retried")
+      assert(loadState(tempRoot, stateFile).tools == Vector(
+        alphaCompleted,
+        alphaFailed,
+        deltaFirst,
+        deltaSecond,
+        gammaCompleted,
+        betaCompleted
+      ))

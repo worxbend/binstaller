@@ -1359,6 +1359,71 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
         assert(result.left.exists(_.contains("archive extraction exceeded time budget")))
         assert(!Files.exists(stage.resolve("bin/alpha")))
 
+    test(
+      "ArchiveExtractor streams multi-buffer payloads and unplanned drains losslessly across Zip, TarGz, and TarXz"
+    ):
+      val tempRoot            = tempDirectory("core-archive-multi-buffer")
+      val unplannedLength     = 70_000
+      val exactBufferLength   = ArchiveExtractor.copyBufferBytes
+      val multiBufferLength   = 2 * ArchiveExtractor.copyBufferBytes + 137
+      val unplannedPayload    = deterministicPayload(unplannedLength, seed = 0x13579bdf)
+      val exactBufferPayload  = deterministicPayload(exactBufferLength, seed = 0x2468ace0)
+      val multiBufferPayload  = deterministicPayload(multiBufferLength, seed = 0x0fedcba9)
+      val exactBufferExpected = exactBufferPayload.getBytes(StandardCharsets.UTF_8)
+      val multiBufferExpected = multiBufferPayload.getBytes(StandardCharsets.UTF_8)
+
+      assert(unplannedPayload.getBytes(StandardCharsets.UTF_8).length == unplannedLength)
+      assert(exactBufferExpected.length == 65_536)
+      assert(multiBufferExpected.length == 131_209)
+
+      val entries = Vector(
+        "pkg/unplanned.bin"    -> unplannedPayload,
+        "pkg/exact-buffer.bin" -> exactBufferPayload,
+        "pkg/multi-buffer.bin" -> multiBufferPayload
+      )
+      val formats = Vector(
+        ("zip", ArchiveType.Zip, zipArchive(entries)),
+        ("targz", ArchiveType.TarGz, tarGzArchive(entries)),
+        ("tarxz", ArchiveType.TarXz, tarXzArchive(entries))
+      )
+
+      formats.foreach: (label, archiveType, archiveBytes) =>
+        val artifact = tempRoot.resolve(s"multi-$label.archive")
+        val _        = Files.write(artifact, archiveBytes)
+        val stage    = Files.createDirectories(tempRoot.resolve(s"multi-stage-$label"))
+        val archive  = archiveTool(
+          tempRoot.resolve(s"multi-install-$label"),
+          archiveType,
+          files = Vector(
+            "pkg/exact-buffer.bin" -> "bin/exact",
+            "pkg/multi-buffer.bin" -> "bin/multi"
+          ),
+          executable = "bin/exact"
+        ).download.archive.get
+
+        val result = ArchiveExtractor.extractFile(archive, artifact, stage)
+
+        assert(result == Right(()))
+        assert(!Files.exists(stage.resolve("pkg/unplanned.bin")))
+        assert(java.util.Arrays.equals(
+          Files.readAllBytes(stage.resolve("bin/exact")),
+          exactBufferExpected
+        ))
+        assert(java.util.Arrays.equals(
+          Files.readAllBytes(stage.resolve("bin/multi")),
+          multiBufferExpected
+        ))
+
+  private def deterministicPayload(size: Int, seed: Int): String =
+    val chars = Array.ofDim[Char](size)
+    var state = seed
+    var index = 0
+    while index < size do
+      state = state * 1664525 + 1013904223
+      chars(index) = ((state >>> 24) & 0x7f).toChar
+      index += 1
+    String(chars)
+
   private def freshTarBudget(): ExtractedByteBudget =
     ExtractedByteBudget(ArchiveExtractionLimits(1024L, 4096L, 64, 10_000L))
 

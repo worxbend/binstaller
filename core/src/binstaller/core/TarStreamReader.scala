@@ -234,28 +234,45 @@ private[core] object TarStreamReader:
     value
 
   private def tarOctal(header: Array[Byte], offset: Int, length: Int): Long =
-    val limit = offset + length
-    var end   = offset
-    while end < limit && header(end) != 0.toByte do end += 1
-    var index = offset
-    while index < end && header(index) == ' '.toByte do index += 1
-    if index == end then 0L
+    val end   = indexOfByteOrEnd(header, 0.toByte, offset, offset + length)
+    val start = skipLeadingSpaces(header, offset, end)
+    if start == end then 0L
     else
-      var value = 0L
-      while index < end && header(index) != ' '.toByte do
-        val byte = header(index)
-        if byte < '0'.toByte || byte > '7'.toByte then
-          throw IllegalArgumentException(invalidSizeMessage)
-        val digit = (byte - '0'.toByte).toLong
-        if value > (Long.MaxValue - digit) / 8L then
-          throw IllegalArgumentException(invalidSizeMessage)
-        value = (value << 3) | digit
-        index += 1
-      while index < end do
-        if header(index) != ' '.toByte then
-          throw IllegalArgumentException(invalidSizeMessage)
-        index += 1
+      val digitEnd = indexOfByteOrEnd(header, ' '.toByte, start, end)
+      val value    = parseOctalDigits(header, start, digitEnd)
+      requireTrailingSpaces(header, digitEnd, end)
       value
+
+  private def indexOfByteOrEnd(bytes: Array[Byte], value: Byte, from: Int, until: Int): Int =
+    var index = from
+    while index < until && bytes(index) != value do index += 1
+    index
+
+  private def skipLeadingSpaces(bytes: Array[Byte], from: Int, until: Int): Int =
+    var index = from
+    while index < until && bytes(index) == ' '.toByte do index += 1
+    index
+
+  private def parseOctalDigits(header: Array[Byte], from: Int, until: Int): Long =
+    var value = 0L
+    var index = from
+    while index < until do
+      val byte = header(index)
+      if byte < '0'.toByte || byte > '7'.toByte then
+        throw IllegalArgumentException(invalidSizeMessage)
+      val digit = (byte - '0'.toByte).toLong
+      if value > (Long.MaxValue - digit) / 8L then
+        throw IllegalArgumentException(invalidSizeMessage)
+      value = (value << 3) | digit
+      index += 1
+    value
+
+  private def requireTrailingSpaces(header: Array[Byte], from: Int, until: Int): Unit =
+    var index = from
+    while index < until do
+      if header(index) != ' '.toByte then
+        throw IllegalArgumentException(invalidSizeMessage)
+      index += 1
 
   private def tarPadding(size: Long): Int =
     val remainder = (size % blockSize.toLong).toInt

@@ -1,10 +1,14 @@
 package binstaller.core
 
+import binstaller.config.ToolName
+
 private[core] object VersionsReportRenderer:
 
-  def render(prepared: PreparedPlan, httpTextClient: HttpTextClient): InstallerResult =
-    val statuses = GitHubReleaseVersions.versionStatusByTool(prepared.plan, httpTextClient)
-    val rows     = prepared.plan.tools.map: tool =>
+  def render(
+      plan: ResolvedPlan,
+      statuses: Map[ToolName, NewerVersionStatus]
+  ): InstallerResult =
+    val rows = plan.tools.map: tool =>
       VersionSummaryRow(
         packageName = tool.name.value,
         version = ResolvedVersion.render(tool.version),
@@ -14,11 +18,11 @@ private[core] object VersionsReportRenderer:
     // same protection as one reading `lines`.
     val safeRows = rows.map: row =>
       row.copy(
-        packageName = RenderSafety.terminalLine(row.packageName, prepared.plan.redactions),
-        version = RenderSafety.terminalLine(row.version, prepared.plan.redactions),
+        packageName = RenderSafety.terminalLine(row.packageName, plan.redactions),
+        version = RenderSafety.terminalLine(row.version, plan.redactions),
         newer = row.newer match
           case NewerVersionStatus.Available(tag) =>
-            NewerVersionStatus.Available(RenderSafety.terminalLine(tag, prepared.plan.redactions))
+            NewerVersionStatus.Available(RenderSafety.terminalLine(tag, plan.redactions))
           case status @ (NewerVersionStatus.UpToDate | NewerVersionStatus.Unknown) => status
       )
     // Compute table layout from the already-redacted and scrubbed `safeRows` so column widths

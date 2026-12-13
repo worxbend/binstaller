@@ -8,16 +8,21 @@ import ox.Ox
 import ox.channels.BufferCapacity
 import ox.supervised
 
+private[core] enum PreSkipDecision:
+  case Skip(reason: String)
+  case CheckOnDisk
+  case Install
+
 /**
  * Strategy hooks unifying stateless and stateful apply execution inside [[ToolApplyCoordinator]].
  */
 private[core] trait ApplyLifecycleHooks:
   def stateFilePath: Option[String]
 
-  def preSkipReason(
+  def evaluatePreSkip(
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort
-  ): Option[String]
+  ): PreSkipDecision
 
   def onVerifiedSkip(tool: ResolvedTool): Unit
 
@@ -33,10 +38,10 @@ private[core] object ApplyLifecycleHooks:
   val stateless: ApplyLifecycleHooks = new ApplyLifecycleHooks:
     val stateFilePath: Option[String] = None
 
-    def preSkipReason(
+    def evaluatePreSkip(
         tool: ResolvedTool,
         fileSystem: InstallPathProbe & InstalledMetadataPort
-    ): Option[String] = None
+    ): PreSkipDecision = PreSkipDecision.CheckOnDisk
 
     def onVerifiedSkip(tool: ResolvedTool): Unit = ()
 
@@ -173,16 +178,19 @@ private[core] final class ToolApplyCoordinator(
   private def preDownloadSkipReason(
       tool: ResolvedTool,
       context: ApplyRunContext
-  ): Option[String] = context.hooks.preSkipReason(tool, fileSystem).orElse:
-    if InstalledToolProbe.isPreDownloadUpToDate(
-        tool,
-        fileSystem,
-        appsDir = Some(Path.of(context.policy.appsDir))
-      )
-    then
-      context.hooks.onVerifiedSkip(tool)
-      Some(ApplyEventAdapter.alreadyInstalledReason(tool))
-    else None
+  ): Option[String] = context.hooks.evaluatePreSkip(tool, fileSystem) match
+    case PreSkipDecision.Skip(reason) => Some(reason)
+    case PreSkipDecision.Install      => None
+    case PreSkipDecision.CheckOnDisk  =>
+      if InstalledToolProbe.isPreDownloadUpToDate(
+          tool,
+          fileSystem,
+          appsDir = Some(Path.of(context.policy.appsDir))
+        )
+      then
+        context.hooks.onVerifiedSkip(tool)
+        Some(ApplyEventAdapter.alreadyInstalledReason(tool))
+      else None
 
   private def recordSkip(
       tool: ResolvedTool,

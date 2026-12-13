@@ -112,7 +112,7 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
             ResolvedChecksumSource.Configured
           )))
         case ChecksumSource.Discovery(discovery) => remoteResolver.resolveDiscoveredChecksum(
-            value,
+            value.algorithm,
             discovery,
             downloadPath,
             template,

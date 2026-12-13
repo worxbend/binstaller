@@ -125,39 +125,39 @@ object InstalledMetadata:
   private[core] def parseChecksumLines(
       reader: BufferedReader
   ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
-    var artifactSha256 = Option.empty[Sha256Digest]
-    val entries        = Vector.newBuilder[InstalledFileChecksum]
-    val seenNormalized = mutable.HashSet.empty[String]
-    var valid          = true
-    var line           = reader.readLine()
+    val accumulator = ChecksumLineAccumulator()
+    var valid       = true
+    var line        = reader.readLine()
     while line != null && valid do
-      if line.isEmpty then ()
-      else if line.startsWith(artifactHeaderKey) then
-        parseArtifactHeader(artifactSha256, line) match
-          case Some(digest) => artifactSha256 = Some(digest)
-          case None         => valid = false
-      else if line.startsWith("#") then ()
-      else
-        parseEntryLine(line, seenNormalized) match
-          case Some(entry) => val _ = entries += entry
-          case None        => valid = false
+      valid = accumulator.accept(line)
       if valid then line = reader.readLine()
-    if valid then
+    if valid then accumulator.result() else None
+
+  private final class ChecksumLineAccumulator:
+    private var artifactSha256 = Option.empty[Sha256Digest]
+    private val entries        = Vector.newBuilder[InstalledFileChecksum]
+    private val seenNormalized = mutable.HashSet.empty[String]
+
+    def accept(line: String): Boolean =
+      if line.isEmpty then true
+      else if line.startsWith(artifactHeaderKey) then
+        parseArtifactHeader(artifactSha256, line).exists: digest =>
+          artifactSha256 = Some(digest)
+          true
+      else if line.startsWith("#") then true
+      else
+        parseEntryLine(line, seenNormalized).exists: entry =>
+          val _ = entries += entry
+          true
+
+    def result(): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
       val collected = entries.result()
       artifactSha256.filter(_ => collected.nonEmpty).map(_ -> collected)
-    else None
 
   /** Whether a normalized relative path targets one of binstaller's reserved metadata files. */
   private[core] def isReservedMetadataTarget(normalizedRelative: Path): Boolean =
     normalizedRelative.getNameCount >= 1 &&
       metadataFileNames.contains(normalizedRelative.getName(0).toString)
-
-  /** Whether `resolved` sits inside `installRoot` at or beneath a reserved metadata filename. */
-  private[core] def isReservedMetadataPath(installRoot: Path, resolved: Path): Boolean =
-    isReservedMetadataPathNormalized(
-      installRoot.toAbsolutePath.normalize(),
-      resolved.toAbsolutePath.normalize()
-    )
 
   /**
    * Whether already-normalized absolute `normalizedResolved` sits strictly inside
@@ -196,20 +196,22 @@ object InstalledMetadata:
   ): Option[InstalledFileChecksum] =
     val escaped = line.startsWith("\\")
     val body    = if escaped then line.substring(1) else line
-    val hexLen  = Sha256Digest.hexLength
-    if body.length <= checksumPathOffset then None
+    if body.length <= checksumPathOffset || !hasValidSeparator(body) then None
     else
-      val firstSep  = body.charAt(hexLen)
-      val secondSep = body.charAt(hexLen + 1)
-      if firstSep != ' ' || (secondSep != ' ' && secondSep != '*') then None
-      else
-        val rawPath = body.substring(checksumPathOffset)
-        for
-          digest     <- Sha256Digest.fromString(body.substring(0, hexLen)).toOption
-          path       <- if escaped then unescapePath(rawPath) else Some(rawPath)
-          normalized <- normalizeEntryPath(path)
-          if seenNormalizedPaths.add(normalized)
-        yield InstalledFileChecksum(path, digest)
+      for
+        digest     <- Sha256Digest.fromString(body.substring(0, Sha256Digest.hexLength)).toOption
+        path       <- decodeEntryPath(body.substring(checksumPathOffset), escaped)
+        normalized <- normalizeEntryPath(path)
+        if seenNormalizedPaths.add(normalized)
+      yield InstalledFileChecksum(path, digest)
+
+  private def hasValidSeparator(body: String): Boolean =
+    val firstSep  = body.charAt(Sha256Digest.hexLength)
+    val secondSep = body.charAt(Sha256Digest.hexLength + 1)
+    firstSep == ' ' && (secondSep == ' ' || secondSep == '*')
+
+  private def decodeEntryPath(rawPath: String, escaped: Boolean): Option[String] =
+    if escaped then unescapePath(rawPath) else Some(rawPath)
 
   private[core] def normalizeEntryPath(path: String): Option[String] =
     PathSyntaxRules.validate(path) match

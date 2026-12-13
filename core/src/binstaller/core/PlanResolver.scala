@@ -76,8 +76,12 @@ object PlanResolver:
       label: String = "selection"
   ): ToolSelection =
     val valid = Objects.requireNonNull(selection, s"$label must not be null")
-    val _     = Objects.requireNonNull(valid.only, s"$label.only must not be null")
-    val _     = Objects.requireNonNull(valid.skip, s"$label.skip must not be null")
+    val only  = Objects.requireNonNull(valid.only, s"$label.only must not be null")
+    only.foreach: entry =>
+      val _ = Objects.requireNonNull(entry, s"$label.only must not contain null entries")
+    val skip = Objects.requireNonNull(valid.skip, s"$label.skip must not be null")
+    skip.foreach: entry =>
+      val _ = Objects.requireNonNull(entry, s"$label.skip must not contain null entries")
     valid
 
   private def validated(

@@ -2,12 +2,10 @@ package binstaller.core
 
 import binstaller.config.BinaryDistributionProfile
 import binstaller.config.ConfigLoadError
-import binstaller.config.Diagnostics
 
 import java.nio.file.Path
 import java.util.Objects
 import scala.util.Try
-import scala.util.control.NonFatal
 
 private[core] final case class InstallerRunStatistics(installed: Int, failed: Int, skipped: Int)
 
@@ -30,6 +28,8 @@ private[core] final class ResolvingBinaryInstallerService(
     lockFileStore: LockFileStore,
     profileSource: ProfileSource
 ) extends BinaryInstaller:
+
+  private val statefulApplyRunner = StatefulApplyRunner(installer, stateStore)
 
   private final case class PreparedEventedRun(
       prepared: PreparedPlan,
@@ -73,12 +73,10 @@ private[core] final class ResolvingBinaryInstallerService(
     val validOptions  = validateEventedOptions(options)
     val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
     executeEventedRun(validOptions, validObserver): (run, eventContext) =>
-      StatefulApplyRunner.runWithResolvedState(
+      statefulApplyRunner.runWithResolvedState(
         validOptions,
         run.prepared,
         run.stateFile,
-        installer,
-        stateStore,
         eventContext
       )
 
@@ -86,7 +84,9 @@ private[core] final class ResolvingBinaryInstallerService(
     val validOptions = validateSelectionOptions(options)
     resolveSelectedPreparedPlan(validOptions).fold(
       renderError,
-      VersionsReportRenderer.render(_, httpTextClient)
+      prepared =>
+        val statuses = GitHubReleaseVersions.versionStatusByTool(prepared.plan, httpTextClient)
+        VersionsReportRenderer.render(prepared.plan, statuses)
     )
 
   def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
@@ -194,14 +194,7 @@ private[core] final class ResolvingBinaryInstallerService(
       load: => Either[ConfigLoadError, BinaryDistributionProfile],
       failure: String => ConfigLoadError
   ): Either[ConfigLoadError, BinaryDistributionProfile] =
-    val raw =
-      try load
-      catch case NonFatal(error) => Left(failure(Diagnostics.describe(error)))
-    raw match
-      case null        => Left(failure("profile source returned null"))
-      case Left(null)  => Left(failure("profile source returned null error"))
-      case Right(null) => Left(failure("profile source returned null profile"))
-      case other       => other
+    PortBoundary.invoke("profile source", "profile", failure)(load)
 
   private def profileLoadError(
       configPath: String,

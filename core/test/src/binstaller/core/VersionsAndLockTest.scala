@@ -13,6 +13,7 @@ import utest.*
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import scala.jdk.CollectionConverters.*
 import upickle.default.read
 import upickle.default.write
 
@@ -1037,7 +1038,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         )
       )
       val conflictRes = resolver.resolveDiscoveredChecksum(
-        conflictSpec,
+        conflictSpec.algorithm,
         conflictSpec.discover.get,
         "spec.plan[0].spec.download",
         ctx,
@@ -1055,7 +1056,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         )
       )
       val ambigRes = resolver.resolveDiscoveredChecksum(
-        ambigSpec,
+        ambigSpec.algorithm,
         ambigSpec.discover.get,
         "spec.plan[0].spec.download",
         ctx,
@@ -1084,7 +1085,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           None
         )
         resolver.resolveDiscoveredChecksum(
-          binstaller.config.ChecksumSpec.discovery(ChecksumAlgorithm.Sha256, disc),
+          ChecksumAlgorithm.Sha256,
           disc,
           "spec.plan[0].spec.download",
           ctx,
@@ -1094,61 +1095,101 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(discover("https://example.invalid/sums-b").value.map(_.value) == Some(digest(shaB)))
 
     test(
-      "LockedApplyProvenance.applyTo ignores malformed non-hex digests without bypassing Sha256Digest invariants"
+      "LockedApplyValidator rejects malformed or non-sha256 digests and ValidatedLockApply.applyTo overlays validated digests without overwriting manifest checksums"
     ):
-      val tempRoot = tempDirectory("core-lock-provenance-safe")
-      val tool     = directTool(tempRoot.resolve("apps/alpha")).copy(
-        download = ResolvedDownload(
-          url = "https://example.invalid/alpha",
-          filename = "alpha",
-          checksum = None,
-          archive = None
-        )
+      val tempRoot  = tempDirectory("core-lock-validated-apply")
+      val alphaSha  = "a" * 64
+      val betaSha   = "b" * 64
+      val betaCheck = ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digest(betaSha),
+        ResolvedChecksumSource.Configured
+      )
+      val alpha = directTool(tempRoot.resolve("apps/alpha")).copy(
+        name = toolName("alpha"),
+        download = ResolvedDownload("https://example.invalid/alpha", "alpha", None, None)
+      )
+      val beta = directTool(tempRoot.resolve("apps/beta")).copy(
+        name = toolName("beta"),
+        download = ResolvedDownload("https://example.invalid/beta", "beta", Some(betaCheck), None),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
       )
       val profile = binstaller.config.ConfigModule.loadString(twoToolYaml(tempRoot, "s.json")) match
         case Right(value) => value
         case Left(error)  => abort(s"unexpected config error: $error")
-      val prepared = PreparedPlan(
+      val fingerprint = ManifestFingerprint.profile(profile)
+      val prepared    = PreparedPlan(
         profile = profile,
         profileName = profile.metadata.name,
-        manifestFingerprint = ManifestFingerprint.profile(profile),
-        plan = ResolvedPlan(ResolvedPolicy.restricted(tempRoot.toString), Vector(tool))
+        manifestFingerprint = fingerprint,
+        plan = ResolvedPlan(ResolvedPolicy.restricted(tempRoot.toString), Vector(alpha, beta))
       )
-      val malformedLockTool = LockFileTool(
-        name = tool.name,
+      val lockPath     = tempRoot.resolve("binstaller.lock.json")
+      val betaLockTool = LockFileTool(
+        name = beta.name,
         resolvedVersion = Some("1.0.0"),
         versionProvenance = None,
-        downloadProvenance = UrlProvenance.direct(tool.download.url),
+        downloadProvenance = UrlProvenance.direct(beta.download.url),
         sizeBytes = Some(5L),
-        checksum = Some(LockFileChecksum("sha256", "not-a-valid-64-hex-digest")),
+        checksum = Some(LockFileChecksum("sha256", betaSha)),
         dynamicSource = false
       )
-      val provenance = LockedApplyProvenance(
-        tempRoot.resolve("binstaller.lock.json"),
-        Map(tool.name -> malformedLockTool)
-      )
-      val updated = provenance.applyTo(prepared)
-      assert(updated.plan.tools.head.download.checksum.isEmpty)
+      def saveLockForAlpha(checksum: LockFileChecksum): Unit =
+        val alphaLockTool = LockFileTool(
+          name = alpha.name,
+          resolvedVersion = Some("1.0.0"),
+          versionProvenance = None,
+          downloadProvenance = UrlProvenance.direct(alpha.download.url),
+          sizeBytes = Some(5L),
+          checksum = Some(checksum),
+          dynamicSource = false
+        )
+        val lockFile = LockFile(
+          schemaVersion = LockFile.schemaVersion,
+          profileName = profile.metadata.name,
+          manifestFingerprint = fingerprint,
+          tools = Vector(alphaLockTool, betaLockTool)
+        )
+        assert(LockFileStore.nio.save(lockPath, lockFile).isRight)
 
-      // Non-sha256 algorithm carrying a 64-hex string must also be ignored.
-      val wrongAlgoLockTool = malformedLockTool.copy(
-        checksum = Some(LockFileChecksum("sha512", "a" * 64))
-      )
-      val wrongAlgoUpdated = LockedApplyProvenance(
-        tempRoot.resolve("binstaller.lock.json"),
-        Map(tool.name -> wrongAlgoLockTool)
-      ).applyTo(prepared)
-      assert(wrongAlgoUpdated.plan.tools.head.download.checksum.isEmpty)
+      var metadataCalls                        = 0
+      val metadataClient: BinaryMetadataClient = url =>
+        metadataCalls += 1
+        val sha = if url == alpha.download.url then alphaSha else betaSha
+        Right(BinaryMetadata(Some(5L), UrlProvenance.direct(url), Some(digest(sha))))
 
-      // Valid sha256 digest is overlaid cleanly.
-      val validLockTool = malformedLockTool.copy(
-        checksum = Some(LockFileChecksum("sha256", "a" * 64))
+      saveLockForAlpha(LockFileChecksum("sha256", "not-a-valid-64-hex-digest"))
+      val malformedResult =
+        LockedApplyValidator.validate(prepared, lockPath, LockFileStore.nio, metadataClient)
+      assert(malformedResult.left.exists:
+        case LockedApplyError.Incompatible(_, msg) => msg.contains("invalid locked checksum")
+        case _                                     => false)
+      assert(metadataCalls == 0)
+
+      // Non-sha256 algorithm carrying a 64-hex string must also be rejected locally.
+      saveLockForAlpha(LockFileChecksum("sha512", alphaSha))
+      val wrongAlgoResult =
+        LockedApplyValidator.validate(prepared, lockPath, LockFileStore.nio, metadataClient)
+      assert(wrongAlgoResult.left.exists:
+        case LockedApplyError.Incompatible(_, msg) => msg.contains("invalid locked checksum")
+        case _                                     => false)
+      assert(metadataCalls == 0)
+
+      // Valid sha256 digests pass validation; applyTo overlays alpha and keeps beta's manifest source.
+      saveLockForAlpha(LockFileChecksum("sha256", alphaSha))
+      val validated =
+        LockedApplyValidator.validate(prepared, lockPath, LockFileStore.nio, metadataClient) match
+          case Right(value) => value
+          case Left(error)  => abort(s"unexpected lock validation error: $error")
+      val updated = validated.applyTo(prepared)
+      assert(
+        updated.plan.tools.head.download.checksum == Some(ResolvedChecksum(
+          ChecksumAlgorithm.Sha256,
+          digest(alphaSha),
+          ResolvedChecksumSource.Locked(lockPath.toAbsolutePath.normalize())
+        ))
       )
-      val validUpdated = LockedApplyProvenance(
-        tempRoot.resolve("binstaller.lock.json"),
-        Map(tool.name -> validLockTool)
-      ).applyTo(prepared)
-      assert(validUpdated.plan.tools.head.download.checksum.map(_.value) == Some(digest("a" * 64)))
+      assert(updated.plan.tools(1).download.checksum == Some(betaCheck))
 
     test(
       "LockedApplyValidator validates every selected tool locally before invoking metadataClient"
@@ -2550,10 +2591,19 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       def listEntries(dir: Path): java.util.Set[Path] =
         scala.util.Using.resource(Files.list(dir))(_.collect(java.util.stream.Collectors.toSet()))
 
-      val cwd          = Path.of("").toAbsolutePath.normalize()
-      val cwdParent    = Option(cwd.getParent)
-      val beforeCwd    = listEntries(cwd)
-      val beforeParent = cwdParent.map(listEntries)
+      def tempFiles(dir: Path): Set[Path] = scala.util.Using.resource(Files.list(dir)): stream =>
+        stream
+          .iterator()
+          .asScala
+          .filter: entry =>
+            val name = entry.getFileName.toString
+            name.startsWith(".") && name.contains(".tmp-")
+          .toSet
+
+      val cwd            = Path.of("").toAbsolutePath.normalize()
+      val cwdParent      = Option(cwd.getParent)
+      val beforeCwdTemps = tempFiles(cwd)
+      val beforeParent   = cwdParent.map(parent => parent -> tempFiles(parent))
 
       badNioPaths.foreach: badPath =>
         val expectedNormalized = badPath.toAbsolutePath.normalize()
@@ -2564,8 +2614,8 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           case other =>
             abort(s"expected WriteFailed for NioLockFileStore.save '$badPath', got $other")
 
-      assert(listEntries(cwd) == beforeCwd)
-      cwdParent.foreach(p => assert(beforeParent.contains(listEntries(p))))
+      assert((tempFiles(cwd) -- beforeCwdTemps).isEmpty)
+      beforeParent.foreach((parent, before) => assert((tempFiles(parent) -- before).isEmpty))
       assert(listEntries(subDir) == java.util.Set.of(tempCheckDir))
       assert(listEntries(tempCheckDir).isEmpty)
 
@@ -2830,3 +2880,92 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
             assert(path == normalizedLockPath)
             assert(message.contains("null"))
           case other => abort(s"expected SaveFailed for store.save $label, got $other")
+
+    test(
+      "GitHubReleaseVersions normalizes null HttpTextClient returns and VersionsReportRenderer renders purely"
+    ):
+      val tempRoot = tempDirectory("core-github-null-client")
+      val yaml     = githubReleaseYaml(tempRoot, "0.40.0")
+      val config   = writeConfig(tempRoot, yaml)
+      val plan     = resolve(yaml)
+      val repo     = GitHubRepo("jj-vcs", "jj")
+
+      val directGetTextCases: Vector[(String, String => Either[HttpTextError, String], String)] =
+        Vector(
+          (
+            "getText null",
+            _ => null.asInstanceOf[Either[HttpTextError, String]],
+            "HTTP text client returned null"
+          ),
+          (
+            "getText Left(null)",
+            _ => Left(null.asInstanceOf[HttpTextError]),
+            "HTTP text client returned null error"
+          ),
+          (
+            "getText Left(HttpTextError(_, null, None))",
+            url => Left(HttpTextError(url, null, None)),
+            "HTTP text client returned null error message"
+          ),
+          (
+            "getText Right(null)",
+            _ => Right(null.asInstanceOf[String]),
+            "HTTP text client returned null text"
+          )
+        )
+
+      directGetTextCases.foreach: (label, produce, expectedMessage) =>
+        val client = new HttpTextClient:
+          override def getText(url: String): Either[HttpTextError, String] = produce(url)
+
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Left(HttpTextError(url, "unused"))
+
+        GitHubReleaseVersions.latestTag(repo, client) match
+          case Left(message) => assert(message == expectedMessage)
+          case Right(tag)    => abort(s"expected Left for $label, got Right($tag)")
+        assert(
+          GitHubReleaseVersions.versionStatusByTool(plan, client) ==
+            Map(toolName("jujutsu") -> NewerVersionStatus.Unknown)
+        )
+        val result = testResolvingService(httpTextClient = client).versions(applyOptions(config))
+        assert(result.status == InstallerRunStatus.Succeeded)
+        assert(versionSummaryRowExists(result.lines, "jujutsu", "0.40.0", "?"))
+
+      val provenanceNullCases
+          : Vector[(String, String => Either[HttpTextError, HttpTextResponse])] = Vector(
+        "provenance null" -> (_ => null.asInstanceOf[Either[HttpTextError, HttpTextResponse]]),
+        "provenance Left(null)" -> (_ => Left(null.asInstanceOf[HttpTextError])),
+        "provenance Left(HttpTextError(null, null, null))" ->
+          (_ => Left(HttpTextError(null, null, null))),
+        "provenance Right(null)" -> (_ => Right(null.asInstanceOf[HttpTextResponse])),
+        "provenance Right(HttpTextResponse(null, _))" ->
+          (url => Right(HttpTextResponse(null, UrlProvenance.direct(url))))
+      )
+
+      provenanceNullCases.foreach: (label, produce) =>
+        val client = new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            produce(url)
+
+        GitHubReleaseVersions.latestTag(repo, client) match
+          case Left(message) =>
+            assert(message != null)
+            assert(message.nonEmpty)
+            assert(!message.contains("invalid GitHub release JSON"))
+          case Right(tag) => abort(s"expected Left for $label, got Right($tag)")
+        assert(
+          GitHubReleaseVersions.versionStatusByTool(plan, client) ==
+            Map(toolName("jujutsu") -> NewerVersionStatus.Unknown)
+        )
+
+      // Pure rendering with precomputed statuses requires no HTTP client.
+      val rendered = VersionsReportRenderer.render(
+        plan,
+        Map(toolName("jujutsu") -> NewerVersionStatus.Available("v0.41.0"))
+      )
+      assert(rendered.status == InstallerRunStatus.Succeeded)
+      assert(versionSummaryRowExists(rendered.lines, "jujutsu", "0.40.0", "v0.41.0"))
+      assert(rendered.versionRows == Vector(
+        VersionSummaryRow("jujutsu", "0.40.0", NewerVersionStatus.Available("v0.41.0"))
+      ))

@@ -17,33 +17,46 @@ private[core] object PathSyntaxRules:
 
   private val valid: Either[Violation, Unit] = Right(())
 
+  private val flagNonTrim: Int   = 1 << 0
+  private val flagControl: Int   = 1 << 1
+  private val flagBackslash: Int = 1 << 2
+  private val flagTraversal: Int = 1 << 3
+
   /** The first syntax violation in `value`, or `Right(())` when the syntax is clean. */
   def validate(value: String): Either[Violation, Unit] =
     if value == null then Left(Violation.Empty)
-    else
-      val len          = value.length
-      var hasNonTrim   = false
-      var hasControl   = false
-      var hasBackslash = false
-      var hasTraversal = false
-      var segStart     = 0
-      var index        = 0
-      while index < len do
-        val ch = value.charAt(index)
-        if ch > ' ' then hasNonTrim = true
-        if Character.isISOControl(ch) then hasControl = true
-        else if ch == '\\' then hasBackslash = true
-        else if ch == '/' then
-          if isTraversalSegment(value, segStart, index) then hasTraversal = true
-          segStart = index + 1
-        index += 1
-      if !hasNonTrim then Left(Violation.Empty)
-      else if hasControl then Left(Violation.ControlCharacters)
-      else if hasBackslash then Left(Violation.Backslashes)
-      else if isDrivePrefixed(value) then Left(Violation.DrivePrefixed)
-      else if hasTraversal || isTraversalSegment(value, segStart, len) then
-        Left(Violation.TraversalSegments)
-      else valid
+    else validateNonNull(value)
+
+  private def validateNonNull(value: String): Either[Violation, Unit] =
+    val len      = value.length
+    var flags    = 0
+    var segStart = 0
+    var index    = 0
+    while index < len do
+      val ch = value.charAt(index)
+      flags |= charFlag(ch)
+      if ch == '/' then
+        if isTraversalSegment(value, segStart, index) then flags |= flagTraversal
+        segStart = index + 1
+      index += 1
+    if isTraversalSegment(value, segStart, len) then flags |= flagTraversal
+    classifyViolation(value, flags)
+
+  private def charFlag(ch: Char): Int =
+    val nonTrim = if ch > ' ' then flagNonTrim else 0
+    val hazard  =
+      if Character.isISOControl(ch) then flagControl
+      else if ch == '\\' then flagBackslash
+      else 0
+    nonTrim | hazard
+
+  private def classifyViolation(value: String, flags: Int): Either[Violation, Unit] =
+    if (flags & flagNonTrim) == 0 then Left(Violation.Empty)
+    else if (flags & flagControl) != 0 then Left(Violation.ControlCharacters)
+    else if (flags & flagBackslash) != 0 then Left(Violation.Backslashes)
+    else if isDrivePrefixed(value) then Left(Violation.DrivePrefixed)
+    else if (flags & flagTraversal) != 0 then Left(Violation.TraversalSegments)
+    else valid
 
   /**
    * Whether `value` is already a canonical relative POSIX path (no leading/trailing slash, no empty

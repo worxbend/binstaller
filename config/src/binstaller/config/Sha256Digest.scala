@@ -27,20 +27,25 @@ object Sha256Digest:
   /** Parse 64 hexadecimal characters, in either case, into a lowercase digest. */
   def fromString(value: String): Either[String, Sha256Digest] =
     if value == null || value.length != hexLength then Left(invalidMessage)
-    else
-      var index        = 0
-      var hasUppercase = false
-      var valid        = true
-      while index < hexLength && valid do
-        val ch = value.charAt(index)
-        if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') then ()
-        else if ch >= 'A' && ch <= 'F' then hasUppercase = true
-        else valid = false
-        index += 1
-      if !valid then Left(invalidMessage)
-      else
-        val normalized = if hasUppercase then value.toLowerCase(java.util.Locale.ROOT) else value
-        Right(Sha256Digest(normalized))
+    else parseHex(value)
+
+  private def parseHex(value: String): Either[String, Sha256Digest] =
+    var index        = 0
+    var hasUppercase = false
+    var valid        = true
+    while index < hexLength && valid do
+      val ch = value.charAt(index)
+      if isUpperHexDigit(ch) then hasUppercase = true
+      else if !isLowerHexDigit(ch) then valid = false
+      index += 1
+    if !valid then Left(invalidMessage)
+    else if hasUppercase then Right(Sha256Digest(value.toLowerCase(java.util.Locale.ROOT)))
+    else Right(Sha256Digest(value))
+
+  private def isLowerHexDigit(ch: Char): Boolean =
+    (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+
+  private def isUpperHexDigit(ch: Char): Boolean = ch >= 'A' && ch <= 'F'
 
   private val invalidMessage: String = "sha256 digest must be 64 hexadecimal characters"
 

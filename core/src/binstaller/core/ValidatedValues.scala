@@ -114,21 +114,26 @@ private[core] object NetworkTargetGuard:
   private def parseCanonicalIpv4(host: String): Option[Array[Byte]] =
     val parts = host.split("\\.", -1)
     if parts.length != 4 then None
+    else parseCanonicalIpv4Parts(parts)
+
+  private def parseCanonicalIpv4Parts(parts: Array[String]): Option[Array[Byte]] =
+    val bytes = Array.ofDim[Byte](4)
+    var index = 0
+    var valid = true
+    while index < 4 && valid do
+      val octet = parseIpv4Octet(parts(index))
+      if octet < 0 then valid = false
+      else bytes(index) = octet.toByte
+      index += 1
+    if valid then Some(bytes) else None
+
+  private def parseIpv4Octet(part: String): Int =
+    val len = part.length
+    if len == 0 || len > 3 || (len > 1 && part.charAt(0) == '0') || !part.forall(isAsciiDigit) then
+      -1
     else
-      val bytes = Array.ofDim[Byte](4)
-      var index = 0
-      var valid = true
-      while index < 4 && valid do
-        val part = parts(index)
-        if part.isEmpty || part.length > 3 || (part.length > 1 && part.charAt(0) == '0') ||
-          !part.forall(isAsciiDigit)
-        then valid = false
-        else
-          val value = part.toInt
-          if value > 255 then valid = false
-          else bytes(index) = value.toByte
-        index += 1
-      if valid then Some(bytes) else None
+      val value = part.toInt
+      if value <= 255 then value else -1
 
   private def parseIpv6Literal(host: String): Option[Array[Byte]] =
     if host.isEmpty || host.contains('%') then None

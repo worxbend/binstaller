@@ -7,7 +7,6 @@ import binstaller.config.ToolName
 
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
-import scala.util.control.NonFatal
 
 private[core] final case class LockBuildError(toolName: ToolName, message: String)
 
@@ -53,17 +52,41 @@ private[core] object LockFileBuilder:
   def inspectMetadata(
       metadataClient: BinaryMetadataClient,
       url: String
+  ): Either[BinaryMetadataError, BinaryMetadata] = PortBoundary
+    .invoke("binary metadata client", "metadata", BinaryMetadataError(url, _))(
+      metadataClient.metadata(url)
+    )
+    .left.map(normalizeMetadataError(url, _))
+    .flatMap(validateMetadata(url, _))
+
+  private def normalizeMetadataError(
+      url: String,
+      error: BinaryMetadataError
+  ): BinaryMetadataError = BinaryMetadataError(
+    url = if error.url == null then url else error.url,
+    message =
+      if error.message == null then "binary metadata client returned null error message"
+      else error.message,
+    provenance = PortBoundary.normalizeOptionalProvenance(error.provenance)
+  )
+
+  private def validateMetadata(
+      url: String,
+      metadata: BinaryMetadata
   ): Either[BinaryMetadataError, BinaryMetadata] =
-    val raw =
-      try metadataClient.metadata(url)
-      catch case NonFatal(error) => Left(BinaryMetadataError(url, Diagnostics.describe(error)))
-    raw match
-      case null        => Left(BinaryMetadataError(url, "binary metadata client returned null"))
-      case Right(null) =>
-        Left(BinaryMetadataError(url, "binary metadata client returned null metadata"))
-      case Left(null) =>
-        Left(BinaryMetadataError(url, "binary metadata client returned null error"))
-      case other => other
+    val problem =
+      if metadata.provenance == null then Some("binary metadata client returned null provenance")
+      else if !PortBoundary.isValidProvenance(metadata.provenance) then
+        Some("binary metadata client returned invalid provenance")
+      else
+        optionProblem(metadata.sizeBytes, "sizeBytes")
+          .orElse(optionProblem(metadata.sha256, "sha256"))
+    problem.map(BinaryMetadataError(url, _)).toLeft(metadata)
+
+  private def optionProblem(value: Option[?], fieldName: String): Option[String] = value match
+    case null       => Some(s"binary metadata client returned null $fieldName")
+    case Some(null) => Some(s"binary metadata client returned null $fieldName value")
+    case _          => None
 
   def build(
       prepared: PreparedPlan,

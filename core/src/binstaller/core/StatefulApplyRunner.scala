@@ -5,43 +5,35 @@ import binstaller.config.ToolName
 import java.nio.file.Path
 import scala.collection.mutable
 
-private[core] object StatefulApplyRunner:
+private[core] final class StatefulApplyRunner(
+    installer: DirectBinaryInstaller,
+    stateStore: ApplyStateStore
+):
+
+  import StatefulApplyRunner.MutableToolState
+  import StatefulApplyRunner.PersistenceState
+  import StatefulApplyRunner.requiresVerifiedMetadata
+  import StatefulApplyRunner.validateState
 
   def run(
       options: InstallerOptions,
       prepared: PreparedPlan,
-      installer: DirectBinaryInstaller,
-      stateStore: ApplyStateStore,
       eventContext: InstallerEventContext
   ): InstallerResult = StatePathResolver.resolveSelected(options, prepared.plan, stateStore) match
     case Left(error) => InstallerResult(
         Vector(ApplyStateError.render(error, prepared.plan.redactions)),
         InstallerRunStatus.Failed
       )
-    case Right(resolvedStateFile) => runWithResolvedState(
-        options,
-        prepared,
-        resolvedStateFile,
-        installer,
-        stateStore,
-        eventContext
-      )
+    case Right(resolvedStateFile) =>
+      runWithResolvedState(options, prepared, resolvedStateFile, eventContext)
 
-  private[core] def runWithResolvedState(
+  def runWithResolvedState(
       options: InstallerOptions,
       prepared: PreparedPlan,
       resolvedStateFile: Option[ResolvedStateFile],
-      installer: DirectBinaryInstaller,
-      stateStore: ApplyStateStore,
       eventContext: InstallerEventContext
   ): InstallerResult = resolvedStateFile match
-    case None => runWithHooks(
-        prepared.plan,
-        options,
-        eventContext,
-        ApplyLifecycleHooks.stateless,
-        installer
-      )
+    case None => runWithHooks(prepared.plan, options, eventContext, ApplyLifecycleHooks.stateless)
     case Some(ResolvedStateFile(rawPath, statePath)) =>
       val safePath = RenderSafety.display(rawPath, prepared.plan.redactions)
       eventContext.emit(InstallerEvent.LogLine(
@@ -50,28 +42,26 @@ private[core] object StatefulApplyRunner:
         _
       ))
       eventContext.emit(InstallerEvent.StateLoading(safePath, _))
-      loadInitialState(statePath, options.resetState, prepared, stateStore) match
+      loadInitialState(statePath, options.resetState, prepared) match
         case Left(error) => InstallerResult(
             Vector(ApplyStateError.render(error, prepared.plan.redactions)),
             InstallerRunStatus.Failed
           )
         case Right(state) =>
-          val session = StatefulRunSession(statePath, state, prepared, options, stateStore)
-          runWithState(session, installer, eventContext)
+          val session = StatefulRunSession(statePath, state, prepared, options)
+          runWithState(session, eventContext)
 
   private final case class StatefulRunSession(
       path: Path,
       initialState: ApplyState,
       prepared: PreparedPlan,
-      options: InstallerOptions,
-      stateStore: ApplyStateStore
+      options: InstallerOptions
   )
 
   private def loadInitialState(
       statePath: Path,
       resetState: ResetState,
-      prepared: PreparedPlan,
-      stateStore: ApplyStateStore
+      prepared: PreparedPlan
   ): Either[ApplyStateError, ApplyState] = resetState match
     case ResetState.Enabled =>
       Right(ApplyState.empty(prepared.profileName, prepared.manifestFingerprint))
@@ -81,46 +71,20 @@ private[core] object StatefulApplyRunner:
         case None => Right(ApplyState.empty(prepared.profileName, prepared.manifestFingerprint))
         case Some(state) => validateState(statePath, state, prepared)
 
-  private def validateState(
-      path: Path,
-      state: ApplyState,
-      prepared: PreparedPlan
-  ): Either[ApplyStateError, ApplyState] =
-    if state.schemaVersion != ApplyState.schemaVersion then
-      Left(ApplyStateError.UnsupportedSchema(path, ApplyState.schemaVersion, state.schemaVersion))
-    else if state.profileName == prepared.profileName &&
-      state.manifestFingerprint == prepared.manifestFingerprint
-    then Right(state)
-    else
-      Left(
-        ApplyStateError.IncompatibleState(
-          path,
-          prepared.profileName,
-          state.profileName,
-          prepared.manifestFingerprint,
-          state.manifestFingerprint
-        )
-      )
-
-  private enum PersistenceState:
-    case Clean, Dirty, Failed
-
   private def runWithState(
       session: StatefulRunSession,
-      installer: DirectBinaryInstaller,
       eventContext: InstallerEventContext
   ): InstallerResult =
     val plan          = session.prepared.plan
     val safeStatePath = RenderSafety.display(session.path.toString, plan.redactions)
     val hooks         = StatefulLifecycleHooks(session, safeStatePath)
-    runWithHooks(plan, session.options, eventContext, hooks, installer)
+    runWithHooks(plan, session.options, eventContext, hooks)
 
   private def runWithHooks(
       plan: ResolvedPlan,
       options: InstallerOptions,
       eventContext: InstallerEventContext,
-      hooks: ApplyLifecycleHooks,
-      installer: DirectBinaryInstaller
+      hooks: ApplyLifecycleHooks
   ): InstallerResult =
     val context = ApplyRunContext(
       policy = plan.policy,
@@ -146,12 +110,14 @@ private[core] object StatefulApplyRunner:
 
     val stateFilePath: Option[String] = Some(safeStatePath)
 
-    override def preSkipReason(
+    override def evaluatePreSkip(
         tool: ResolvedTool,
         fileSystem: InstallPathProbe & InstalledMetadataPort
-    ): Option[String] =
-      if completedAndPresent(tool, fileSystem) then Some("already completed in state")
-      else None
+    ): PreSkipDecision =
+      if !hasMatchingCompletedEntry(tool) then PreSkipDecision.CheckOnDisk
+      else if isCompletedInstallPresent(tool, fileSystem) then
+        PreSkipDecision.Skip("already completed in state")
+      else PreSkipDecision.Install
 
     override def onVerifiedSkip(tool: ResolvedTool): Unit =
       val existing         = toolState.find(tool.name)
@@ -178,7 +144,7 @@ private[core] object StatefulApplyRunner:
         _
       ))
       toolState.update(terminal)
-      ApplyStateStoreOps.save(session.stateStore, session.path, toolState.snapshot()) match
+      ApplyStateStoreOps.save(stateStore, session.path, toolState.snapshot()) match
         case Right(()) =>
           if persistenceState != PersistenceState.Failed then
             persistenceState = PersistenceState.Clean
@@ -192,11 +158,20 @@ private[core] object StatefulApplyRunner:
     // prior state-store save already failed.
     override def finish(): Option[ApplyStateError] = persistenceState match
       case PersistenceState.Dirty => ApplyStateStoreOps.save(
-          session.stateStore,
+          stateStore,
           session.path,
           toolState.snapshot()
         ).left.toOption
       case PersistenceState.Clean | PersistenceState.Failed => None
+
+    private def hasMatchingCompletedEntry(tool: ResolvedTool): Boolean = initialToolsByName
+      .get(tool.name)
+      .exists: saved =>
+        saved.status == ApplyStateToolStatus.Completed &&
+          saved.installDir.contains(tool.installDir) &&
+          // The manifest fingerprint does not move when a version resolver starts returning a new
+          // release, but the resolved URL does. A row without a recorded download keeps skipping.
+          saved.download.forall(_.initialUrl == tool.download.url)
 
     /**
      * Whether a tool recorded as completed is still actually installed.
@@ -204,27 +179,55 @@ private[core] object StatefulApplyRunner:
      * This is a business rule — "may apply skip this tool?" — so it asks the injected filesystem
      * ports rather than `java.nio.file.Files` directly.
      */
-    private def completedAndPresent(
+    private def isCompletedInstallPresent(
         tool: ResolvedTool,
         fileSystem: InstallPathProbe & InstalledMetadataPort
-    ): Boolean = initialToolsByName
-      .get(tool.name)
-      .exists: saved =>
-        val metadataVerification =
-          if requiresVerifiedMetadata(tool, session.options.lockedApply) then
-            InstalledToolProbe.MetadataVerification.Required
-          else InstalledToolProbe.MetadataVerification.IfPresent
-        saved.status == ApplyStateToolStatus.Completed &&
-        saved.installDir.contains(tool.installDir) &&
-        // The manifest fingerprint does not move when a version resolver starts returning a new
-        // release, but the resolved URL does. A row without a recorded download keeps skipping.
-        saved.download.forall(_.initialUrl == tool.download.url) &&
-        InstalledToolProbe.isStatefulInstallPresent(
-          tool,
-          fileSystem,
-          metadataVerification,
-          appsDir = Some(appsDir)
+    ): Boolean =
+      val metadataVerification =
+        if requiresVerifiedMetadata(tool, session.options.lockedApply) then
+          InstalledToolProbe.MetadataVerification.Required
+        else InstalledToolProbe.MetadataVerification.IfPresent
+      InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        fileSystem,
+        metadataVerification,
+        appsDir = Some(appsDir)
+      )
+
+private[core] object StatefulApplyRunner:
+
+  def run(
+      options: InstallerOptions,
+      prepared: PreparedPlan,
+      installer: DirectBinaryInstaller,
+      stateStore: ApplyStateStore,
+      eventContext: InstallerEventContext
+  ): InstallerResult =
+    StatefulApplyRunner(installer, stateStore).run(options, prepared, eventContext)
+
+  private def validateState(
+      path: Path,
+      state: ApplyState,
+      prepared: PreparedPlan
+  ): Either[ApplyStateError, ApplyState] =
+    if state.schemaVersion != ApplyState.schemaVersion then
+      Left(ApplyStateError.UnsupportedSchema(path, ApplyState.schemaVersion, state.schemaVersion))
+    else if state.profileName == prepared.profileName &&
+      state.manifestFingerprint == prepared.manifestFingerprint
+    then Right(state)
+    else
+      Left(
+        ApplyStateError.IncompatibleState(
+          path,
+          prepared.profileName,
+          state.profileName,
+          prepared.manifestFingerprint,
+          state.manifestFingerprint
         )
+      )
+
+  private enum PersistenceState:
+    case Clean, Dirty, Failed
 
   private def requiresVerifiedMetadata(
       tool: ResolvedTool,

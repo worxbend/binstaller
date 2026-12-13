@@ -76,14 +76,13 @@ private[config] object ConfigLoader:
     var lineNumber        = 1
     var firstOverlongLine = 0
     while index < length && totalCodePoints <= maxYamlCodePoints do
-      val ch = yaml.charAt(index)
-      if ch == '\n' || ch == '\r' then
-        val step =
-          if ch == '\r' && index + 1 < length && yaml.charAt(index + 1) == '\n' then 2 else 1
-        totalCodePoints += step
+      val ch        = yaml.charAt(index)
+      val lineBreak = lineBreakCharCount(yaml, index, length, ch)
+      if lineBreak > 0 then
+        totalCodePoints += lineBreak
         lineCodePoints = 0
         lineNumber += 1
-        index += step
+        index += lineBreak
       else
         totalCodePoints += 1
         lineCodePoints += 1
@@ -99,6 +98,12 @@ private[config] object ConfigLoader:
         s"YAML line $firstOverlongLine exceeds the limit of $maxYamlLineCodePoints characters"
       ))
     else Right(yaml)
+
+  private def lineBreakCharCount(text: String, index: Int, length: Int, ch: Char): Int =
+    if ch == '\n' then 1
+    else if ch != '\r' then 0
+    else if index + 1 < length && text.charAt(index + 1) == '\n' then 2
+    else 1
 
   private def codePointCharCount(text: String, index: Int, length: Int, ch: Char): Int =
     if Character.isHighSurrogate(ch) && index + 1 < length &&
@@ -137,7 +142,7 @@ private[config] object ConfigLoader:
     catch
       case error: YamlEngineException =>
         Left(ConfigLoadError.ParseFailed(Diagnostics.describe(error)))
-      // snakeyaml-engine 3.0.1 has no nesting-depth setting, so a deeply nested document can
+      // snakeyaml-engine 3.2 has no nesting-depth setting, so a deeply nested document can
       // overflow the parser's own recursion before convertYaml's depth guard is ever reached.
       // StackOverflowError is an Error, so Try/NonFatal would let it escape uncaught.
       case _: StackOverflowError =>

@@ -45,11 +45,13 @@ private[core] final class ToolInstallFinalizer(
       appsDir: String,
       tool: ResolvedTool,
       stagedInstall: StagedInstall
-  ): Either[ToolInstallError, Unit] = InstallStageSupport
-    .rejectIntermediateSymlinkUnderAppsDir(appsDir, tool, fileSystem)(
-      ToolInstallError.ReplacementFailed(tool.name, _)
-    )
-    .flatMap: _ =>
-      InstallStageSupport.isolateFileSystem(ToolInstallError.ReplacementFailed(tool.name, _)):
-        fileSystem.replaceInstall(stagedInstall).left.map: error =>
-          ToolInstallError.ReplacementFailed(tool.name, error.message)
+  ): Either[ToolInstallError, Unit] =
+    val onFailure = ToolInstallError.ReplacementFailed(tool.name, _)
+    InstallStageSupport
+      .rejectIntermediateSymlinkUnderAppsDir(appsDir, tool, fileSystem)(onFailure)
+      .flatMap: _ =>
+        InstallStageSupport.isolateFileSystemUnit(
+          onFailure = onFailure,
+          mapError = (error: InstallFileSystemError.ReplacementFailed) =>
+            onFailure(InstallStageSupport.nonNullFileSystemMessage(error.message))
+        )(fileSystem.replaceInstall(stagedInstall))

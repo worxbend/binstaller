@@ -2222,3 +2222,435 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(sixtyFiveLines.head == "  stderr: ... omitted 25 earlier line(s)")
       assert(sixtyFiveLines(1) == "  stderr: err-26")
       assert(sixtyFiveLines.last == "  stderr: err-65")
+
+    test(
+      "custom BinaryDownloadClient inner null fields fail cleanly, discard temp files, and never throw NPE"
+    ):
+      val tempRoot = tempDirectory("core-download-inner-nulls")
+      val appsDir  = Files.createDirectories(tempRoot.resolve("apps"))
+      val alphaDir = appsDir.resolve("alpha")
+      val betaDir  = appsDir.resolve("beta")
+      val alpha    = directTool(alphaDir)
+      val beta     = directTool(betaDir).copy(
+        name = toolName("beta"),
+        download = alpha.download.copy(url = "https://example.invalid/beta", filename = "beta"),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val validDigest = digest(Sha256.digest("alpha-payload".getBytes(StandardCharsets.UTF_8)))
+      val policy      = ResolvedPolicy.restricted(appsDir.toString).copy(
+        continueOnError = binstaller.config.PolicyOverride.Enabled
+      )
+
+      val cases: Vector[
+        (String, (String, Path) => Either[BinaryDownloadError, BinaryDownloadArtifact], String)
+      ] = Vector(
+        (
+          "left-null-fields",
+          (_, _) => Left(BinaryDownloadError(null, null, null)),
+          "download client returned null error message"
+        ),
+        (
+          "left-null-provenance",
+          (url, _) => Left(BinaryDownloadError(url, "upstream error", null)),
+          "upstream error"
+        ),
+        (
+          "left-some-null-provenance",
+          (url, _) => Left(BinaryDownloadError(url, "upstream error", Some(null))),
+          "upstream error"
+        ),
+        (
+          "left-invalid-provenance",
+          (url, _) =>
+            Left(BinaryDownloadError(url, "upstream error", Some(UrlProvenance(null, url, null)))),
+          "upstream error"
+        ),
+        (
+          "right-null-path",
+          (url, _) =>
+            Right(BinaryDownloadArtifact(null, UrlProvenance.direct(url), validDigest, 5L)),
+          "download client returned null artifact path"
+        ),
+        (
+          "right-null-sha256",
+          (url, file) => Right(BinaryDownloadArtifact(file, UrlProvenance.direct(url), null, 5L)),
+          "download client returned null sha256"
+        ),
+        (
+          "right-null-provenance",
+          (_, file) => Right(BinaryDownloadArtifact(file, null, validDigest, 5L)),
+          "download client returned null provenance"
+        ),
+        (
+          "right-invalid-provenance",
+          (url, file) =>
+            Right(BinaryDownloadArtifact(
+              file,
+              UrlProvenance(url, null, Vector.empty),
+              validDigest,
+              5L
+            )),
+          "download client returned invalid provenance"
+        )
+      )
+
+      cases.foreach: (label, reply, expectedSubstring) =>
+        val existingAlpha = alphaDir.resolve("bin/alpha")
+        Files.createDirectories(existingAlpha.getParent)
+        Files.writeString(existingAlpha, "existing-alpha")
+        val tempFile = Files.createTempFile(tempRoot, s"$label-", ".bin")
+        Files.writeString(tempFile, "alpha-payload")
+
+        val client = new BinaryDownloadClient:
+          def downloadArtifactWithProvenance(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+            if url == alpha.download.url then reply(url, tempFile)
+            else
+              val betaFile = Files.createTempFile(tempRoot, s"$label-beta-", ".bin")
+              Files.writeString(betaFile, "beta-payload")
+              Right(BinaryDownloadArtifact(
+                betaFile,
+                UrlProvenance.direct(url),
+                digest(Sha256.digest("beta-payload".getBytes(StandardCharsets.UTF_8))),
+                "beta-payload".length.toLong
+              ))
+
+        val installer  = DirectBinaryInstaller(client, InstallFileSystem.nio)
+        val syncResult = installer.installTool(alpha)
+        syncResult match
+          case Left(err @ ToolInstallError.DownloadFailed(toolId, url, msg, None)) =>
+            assert(toolId == alpha.name)
+            assert(url == alpha.download.url)
+            assert(msg.contains(expectedSubstring))
+            assert(ToolInstallError.render(err).contains(expectedSubstring))
+          case other => abort(s"expected normalized DownloadFailed for $label, got $other")
+        assert(Files.readString(existingAlpha) == "existing-alpha")
+        if label.startsWith("right-") && label != "right-null-path" then
+          assert(!Files.exists(tempFile))
+
+        // Recreate tempFile for the plan run under continueOnError.
+        val planTempFile = Files.createTempFile(tempRoot, s"$label-plan-", ".bin")
+        Files.writeString(planTempFile, "alpha-payload")
+        val planClient = new BinaryDownloadClient:
+          def downloadArtifactWithProvenance(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+            if url == alpha.download.url then reply(url, planTempFile)
+            else
+              val betaFile = Files.createTempFile(tempRoot, s"$label-plan-beta-", ".bin")
+              Files.writeString(betaFile, "beta-payload")
+              Right(BinaryDownloadArtifact(
+                betaFile,
+                UrlProvenance.direct(url),
+                digest(Sha256.digest("beta-payload".getBytes(StandardCharsets.UTF_8))),
+                "beta-payload".length.toLong
+              ))
+        val planInstaller = DirectBinaryInstaller(planClient, InstallFileSystem.nio)
+        val planResult    = planInstaller.installPlanWithContext(
+          ResolvedPlan(policy, Vector(alpha, beta)),
+          ApplyRunContext(
+            policy = policy,
+            redactions = SensitiveValueRedactions.empty,
+            applyParallelism = parallelism(2)
+          )
+        )
+        assert(planResult.status == InstallerRunStatus.Failed)
+        assert(planResult.lines.exists(line =>
+          line.contains("failed alpha: download:") && line.contains(expectedSubstring)
+        ))
+        assert(Files.readString(existingAlpha) == "existing-alpha")
+        assert(Files.readString(betaDir.resolve("bin/beta")) == "beta-payload")
+        if label.startsWith("right-") && label != "right-null-path" then
+          assert(!Files.exists(planTempFile))
+
+    test(
+      "custom InstallFileSystem returning null, Left(null), Right(null), or partial StagedInstall maps to typed ToolInstallError"
+    ):
+      val tempRoot        = tempDirectory("core-null-fs-ports")
+      val appsDir         = Files.createDirectories(tempRoot.resolve("apps"))
+      val alphaDir        = appsDir.resolve("alpha")
+      val archiveDir      = appsDir.resolve("archive-alpha")
+      val alpha           = directTool(alphaDir)
+      val archiveToolSpec = archiveTool(
+        archiveDir,
+        ArchiveType.TarGz,
+        files = Vector("pkg/alpha" -> "bin/alpha")
+      )
+      val policy     = ResolvedPolicy.restricted(appsDir.toString)
+      val directCli  = FakeBinaryDownloadClient.success("alpha".getBytes(StandardCharsets.UTF_8))
+      val archiveCli =
+        FakeBinaryDownloadClient.success(tarGzArchive(Vector("pkg/alpha" -> "alpha")))
+      val dummyStage = Files.createDirectories(tempRoot.resolve("dummy-stage"))
+
+      val stageBadReturns: Vector[
+        (String, () => Either[InstallFileSystemError.StagingFailed, StagedInstall], String)
+      ] = Vector(
+        (
+          "null",
+          () => null.asInstanceOf[Either[InstallFileSystemError.StagingFailed, StagedInstall]],
+          "filesystem returned null"
+        ),
+        (
+          "left-null",
+          () => Left(null.asInstanceOf[InstallFileSystemError.StagingFailed]),
+          "filesystem returned null error"
+        ),
+        (
+          "left-null-message",
+          () => Left(InstallFileSystemError.StagingFailed(null)),
+          "filesystem returned null error message"
+        ),
+        (
+          "right-null",
+          () => Right(null.asInstanceOf[StagedInstall]),
+          "filesystem returned null staged install"
+        ),
+        (
+          "right-null-stagingDir",
+          () => Right(StagedInstall(null, alphaDir)),
+          "filesystem returned staged install with null stagingDir"
+        ),
+        (
+          "right-null-installDir",
+          () => Right(StagedInstall(dummyStage, null)),
+          "filesystem returned staged install with null installDir"
+        )
+      )
+
+      // 1) stageDirectBinaryFromFile -> StagingFailed
+      stageBadReturns.foreach: (label, reply, expectedMsg) =>
+        val fs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def stageDirectBinaryFromFile(
+              installDir: Path,
+              createDirectories: Vector[String],
+              executablePath: String,
+              artifact: Path
+          ): Either[InstallFileSystemError.StagingFailed, StagedInstall] = reply()
+        val res = DirectBinaryInstaller(directCli, fs).installTool(alpha)
+        assert(res match
+          case Left(ToolInstallError.StagingFailed(_, msg)) => msg == expectedMsg &&
+            !msg.contains("NullPointerException")
+          case other =>
+            abort(s"expected StagingFailed($expectedMsg) for direct $label, got $other"))
+
+      // 2) stageArchiveFromFile -> ArchiveExtractionFailed (sync and plan paths)
+      stageBadReturns.foreach: (label, reply, expectedMsg) =>
+        val fs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def stageArchiveFromFile(
+              installDir: Path,
+              createDirectories: Vector[String],
+              archive: ResolvedArchive,
+              artifact: Path
+          ): Either[InstallFileSystemError.StagingFailed, StagedInstall] = reply()
+        val installer = DirectBinaryInstaller(archiveCli, fs)
+        val syncRes   = installer.installTool(archiveToolSpec)
+        assert(syncRes match
+          case Left(ToolInstallError.ArchiveExtractionFailed(_, msg)) => msg == expectedMsg &&
+            !msg.contains("NullPointerException")
+          case other =>
+            abort(s"expected ArchiveExtractionFailed($expectedMsg) for archive $label, got $other"))
+        val planRes = installer.installPlan(ResolvedPlan(policy, Vector(archiveToolSpec)))
+        assert(planRes.status == InstallerRunStatus.Failed)
+        assert(planRes.lines.exists(line =>
+          line.contains("archive extraction:") && line.contains(expectedMsg)
+        ))
+
+      // 3) writeInstalledMetadata -> StagingFailed (including Right(null) which previously succeeded)
+      val metaBadReturns: Vector[
+        (String, () => Either[InstallFileSystemError.StagingFailed, InstalledMetadata], String)
+      ] = Vector(
+        (
+          "null",
+          () => null.asInstanceOf[Either[InstallFileSystemError.StagingFailed, InstalledMetadata]],
+          "filesystem returned null"
+        ),
+        (
+          "left-null",
+          () => Left(null.asInstanceOf[InstallFileSystemError.StagingFailed]),
+          "filesystem returned null error"
+        ),
+        (
+          "left-null-message",
+          () => Left(InstallFileSystemError.StagingFailed(null)),
+          "filesystem returned null error message"
+        ),
+        (
+          "right-null",
+          () => Right(null.asInstanceOf[InstalledMetadata]),
+          "filesystem returned null installed metadata"
+        )
+      )
+      metaBadReturns.foreach: (label, reply, expectedMsg) =>
+        val fs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def writeInstalledMetadata(
+              stagedInstall: StagedInstall,
+              version: String,
+              artifactSha256: binstaller.config.Sha256Digest
+          ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] = reply()
+        val res = DirectBinaryInstaller(directCli, fs).installTool(alpha)
+        assert(res match
+          case Left(ToolInstallError.StagingFailed(_, msg)) => msg == expectedMsg
+          case other                                        =>
+            abort(s"expected StagingFailed($expectedMsg) for metadata $label, got $other"))
+        assert(!hasStagedInstall(appsDir, "alpha"))
+
+      // 4) applyExecutableModes -> StagingFailed on null/Left(null)/Right(null) and normalized ModeApplicationFailed
+      val modeBadReturns: Vector[
+        (String, () => Either[InstallFileSystemError.ModeApplicationFailed, Unit], String)
+      ] = Vector(
+        (
+          "null",
+          () => null.asInstanceOf[Either[InstallFileSystemError.ModeApplicationFailed, Unit]],
+          "filesystem returned null"
+        ),
+        (
+          "left-null",
+          () => Left(null.asInstanceOf[InstallFileSystemError.ModeApplicationFailed]),
+          "filesystem returned null error"
+        ),
+        (
+          "right-null",
+          () =>
+            Right(null).asInstanceOf[Either[InstallFileSystemError.ModeApplicationFailed, Unit]],
+          "filesystem returned null result"
+        )
+      )
+      modeBadReturns.foreach: (label, reply, expectedMsg) =>
+        val fs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def applyExecutableModes(
+              stagedInstall: StagedInstall,
+              executables: Vector[ExecutableModeRequest]
+          ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] = reply()
+        val res = DirectBinaryInstaller(directCli, fs).installTool(alpha)
+        assert(res match
+          case Left(ToolInstallError.StagingFailed(_, msg)) => msg == expectedMsg
+          case other => abort(s"expected StagingFailed($expectedMsg) for mode $label, got $other"))
+        assert(!hasStagedInstall(appsDir, "alpha"))
+
+      val modeNullFieldsFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
+          Left(InstallFileSystemError.ModeApplicationFailed(null, null, null))
+      val modeNullRes = DirectBinaryInstaller(directCli, modeNullFieldsFs).installTool(alpha)
+      assert(modeNullRes match
+        case Left(
+              err @ ToolInstallError.ModeApplicationFailed(_, "<unknown>", "<unknown>", msg)
+            ) => msg == "filesystem returned null error message" &&
+          ToolInstallError.render(err).contains(msg)
+        case other => abort(s"expected normalized ModeApplicationFailed, got $other"))
+      assert(!hasStagedInstall(appsDir, "alpha"))
+
+      // 5) replaceInstall -> ReplacementFailed
+      val replaceBadReturns: Vector[
+        (String, () => Either[InstallFileSystemError.ReplacementFailed, Unit], String)
+      ] = Vector(
+        (
+          "null",
+          () => null.asInstanceOf[Either[InstallFileSystemError.ReplacementFailed, Unit]],
+          "filesystem returned null"
+        ),
+        (
+          "left-null",
+          () => Left(null.asInstanceOf[InstallFileSystemError.ReplacementFailed]),
+          "filesystem returned null error"
+        ),
+        (
+          "left-null-message",
+          () => Left(InstallFileSystemError.ReplacementFailed(null)),
+          "filesystem returned null error message"
+        ),
+        (
+          "right-null",
+          () => Right(null).asInstanceOf[Either[InstallFileSystemError.ReplacementFailed, Unit]],
+          "filesystem returned null result"
+        )
+      )
+      replaceBadReturns.foreach: (label, reply, expectedMsg) =>
+        val fs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def replaceInstall(
+              stagedInstall: StagedInstall
+          ): Either[InstallFileSystemError.ReplacementFailed, Unit] = reply()
+        val res = DirectBinaryInstaller(directCli, fs).installTool(alpha)
+        assert(res match
+          case Left(ToolInstallError.ReplacementFailed(_, msg)) => msg == expectedMsg
+          case other                                            =>
+            abort(s"expected ReplacementFailed($expectedMsg) for replace $label, got $other"))
+        assert(!hasStagedInstall(appsDir, "alpha"))
+
+      // 6) createLocalSymlink returning Right(null) -> SymlinkFailed
+      val localSymlinkTool = directTool(
+        alphaDir,
+        symlinks = Vector(ResolvedSymlink("bin/a", "bin/alpha", SymlinkPrivilege.User))
+      )
+      val localLinkFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def createLocalSymlink(
+            installRoot: Path,
+            path: Path,
+            target: Path
+        ): Either[String, Unit] = Right(null).asInstanceOf[Either[String, Unit]]
+      val localLinkRes = SymlinkInstaller.create(
+        policy,
+        localSymlinkTool,
+        RecordingCommandExecutor(),
+        SudoCredentialProvider.unavailable,
+        localLinkFs
+      )
+      assert(localLinkRes match
+        case Left(ToolInstallError.SymlinkFailed(_, _, _, msg)) => msg ==
+            "filesystem returned null result"
+        case other => abort(s"expected SymlinkFailed for local symlink Right(null), got $other"))
+
+      // 7) CommandExecutor returning Right(null) -> SymlinkFailed on both probe and sudo ln
+      val sudoLinkTool = directTool(
+        Files.createDirectories(appsDir.resolve("sudo-alpha")),
+        symlinks = Vector(
+          ResolvedSymlink(
+            tempRoot.resolve("sudo-bin/alpha").toString,
+            "bin/alpha",
+            SymlinkPrivilege.Sudo
+          )
+        )
+      )
+      val sudoPolicy = policy.copy(allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled)
+      val probeRightNullExec = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          Right(null).asInstanceOf[Either[CommandExecutionError, Unit]]
+      val probeRes = SymlinkInstaller.create(
+        sudoPolicy,
+        sudoLinkTool,
+        probeRightNullExec,
+        SudoCredentialProvider.unavailable,
+        InstallFileSystem.nio
+      )
+      assert(probeRes match
+        case Left(ToolInstallError.SymlinkFailed(_, _, _, msg)) =>
+          msg.contains("command executor returned null result")
+        case other => abort(s"expected SymlinkFailed for probe Right(null), got $other"))
+
+      val issuedPassword  = SudoPassword.fromString("sudo-right-null-secret")
+      val lnCreds         = RecordingSudoCredentialProvider(Right(issuedPassword))
+      val lnRightNullExec = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          if spec.argv.contains("true") then
+            Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+          else Right(null).asInstanceOf[Either[CommandExecutionError, Unit]]
+      val lnRes = SymlinkInstaller.create(
+        sudoPolicy,
+        sudoLinkTool,
+        lnRightNullExec,
+        lnCreds,
+        InstallFileSystem.nio
+      )
+      assert(lnRes match
+        case Left(ToolInstallError.SymlinkFailed(_, _, _, msg)) =>
+          msg.contains("command executor returned null result")
+        case other => abort(s"expected SymlinkFailed for sudo ln Right(null), got $other"))
+      assert(lnCreds.requests.size == 1)
+      val destroyedErr = assertThrows[IllegalStateException]:
+        issuedPassword.secret.writeLineTo(new java.io.ByteArrayOutputStream())
+      assert(Option(destroyedErr.getMessage).exists(_.contains("destroyed")))

@@ -28,8 +28,7 @@ object VersionTransition:
       targetVersion: String
   ): VersionTransition =
     val validToolName        = Objects.requireNonNull(toolName, "toolName must not be null")
-    val validPreviousVersion =
-      Objects.requireNonNull(previousVersion, "previousVersion must not be null")
+    val validPreviousVersion = requirePreviousVersion(previousVersion, "previousVersion")
     val validTargetVersion = Objects.requireNonNull(targetVersion, "targetVersion must not be null")
     val outcome            = validPreviousVersion match
       case None                                     => VersionTransitionOutcome.Installed
@@ -49,15 +48,17 @@ object VersionTransition:
     val validTransition = Objects.requireNonNull(transition, "transition must not be null")
     val validToolName   =
       Objects.requireNonNull(validTransition.toolName, "transition.toolName must not be null")
-    val validPrevious = Objects.requireNonNull(
-      validTransition.previousVersion,
-      "transition.previousVersion must not be null"
+    val validPrevious =
+      requirePreviousVersion(validTransition.previousVersion, "transition.previousVersion")
+    val validTarget = Objects.requireNonNull(
+      validTransition.targetVersion,
+      "transition.targetVersion must not be null"
     )
     val validOutcome =
       Objects.requireNonNull(validTransition.outcome, "transition.outcome must not be null")
     val tool     = RenderSafety.terminalLine(validToolName.value, redactions)
     val previous = RenderSafety.terminalLine(validPrevious.getOrElse("none"), redactions)
-    val target   = RenderSafety.terminalLine(validTransition.targetVersion, redactions)
+    val target   = RenderSafety.terminalLine(validTarget, redactions)
     s"$tool: $previous -> $target (${outcomeLabel(validOutcome)})"
 
   /** Stable lowercase label for a transition outcome. */
@@ -68,6 +69,17 @@ object VersionTransition:
       case VersionTransitionOutcome.Reinstalled => "reinstalled"
       case VersionTransitionOutcome.Skipped     => "skipped"
       case VersionTransitionOutcome.Failed      => "failed"
+
+  private def requirePreviousVersion(
+      previousVersion: Option[String],
+      label: String
+  ): Option[String] =
+    val valid = Objects.requireNonNull(previousVersion, s"$label must not be null")
+    valid match
+      case Some(value) =>
+        val _ = Objects.requireNonNull(value, s"$label must not contain null")
+        valid
+      case None => valid
 
   private[core] def targetVersion(
       tool: ResolvedTool,

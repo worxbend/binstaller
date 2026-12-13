@@ -180,12 +180,21 @@ private[core] final class ToolArtifactPreparer(
       stagedInstall: StagedInstall,
       artifactSha256: Sha256Digest
   ): Either[ToolInstallError, Unit] =
-    InstallStageSupport.isolateFileSystem(ToolInstallError.StagingFailed(tool.name, _)):
-      fileSystem
-        .writeInstalledMetadata(stagedInstall, ResolvedVersion.render(tool.version), artifactSha256)
-        .map(_ => ())
-        .left
-        .map(error => ToolInstallError.StagingFailed(tool.name, error.message))
+    val onFailure = ToolInstallError.StagingFailed(tool.name, _)
+    InstallStageSupport
+      .isolateFileSystemValue(
+        valueLabel = "installed metadata",
+        onFailure = onFailure,
+        mapError = (error: InstallFileSystemError.StagingFailed) =>
+          onFailure(InstallStageSupport.nonNullFileSystemMessage(error.message))
+      )(
+        fileSystem.writeInstalledMetadata(
+          stagedInstall,
+          ResolvedVersion.render(tool.version),
+          artifactSha256
+        )
+      )
+      .map(_ => ())
 
   private def prepareStagedInstall(
       tool: ResolvedTool,
@@ -208,25 +217,21 @@ private[core] final class ToolArtifactPreparer(
     val progressObserver =
       ApplyEventAdapter.downloadProgressObserver(tool, options.eventContext, options.redactions)
     options.tracker.onDownloadStarted(tool.name)
-    val result =
-      try
-        downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver) match
-          case null => Left(BinaryDownloadError(tool.download.url, "download client returned null"))
-          case Left(null) =>
-            Left(BinaryDownloadError(tool.download.url, "download client returned null error"))
-          case Right(null) =>
-            Left(BinaryDownloadError(tool.download.url, "download client returned null artifact"))
-          case other => other
-      catch
-        case NonFatal(error) =>
-          Left(BinaryDownloadError(tool.download.url, Diagnostics.describe(error)))
+    val raw = PortBoundary.invoke(
+      "download client",
+      "artifact",
+      BinaryDownloadError(tool.download.url, _)
+    )(downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver))
     // Mark finished before emitting DownloadFailed so an interruption while reporting a failed
     // sibling download cannot also emit a spurious onDownloadCancelled for the same tool.
     // Fatal interruption/cancellation during the download itself escapes above, keeping the tool
     // tracked as active so OrderedToolPreparer emits onDownloadCancelled exclusively for genuinely
     // in-flight downloads.
     options.tracker.onDownloadFinished(tool.name)
-    result.left.map: error =>
+    val normalized = raw.left
+      .map(normalizeDownloadError(tool.download.url, _))
+      .flatMap(validateDownloadArtifact(tool.download.url, _))
+    normalized.left.map: error =>
       val safeUrl     = RenderSafety.display(error.url, options.redactions)
       val safeMessage = RenderSafety.display(error.message, options.redactions)
       options.eventContext.emitDownloadFailed(tool.name, safeUrl, safeMessage)
@@ -236,6 +241,32 @@ private[core] final class ToolArtifactPreparer(
         safeMessage,
         error.provenance
       )
+
+  private def normalizeDownloadError(
+      url: String,
+      error: BinaryDownloadError
+  ): BinaryDownloadError = BinaryDownloadError(
+    url = Option(error.url).getOrElse(url),
+    message = Option(error.message).getOrElse("download client returned null error message"),
+    provenance = PortBoundary.normalizeOptionalProvenance(error.provenance)
+  )
+
+  private def validateDownloadArtifact(
+      url: String,
+      artifact: BinaryDownloadArtifact
+  ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+    val problem =
+      if artifact.path == null then Some("download client returned null artifact path")
+      else if artifact.sha256 == null then Some("download client returned null sha256")
+      else if artifact.provenance == null then Some("download client returned null provenance")
+      else if !PortBoundary.isValidProvenance(artifact.provenance) then
+        Some("download client returned invalid provenance")
+      else None
+    problem match
+      case Some(message) =>
+        artifact.discard()
+        Left(BinaryDownloadError(url, message))
+      case None => Right(artifact)
 
   private def verifyChecksum(
       tool: ResolvedTool,
@@ -272,17 +303,15 @@ private[core] final class ToolArtifactPreparer(
       tool: ResolvedTool,
       archive: ResolvedArchive,
       artifact: Path
-  ): Either[ToolInstallError, StagedInstall] =
-    InstallStageSupport.isolateFileSystem(ToolInstallError.ArchiveExtractionFailed(tool.name, _)):
-      fileSystem
-        .stageArchiveFromFile(
-          Path.of(tool.installDir),
-          tool.createDirectories,
-          archive,
-          artifact
-        )
-        .left
-        .map(error => ToolInstallError.ArchiveExtractionFailed(tool.name, error.message))
+  ): Either[ToolInstallError, StagedInstall] = InstallStageSupport.isolateFileSystemStage(
+    ToolInstallError.ArchiveExtractionFailed(tool.name, _)
+  ):
+    fileSystem.stageArchiveFromFile(
+      Path.of(tool.installDir),
+      tool.createDirectories,
+      archive,
+      artifact
+    )
 
   private def stageDirectBinary(
       tool: ResolvedTool,
@@ -290,16 +319,13 @@ private[core] final class ToolArtifactPreparer(
   ): Either[ToolInstallError, StagedInstall] = tool.executables.headOption match
     case None                  => Left(ToolInstallError.MissingExecutable(tool.name, "<none>"))
     case Some(firstExecutable) =>
-      InstallStageSupport.isolateFileSystem(ToolInstallError.StagingFailed(tool.name, _)):
-        fileSystem
-          .stageDirectBinaryFromFile(
-            Path.of(tool.installDir),
-            tool.createDirectories,
-            firstExecutable.path,
-            artifact
-          )
-          .left
-          .map(error => ToolInstallError.StagingFailed(tool.name, error.message))
+      InstallStageSupport.isolateFileSystemStage(ToolInstallError.StagingFailed(tool.name, _)):
+        fileSystem.stageDirectBinaryFromFile(
+          Path.of(tool.installDir),
+          tool.createDirectories,
+          firstExecutable.path,
+          artifact
+        )
 
   private def applyModes(
       tool: ResolvedTool,
@@ -308,6 +334,13 @@ private[core] final class ToolArtifactPreparer(
     val modes = tool.executables.map: executable =>
       ExecutableModeRequest(executable.path, ExecutableInstallMode.fromConfig(executable.mode))
 
-    InstallStageSupport.isolateFileSystem(ToolInstallError.StagingFailed(tool.name, _)):
-      fileSystem.applyExecutableModes(stagedInstall, modes).left.map: error =>
-        ToolInstallError.ModeApplicationFailed(tool.name, error.path, error.mode, error.message)
+    InstallStageSupport.isolateFileSystemUnit(
+      onFailure = ToolInstallError.StagingFailed(tool.name, _),
+      mapError = (error: InstallFileSystemError.ModeApplicationFailed) =>
+        ToolInstallError.ModeApplicationFailed(
+          tool.name,
+          Option(error.path).getOrElse("<unknown>"),
+          Option(error.mode).getOrElse("<unknown>"),
+          InstallStageSupport.nonNullFileSystemMessage(error.message)
+        )
+    )(fileSystem.applyExecutableModes(stagedInstall, modes))

@@ -61,15 +61,12 @@ private[core] object SymlinkInstaller:
       yield ()
 
     private def createLocalLink(path: Path, target: Path): Either[ToolInstallError, Unit] =
-      val result =
-        try
-          fileSystem.createLocalSymlink(installRoot, path, target) match
-            case null       => Left("filesystem returned null")
-            case Left(null) => Left("filesystem returned null error")
-            case Right(_)   => Right(())
-            case left       => left
-        catch case NonFatal(error) => Left(Diagnostics.describe(error))
-      result.left.map(symlinkFailed(path, target, _))
+      PortBoundary
+        .invokeUnit[String]("filesystem", identity)(
+          fileSystem.createLocalSymlink(installRoot, path, target)
+        )
+        .left
+        .map(symlinkFailed(path, target, _))
 
     private def createSudoSymlink(symlink: ResolvedSymlink): Either[ToolInstallError, Unit] =
       policy.allowSudoSymlinks match
@@ -161,7 +158,7 @@ private[core] object SymlinkInstaller:
       requestSudoCredentials(request) match
         case Right(password) =>
           try runSudoCommand(path, target, passwordSudoSpec(cwd, path, target, password))
-          finally if password != null then password.destroy()
+          finally password.destroy()
         case Left(SudoCredentialError.Canceled) =>
           Left(ToolInstallError.SudoCredentialCanceled(tool.name, path.toString, target.toString))
         case Left(SudoCredentialError.Unavailable(message)) =>
@@ -174,17 +171,14 @@ private[core] object SymlinkInstaller:
 
     private def requestSudoCredentials(
         request: SudoCredentialRequest
-    ): Either[SudoCredentialError, SudoPassword] =
-      val raw =
-        try sudoCredentials.requestSudoPassword(request)
-        catch
-          case NonFatal(error) => Left(SudoCredentialError.Unavailable(Diagnostics.describe(error)))
-      raw match
-        case null => Left(SudoCredentialError.Unavailable("sudo credential provider returned null"))
-        case Right(null) =>
-          Left(SudoCredentialError.Unavailable("sudo credential provider returned null password"))
-        case Left(null) =>
-          Left(SudoCredentialError.Unavailable("sudo credential provider returned null error"))
+    ): Either[SudoCredentialError, SudoPassword] = PortBoundary
+      .invoke("sudo credential provider", "password", SudoCredentialError.Unavailable.apply)(
+        sudoCredentials.requestSudoPassword(request)
+      )
+      .left
+      .map:
+        case SudoCredentialError.Unavailable(null) =>
+          SudoCredentialError.Unavailable("sudo credential provider returned null error message")
         case other => other
 
     private def runSudoCommand(
@@ -196,18 +190,16 @@ private[core] object SymlinkInstaller:
       symlinkFailed(path, target, rendered)
 
     private def executeCommand(spec: CommandSpec): Either[CommandExecutionError, Unit] =
-      val raw =
-        try commandExecutor.run(spec)
-        catch
-          case NonFatal(error) =>
-            val safeInput = CommandInput.forSpec(spec)
-            Left(CommandExecutionError(spec, safeInput.redact(Diagnostics.describe(error)), None))
-      raw match
-        case null       => Left(CommandExecutionError(spec, "command executor returned null", None))
-        case Left(null) =>
-          Left(CommandExecutionError(spec, "command executor returned null error", None))
-        case Right(_) => Right(())
-        case left     => left
+      PortBoundary.invokeUnitWithThrown(
+        portName = "command executor",
+        onFailure = CommandExecutionError(spec, _, None),
+        onThrown = error =>
+          CommandExecutionError(
+            spec,
+            CommandInput.forSpec(spec).redact(Diagnostics.describe(error)),
+            None
+          )
+      )(commandExecutor.run(spec))
 
     private def neutralSudoCwd(): Path =
       val root = Path.of("/")

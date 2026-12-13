@@ -34,8 +34,24 @@ object ConfigModuleTest extends TestSuite:
       // downloaded binary is trusted is a plain `==` rather than a case-insensitive compare of a
       // normalized value against an unnormalized one.
       val upper = "0A745198DE24545D0055CD8414BC8D2BA10363EF5F5D38369EA1B399671CC083"
-      assert(Sha256Digest.fromString(upper).map(_.value) == Right(upper.toLowerCase))
-      assert(Sha256Digest.fromString("not-a-digest").isLeft)
+      val lower = upper.toLowerCase(java.util.Locale.ROOT)
+      assert(Sha256Digest.fromString(upper).map(_.value) == Right(lower))
+      assert(Sha256Digest.fromString(lower).exists(_.value eq lower))
+      assert(Sha256Digest.fromString("not-a-digest") ==
+        Left("sha256 digest must be 64 hexadecimal characters"))
+      // Verify length and ASCII character-range boundaries around 0-9, A-F, and a-f.
+      Vector(
+        "a" * 63,
+        "a" * 65,
+        ("a" * 63) + "/",
+        ("a" * 63) + ":",
+        ("a" * 63) + "@",
+        ("a" * 63) + "G",
+        ("a" * 63) + "`",
+        ("a" * 63) + "g"
+      ).foreach: bad =>
+        assert(Sha256Digest.fromString(bad) ==
+          Left("sha256 digest must be 64 hexadecimal characters"))
 
     test("literal checksum construction exposes only a literal source"):
       val value    = digest("a" * 64)
@@ -1533,8 +1549,14 @@ object ConfigModuleTest extends TestSuite:
       ))
 
     test(
-      "ManifestPath.isAtOrUnder and hasAncestorIn agree across root, nested, sibling, and special-key paths"
+      "ManifestPath.hasAncestorIn agrees with reference oracle across root, nested, sibling, and special-key paths"
     ):
+      def isAtOrUnder(path: String, ancestor: String): Boolean = ancestor == "$" ||
+        path == ancestor ||
+        (path.length > ancestor.length &&
+          path.startsWith(ancestor) &&
+          (path.charAt(ancestor.length) == '.' || path.charAt(ancestor.length) == '['))
+
       val cases = Vector(
         ("spec.plan[0].name", "$", true),
         ("$", "$", true),
@@ -1556,7 +1578,7 @@ object ConfigModuleTest extends TestSuite:
         ("plain", "", false)
       )
       cases.foreach: (path, ancestor, expected) =>
-        assert(ManifestPath.isAtOrUnder(path, ancestor) == expected)
+        assert(isAtOrUnder(path, ancestor) == expected)
         assert(ManifestPath.hasAncestorIn(path, Set(ancestor)) == expected)
         assert(!ManifestPath.hasAncestorIn(path, Set.empty))
 
@@ -1591,7 +1613,7 @@ object ConfigModuleTest extends TestSuite:
       do
         assert(
           ManifestPath.hasAncestorIn(path, ancestors) ==
-            ancestors.exists(ManifestPath.isAtOrUnder(path, _))
+            ancestors.exists(isAtOrUnder(path, _))
         )
 
     test("ProfileValidator handles empty and non-empty failedDecoderPaths consistently"):

@@ -1221,7 +1221,42 @@ object BinaryInstallerApiTest extends TestSuite:
         ToolSelection(only = Vector.empty, skip = null)
       ))
 
-      val svc = installer(http)
+      val nullOnlyEntrySelection = ToolSelection(Vector(null), Vector.empty)
+      val nullSkipEntrySelection = ToolSelection(Vector.empty, Vector(null))
+      assertNpe("selection.only must not contain null entries")(PlanResolver.resolve(
+        profile,
+        validOpts,
+        http,
+        nullOnlyEntrySelection
+      ))
+      assertNpe("selection.skip must not contain null entries")(PlanResolver.resolve(
+        profile,
+        validOpts,
+        http,
+        nullSkipEntrySelection
+      ))
+
+      val svc                  = installer(http)
+      val nullOnlyEntryPlanReq = PlanRequest(ProfileInput.Yaml(profileYaml), nullOnlyEntrySelection)
+      val nullSkipEntryLockReq = LockRequest(
+        ProfileInput.Yaml(profileYaml),
+        Path.of("/tmp/consumer-null-sel.lock.json"),
+        nullSkipEntrySelection
+      )
+      val nullOnlyEntryLegacyOpts = legacyOptions().copy(selection = nullOnlyEntrySelection)
+      val nullSkipEntryLegacyOpts = legacyOptions().copy(selection = nullSkipEntrySelection)
+      assertNpe("request.selection.only must not contain null entries")(
+        svc.plan(nullOnlyEntryPlanReq)
+      )
+      assertNpe("request.selection.skip must not contain null entries")(
+        svc.lock(nullSkipEntryLockReq)
+      )
+      assertNpe("options.selection.only must not contain null entries")(
+        svc.versions(nullOnlyEntryLegacyOpts)
+      )
+      assertNpe("options.selection.skip must not contain null entries")(
+        svc.versions(nullSkipEntryLegacyOpts)
+      )
       assertNpe("request.selection")(svc.plan(PlanRequest(ProfileInput.Yaml(profileYaml), null)))
       assertNpe("request.selection.only")(svc.plan(PlanRequest(
         ProfileInput.Yaml(profileYaml),
@@ -1795,6 +1830,10 @@ object BinaryInstallerApiTest extends TestSuite:
       assertNpeMessage("previousVersion must not be null")(
         VersionTransition.forCompleted(alpha, null, "1.0.0")
       )
+      val someNullPrevVersion: Option[String] = Some(null)
+      assertNpeMessage("previousVersion must not contain null")(
+        VersionTransition.forCompleted(alpha, someNullPrevVersion, "1.0.0")
+      )
       assertNpeMessage("targetVersion must not be null")(
         VersionTransition.forCompleted(alpha, None, null)
       )
@@ -1804,12 +1843,28 @@ object BinaryInstallerApiTest extends TestSuite:
         VersionTransition(null, None, "1.0.0", VersionTransitionOutcome.Installed)
       val nullPrevTransition =
         VersionTransition(alpha, null, "1.0.0", VersionTransitionOutcome.Installed)
+      val someNullPrevTransition =
+        VersionTransition(alpha, someNullPrevVersion, "1.0.0", VersionTransitionOutcome.Installed)
+      val nullTargetTransition =
+        VersionTransition(alpha, None, null, VersionTransitionOutcome.Installed)
       val nullOutcomeTransition = VersionTransition(alpha, None, "1.0.0", null)
       assertNpeMessage("transition.toolName must not be null")(
         VersionTransition.render(nullToolTransition)
       )
       assertNpeMessage("transition.previousVersion must not be null")(
         VersionTransition.render(nullPrevTransition)
+      )
+      assertNpeMessage("transition.previousVersion must not contain null")(
+        VersionTransition.render(someNullPrevTransition)
+      )
+      assertNpeMessage("transition.previousVersion must not contain null")(
+        VersionTransition.render(someNullPrevTransition, redactions)
+      )
+      assertNpeMessage("transition.targetVersion must not be null")(
+        VersionTransition.render(nullTargetTransition)
+      )
+      assertNpeMessage("transition.targetVersion must not be null")(
+        VersionTransition.render(nullTargetTransition, redactions)
       )
       assertNpeMessage("transition.outcome must not be null")(
         VersionTransition.render(nullOutcomeTransition)
@@ -2224,6 +2279,770 @@ object BinaryInstallerApiTest extends TestSuite:
         assert(result.lines.exists(line =>
           line.contains("state write failed") && line.contains(expectedMessage)
         ))
+
+    test(
+      "custom HttpTextClient returning inner null fields fails cleanly in PlanResolver.resolve"
+    ):
+      val versionUrl  = "https://example.invalid/alpha-version"
+      val checksumUrl = "https://example.invalid/SHA256SUMS"
+      val dynamicYaml = s"""apiVersion: binstaller.io/v1alpha1
+                           |kind: BinaryDistributionProfile
+                           |metadata:
+                           |  name: consumer-http-nulls
+                           |spec:
+                           |  policy:
+                           |    appsDir: /tmp/binstaller-consumer-api/apps
+                           |  vars: {}
+                           |  versions:
+                           |    alpha:
+                           |      resolver:
+                           |        type: http-text
+                           |        url: $versionUrl
+                           |  plan:
+                           |    - name: alpha
+                           |      kind: binary-tool
+                           |      spec:
+                           |        versionRef: alpha
+                           |        installDir: /tmp/binstaller-consumer-api/apps/alpha
+                           |        download:
+                           |          url: https://example.invalid/alpha
+                           |          filename: alpha
+                           |          checksum:
+                           |            algorithm: sha256
+                           |            discover:
+                           |              type: sha256sum
+                           |              url: $checksumUrl
+                           |        executables:
+                           |          - path: bin/alpha
+                           |""".stripMargin
+      val profile = ConfigModule.loadString(dynamicYaml) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected load error: $error")
+
+      val invalidProvenances = Vector(
+        UrlProvenance(null, versionUrl, Vector.empty),
+        UrlProvenance(versionUrl, null, Vector.empty),
+        UrlProvenance(versionUrl, versionUrl, null),
+        UrlProvenance(versionUrl, versionUrl, Vector(null)),
+        UrlProvenance(versionUrl, versionUrl, Vector(UrlRedirectHop(null, versionUrl, 302))),
+        UrlProvenance(versionUrl, versionUrl, Vector(UrlRedirectHop(versionUrl, null, 302)))
+      )
+      val baseHttpNullCases
+          : Vector[(String, String => Either[HttpTextError, HttpTextResponse], String)] = Vector(
+        (
+          "left-null-fields",
+          _ => Left(HttpTextError(null, null, null)),
+          "HTTP text client returned null error message"
+        ),
+        (
+          "left-some-null-provenance",
+          url => Left(HttpTextError(url, "upstream failed", Some(null))),
+          "upstream failed"
+        ),
+        (
+          "left-invalid-provenance",
+          url => Left(HttpTextError(url, "upstream failed", Some(UrlProvenance(null, url, null)))),
+          "upstream failed"
+        ),
+        (
+          "right-null-text",
+          url => Right(HttpTextResponse(null, UrlProvenance.direct(url))),
+          "HTTP text client returned null text"
+        ),
+        (
+          "right-null-provenance",
+          _ => Right(HttpTextResponse("1.0.0", null)),
+          "HTTP text client returned null provenance"
+        )
+      )
+      val httpNullCases = baseHttpNullCases ++ invalidProvenances.zipWithIndex.map:
+        (badProv, idx) =>
+          (
+            s"right-invalid-provenance-$idx",
+            (_: String) => Right(HttpTextResponse("1.0.0", badProv)),
+            "HTTP text client returned invalid provenance"
+          )
+
+      httpNullCases.foreach: (label, respond, expectedSubstring) =>
+        val client = new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            respond(url)
+        PlanResolver.resolve(profile, testResolutionOptions, client) match
+          case Left(ResolvePlanError.ValidationFailed(errors)) =>
+            assert(errors.exists(error =>
+              error.path == "spec.versions.alpha.resolver.url" &&
+                error.message.contains(expectedSubstring)
+            ))
+            assert(errors.exists(error =>
+              error.path == "spec.plan[0].spec.download.checksum.discover.url" &&
+                error.message.contains(expectedSubstring)
+            ))
+          case other => throw new java.lang.AssertionError(
+              s"expected ValidationFailed for $label, got $other"
+            )
+
+    test(
+      "custom BinaryMetadataClient returning inner null fields fails cleanly across lock and --locked plan/apply"
+    ):
+      val validDigest = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val lockTarget   = Path.of("consumer-metadata-nulls.lock.json")
+      val validBacking = scala.collection.mutable.HashMap.empty[Path, LockFile]
+      val validStore   = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] =
+          validBacking.get(path).toRight(LockFileError.Missing(path))
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+          val _ = validBacking.put(path, lockFile)
+          Right(())
+
+      val initialLock = installer(ThrowingHttpTextClient(), lockFileStore = validStore)
+        .lock(LockRequest(ProfileInput.Yaml(profileYaml), lockTarget))
+      assert(initialLock.isRight)
+
+      val metadataNullCases: Vector[
+        (String, String => Either[BinaryMetadataError, BinaryMetadata], String)
+      ] = Vector(
+        (
+          "left-null-fields",
+          _ => Left(BinaryMetadataError(null, null, null)),
+          "binary metadata client returned null error message"
+        ),
+        (
+          "left-some-null-provenance",
+          url => Left(BinaryMetadataError(url, "metadata boom", Some(null))),
+          "metadata boom"
+        ),
+        (
+          "left-invalid-provenance",
+          url =>
+            Left(BinaryMetadataError(url, "metadata boom", Some(UrlProvenance(null, url, null)))),
+          "metadata boom"
+        ),
+        (
+          "right-null-provenance",
+          _ => Right(BinaryMetadata(Some(1L), null, Some(validDigest))),
+          "binary metadata client returned null provenance"
+        ),
+        (
+          "right-invalid-provenance-url",
+          url =>
+            Right(BinaryMetadata(
+              Some(1L),
+              UrlProvenance(url, null, Vector.empty),
+              Some(validDigest)
+            )),
+          "binary metadata client returned invalid provenance"
+        ),
+        (
+          "right-invalid-provenance-hop",
+          url =>
+            Right(BinaryMetadata(
+              Some(1L),
+              UrlProvenance(url, url, Vector(UrlRedirectHop(url, null, 302))),
+              Some(validDigest)
+            )),
+          "binary metadata client returned invalid provenance"
+        ),
+        (
+          "right-null-sizeBytes",
+          url => Right(BinaryMetadata(null, UrlProvenance.direct(url), Some(validDigest))),
+          "binary metadata client returned null sizeBytes"
+        ),
+        (
+          "right-some-null-sizeBytes",
+          url =>
+            Right(BinaryMetadata(
+              Some(null).asInstanceOf[Option[Long]],
+              UrlProvenance.direct(url),
+              Some(validDigest)
+            )),
+          "binary metadata client returned null sizeBytes value"
+        ),
+        (
+          "right-null-sha256",
+          url => Right(BinaryMetadata(Some(1L), UrlProvenance.direct(url), null)),
+          "binary metadata client returned null sha256"
+        ),
+        (
+          "right-some-null-sha256",
+          url => Right(BinaryMetadata(Some(1L), UrlProvenance.direct(url), Some(null))),
+          "binary metadata client returned null sha256 value"
+        )
+      )
+
+      val lockedOpts = legacyOptions(
+        lockPath = lockTarget.toString,
+        lockedApply = LockedApplyMode.Enabled
+      )
+
+      metadataNullCases.foreach: (label, inspect, expectedSubstring) =>
+        val brokenMetadata: BinaryMetadataClient = url => inspect(url)
+        val service                              = installer(
+          ThrowingHttpTextClient(),
+          metadataClient = brokenMetadata,
+          lockFileStore = validStore
+        )
+
+        service.lock(LockRequest(ProfileInput.Yaml(profileYaml), lockTarget)) match
+          case Left(LockCommandError.InspectionFailed(_, message)) =>
+            assert(message.contains(expectedSubstring))
+          case other => throw new java.lang.AssertionError(
+              s"expected InspectionFailed for $label, got $other"
+            )
+
+        val lockedPlan = service.plan(lockedOpts)
+        assert(lockedPlan.status == InstallerRunStatus.Failed)
+        assert(lockedPlan.lines.exists(_.contains(expectedSubstring)))
+
+        val lockedApply = service.apply(lockedOpts)
+        assert(lockedApply.status == InstallerRunStatus.Failed)
+        assert(lockedApply.lines.exists(_.contains(expectedSubstring)))
+
+    test(
+      "custom ApplyStateStore returning structurally invalid ApplyState records fails with DecodeFailed"
+    ):
+      val alphaName = ToolName.fromString("alpha").toOption.get
+      val validProv = UrlProvenance.direct("https://example.invalid/alpha-1.0.0")
+      val validTool = ApplyStateTool(
+        name = alphaName,
+        status = ApplyStateToolStatus.Completed,
+        installDir = Some("/tmp/binstaller-consumer-api/apps/alpha"),
+        message = None,
+        download = Some(validProv)
+      )
+      val invalidStates: Vector[(String, ApplyState)] = Vector(
+        "null-profileName" -> ApplyState(ApplyState.schemaVersion, null, "fp", Vector.empty),
+        "null-manifestFingerprint" ->
+          ApplyState(ApplyState.schemaVersion, "consumer-api", null, Vector.empty),
+        "null-tools"        -> ApplyState(ApplyState.schemaVersion, "consumer-api", "fp", null),
+        "null-tool-element" ->
+          ApplyState(ApplyState.schemaVersion, "consumer-api", "fp", Vector(null)),
+        "null-tool-name" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(name = null))
+        ),
+        "null-tool-status" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(status = null))
+        ),
+        "null-tool-installDir" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(installDir = null))
+        ),
+        "some-null-installDir" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(installDir = Some(null)))
+        ),
+        "null-tool-message" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(message = null))
+        ),
+        "some-null-message" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(message = Some(null)))
+        ),
+        "null-tool-download" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(download = null))
+        ),
+        "some-null-download" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(download = Some(null)))
+        ),
+        "invalid-download-prov" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(download =
+            Some(UrlProvenance(null, validProv.finalUrl, Vector.empty))
+          ))
+        ),
+        "invalid-download-hop" -> ApplyState(
+          ApplyState.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(download =
+            Some(UrlProvenance(
+              validProv.initialUrl,
+              validProv.finalUrl,
+              Vector(UrlRedirectHop(validProv.initialUrl, null, 302))
+            ))
+          ))
+        )
+      )
+
+      invalidStates.foreach: (label, badState) =>
+        val brokenStateStore = new ApplyStateStore:
+          val cwd: Path = Path.of(".").toAbsolutePath.normalize()
+          def load(path: Path): Either[ApplyStateError, Option[ApplyState]] = Right(Some(badState))
+          def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = Right(())
+        val service = installer(ThrowingHttpTextClient(), stateStore = brokenStateStore)
+        val result  = service.apply(legacyOptions(statePath = Some(s"$label.state.json")))
+        assert(result.status == InstallerRunStatus.Failed)
+        assert(result.lines.exists(_.contains("state decode failed")))
+
+    test(
+      "custom LockFileStore returning structurally invalid LockFile records fails safely across --locked plan/apply and service.lock"
+    ):
+      val alphaName = ToolName.fromString("alpha").toOption.get
+      val validProv = UrlProvenance.direct("https://example.invalid/alpha-1.0.0")
+      val validTool = LockFileTool(
+        name = alphaName,
+        resolvedVersion = Some("1.0.0"),
+        versionProvenance = None,
+        downloadProvenance = validProv,
+        sizeBytes = Some(1L),
+        checksum = Some(LockFileChecksum("sha256", checksum)),
+        dynamicSource = false
+      )
+      val invalidLocks: Vector[(String, LockFile)] = Vector(
+        "null-profileName"         -> LockFile(LockFile.schemaVersion, null, "fp", Vector.empty),
+        "null-manifestFingerprint" ->
+          LockFile(LockFile.schemaVersion, "consumer-api", null, Vector.empty),
+        "null-tools"        -> LockFile(LockFile.schemaVersion, "consumer-api", "fp", null),
+        "null-tool-element" -> LockFile(LockFile.schemaVersion, "consumer-api", "fp", Vector(null)),
+        "null-tool-name"    -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(name = null))
+        ),
+        "null-resolvedVersion" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(resolvedVersion = null))
+        ),
+        "some-null-version" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(resolvedVersion = Some(null)))
+        ),
+        "null-versionProvenance" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(versionProvenance = null))
+        ),
+        "some-null-versionProv" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(versionProvenance = Some(null)))
+        ),
+        "invalid-versionProv" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(versionProvenance =
+            Some(UrlProvenance(null, "https://v", Vector.empty))
+          ))
+        ),
+        "null-downloadProvenance" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(downloadProvenance = null))
+        ),
+        "invalid-downloadProv-url" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(downloadProvenance =
+            UrlProvenance(validProv.initialUrl, null, Vector.empty)
+          ))
+        ),
+        "invalid-downloadProv-hop" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(downloadProvenance =
+            UrlProvenance(validProv.initialUrl, validProv.finalUrl, Vector(null))
+          ))
+        ),
+        "null-sizeBytes" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(sizeBytes = null))
+        ),
+        "some-null-sizeBytes" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(sizeBytes = Some(null).asInstanceOf[Option[Long]]))
+        ),
+        "null-checksum" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum = null))
+        ),
+        "some-null-checksum" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum = Some(null)))
+        ),
+        "null-checksum-algorithm" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum = Some(LockFileChecksum(null, checksum))))
+        ),
+        "null-checksum-value" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum = Some(LockFileChecksum("sha256", null))))
+        ),
+        "null-checksum-source" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum = Some(LockFileChecksum("sha256", checksum, null))))
+        ),
+        "null-discovered-url" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum =
+            Some(LockFileChecksum(
+              "sha256",
+              checksum,
+              LockedChecksumSource.Discovered(null, "alpha", validProv)
+            ))
+          ))
+        ),
+        "null-discovered-file" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum =
+            Some(LockFileChecksum(
+              "sha256",
+              checksum,
+              LockedChecksumSource.Discovered("https://s", null, validProv)
+            ))
+          ))
+        ),
+        "null-discovered-prov" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum =
+            Some(LockFileChecksum(
+              "sha256",
+              checksum,
+              LockedChecksumSource.Discovered("https://s", "alpha", null)
+            ))
+          ))
+        ),
+        "invalid-discovered-prov" -> LockFile(
+          LockFile.schemaVersion,
+          "consumer-api",
+          "fp",
+          Vector(validTool.copy(checksum =
+            Some(LockFileChecksum(
+              "sha256",
+              checksum,
+              LockedChecksumSource.Discovered(
+                "https://s",
+                "alpha",
+                UrlProvenance(null, "https://s", Vector.empty)
+              )
+            ))
+          ))
+        )
+      )
+
+      invalidLocks.foreach: (label, badLock) =>
+        val lockPath  = Path.of(s"invalid-$label.lock.json")
+        var savedLock = Option.empty[LockFile]
+        val store     = new LockFileStore:
+          def load(path: Path): Either[LockFileError, LockFile]                 = Right(badLock)
+          def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+            savedLock = Some(lockFile)
+            Right(())
+        val service = installer(ThrowingHttpTextClient(), lockFileStore = store)
+        val opts    =
+          legacyOptions(lockPath = lockPath.toString, lockedApply = LockedApplyMode.Enabled)
+
+        val lockedPlan = service.plan(opts)
+        assert(lockedPlan.status == InstallerRunStatus.Failed)
+        assert(lockedPlan.lines.exists(_.contains("lock decode failed")))
+
+        val lockedApply = service.apply(opts)
+        assert(lockedApply.status == InstallerRunStatus.Failed)
+        assert(lockedApply.lines.exists(_.contains("lock decode failed")))
+
+        val regenerated = service.lock(LockRequest(ProfileInput.Yaml(profileYaml), lockPath))
+        assert(regenerated.isRight)
+        assert(savedLock.isDefined)
+
+    test(
+      "custom BinaryDownloadClient returning inner null fields fails cleanly, discards artifacts, and preserves continueOnError"
+    ):
+      val tempRoot = java.nio.file.Files.createTempDirectory("binstaller-consumer-download-nulls-")
+      try
+        val appsDir   = java.nio.file.Files.createDirectories(tempRoot.resolve("apps"))
+        val alphaDir  = appsDir.resolve("alpha")
+        val betaDir   = appsDir.resolve("beta")
+        val alphaBin  = alphaDir.resolve("bin/alpha")
+        val betaBytes = "beta-payload".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        val betaHash  = Sha256Digest.fromString(
+          java.security.MessageDigest
+            .getInstance("SHA-256")
+            .digest(betaBytes)
+            .map(b => f"${b & 0xff}%02x")
+            .mkString
+        ).toOption.get
+        val continueYaml = s"""apiVersion: binstaller.io/v1alpha1
+                              |kind: BinaryDistributionProfile
+                              |metadata:
+                              |  name: consumer-download-nulls
+                              |spec:
+                              |  policy:
+                              |    appsDir: $appsDir
+                              |    continueOnError: true
+                              |  vars: {}
+                              |  versions:
+                              |    alpha: "1.0.0"
+                              |    beta: "2.0.0"
+                              |  plan:
+                              |    - name: alpha
+                              |      kind: binary-tool
+                              |      spec:
+                              |        versionRef: alpha
+                              |        installDir: $alphaDir
+                              |        download:
+                              |          url: https://example.invalid/alpha-$${version}
+                              |          filename: alpha
+                              |        executables:
+                              |          - path: bin/alpha
+                              |    - name: beta
+                              |      kind: binary-tool
+                              |      spec:
+                              |        versionRef: beta
+                              |        installDir: $betaDir
+                              |        download:
+                              |          url: https://example.invalid/beta-$${version}
+                              |          filename: beta
+                              |          checksum:
+                              |            algorithm: sha256
+                              |            value: ${betaHash.value}
+                              |        executables:
+                              |          - path: bin/beta
+                              |""".stripMargin
+
+        val badAlphaCases: Vector[
+          (String, (String, Path) => Either[BinaryDownloadError, BinaryDownloadArtifact], String)
+        ] = Vector(
+          (
+            "left-null-fields",
+            (_, _) => Left(BinaryDownloadError(null, null, null)),
+            "download client returned null error message"
+          ),
+          (
+            "left-null-provenance",
+            (url, _) => Left(BinaryDownloadError(url, "upstream boom", null)),
+            "upstream boom"
+          ),
+          (
+            "left-some-null-provenance",
+            (url, _) => Left(BinaryDownloadError(url, "upstream boom", Some(null))),
+            "upstream boom"
+          ),
+          (
+            "left-invalid-provenance",
+            (url, _) =>
+              Left(BinaryDownloadError(url, "upstream boom", Some(UrlProvenance(null, url, null)))),
+            "upstream boom"
+          ),
+          (
+            "right-null-path",
+            (url, _) =>
+              Right(BinaryDownloadArtifact(null, UrlProvenance.direct(url), betaHash, 1L)),
+            "download client returned null artifact path"
+          ),
+          (
+            "right-null-sha256",
+            (url, file) => Right(BinaryDownloadArtifact(file, UrlProvenance.direct(url), null, 1L)),
+            "download client returned null sha256"
+          ),
+          (
+            "right-null-provenance",
+            (_, file) => Right(BinaryDownloadArtifact(file, null, betaHash, 1L)),
+            "download client returned null provenance"
+          ),
+          (
+            "right-invalid-provenance-url",
+            (url, file) =>
+              Right(BinaryDownloadArtifact(
+                file,
+                UrlProvenance(url, null, Vector.empty),
+                betaHash,
+                1L
+              )),
+            "download client returned invalid provenance"
+          ),
+          (
+            "right-invalid-provenance-hop",
+            (url, file) =>
+              Right(BinaryDownloadArtifact(
+                file,
+                UrlProvenance(url, url, Vector(UrlRedirectHop(url, null, 302))),
+                betaHash,
+                1L
+              )),
+            "download client returned invalid provenance"
+          )
+        )
+
+        badAlphaCases.foreach: (label, alphaReply, expectedSubstring) =>
+          deleteRecursivelyBestEffort(alphaDir)
+          deleteRecursivelyBestEffort(betaDir)
+          java.nio.file.Files.createDirectories(alphaBin.getParent)
+          java.nio.file.Files.writeString(alphaBin, "existing-alpha")
+          val tempArtifact = java.nio.file.Files.createTempFile(tempRoot, s"$label-", ".bin")
+          java.nio.file.Files.writeString(tempArtifact, "bad-alpha")
+
+          val client = new BinaryDownloadClient:
+            def downloadArtifactWithProvenance(
+                url: String,
+                progressObserver: BinaryDownloadProgressObserver
+            ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+              if url.contains("alpha") then alphaReply(url, tempArtifact)
+              else
+                val betaFile = java.nio.file.Files.createTempFile(tempRoot, s"$label-beta-", ".bin")
+                java.nio.file.Files.write(betaFile, betaBytes)
+                Right(BinaryDownloadArtifact(
+                  betaFile,
+                  UrlProvenance.direct(url),
+                  betaHash,
+                  betaBytes.length.toLong
+                ))
+
+          val stateStore = RecordingStateStore()
+          val service    = BinaryInstallerService.resolving(
+            ThrowingHttpTextClient(),
+            DirectBinaryInstaller(client, InstallFileSystem.nio),
+            stateStore,
+            CountingMetadataClient(),
+            RecordingLockFileStore(),
+            resolutionOptions = testResolutionOptions,
+            profileSource = ProfileSource.yamlText(continueYaml)
+          )
+
+          val applied = service.apply(legacyOptions(statePath = Some(s"$label.state.json")))
+          assert(applied.status == InstallerRunStatus.Failed)
+          assert(applied.lines.exists(line =>
+            line.contains("failed alpha: download:") && line.contains(expectedSubstring)
+          ))
+          assert(!applied.lines.exists(_.contains("NullPointerException")))
+          assert(java.nio.file.Files.readString(alphaBin) == "existing-alpha")
+          assert(java.nio.file.Files.readString(betaDir.resolve("bin/beta")) == "beta-payload")
+          assert(stateStore.saveCalls >= 1)
+          if label.startsWith("right-") && label != "right-null-path" then
+            assert(!java.nio.file.Files.exists(tempArtifact))
+          else
+            val _ = java.nio.file.Files.deleteIfExists(tempArtifact)
+      finally deleteRecursivelyBestEffort(tempRoot)
+
+    test("custom CommandExecutor returning Right(null) is rejected as SymlinkFailed"):
+      val tempRoot = java.nio.file.Files.createTempDirectory("binstaller-consumer-exec-right-null-")
+      try
+        val appsDir    = java.nio.file.Files.createDirectories(tempRoot.resolve("apps"))
+        val installDir = appsDir.resolve("alpha")
+        val linkTarget = tempRoot.resolve("sudo-bin/alpha")
+        val sudoYaml   = s"""apiVersion: binstaller.io/v1alpha1
+                            |kind: BinaryDistributionProfile
+                            |metadata:
+                            |  name: consumer-sudo-right-null
+                            |spec:
+                            |  policy:
+                            |    appsDir: $appsDir
+                            |    allowSudoSymlinks: true
+                            |  vars: {}
+                            |  versions:
+                            |    alpha: "1.0.0"
+                            |  plan:
+                            |    - name: alpha
+                            |      kind: binary-tool
+                            |      spec:
+                            |        versionRef: alpha
+                            |        installDir: $installDir
+                            |        download:
+                            |          url: https://example.invalid/alpha
+                            |          filename: alpha
+                            |        executables:
+                            |          - path: bin/alpha
+                            |        symlinks:
+                            |          - path: $linkTarget
+                            |            target: bin/alpha
+                            |            sudo: true
+                            |""".stripMargin
+        val payload = "alpha-bin".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        val digest  = Sha256Digest.fromString(
+          java.security.MessageDigest
+            .getInstance("SHA-256")
+            .digest(payload)
+            .map(b => f"${b & 0xff}%02x")
+            .mkString
+        ).toOption.get
+        val client = new BinaryDownloadClient:
+          def downloadArtifactWithProvenance(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+            val file = java.nio.file.Files.createTempFile(tempRoot, "alpha-", ".bin")
+            java.nio.file.Files.write(file, payload)
+            Right(BinaryDownloadArtifact(file, UrlProvenance.direct(url), digest, payload.length))
+
+        val nullResultExec = new CommandExecutor:
+          def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+            Right(null).asInstanceOf[Either[CommandExecutionError, Unit]]
+
+        val service = BinaryInstallerService.resolving(
+          ThrowingHttpTextClient(),
+          DirectBinaryInstaller(
+            client,
+            InstallFileSystem.nio,
+            nullResultExec,
+            SudoCredentialProvider.unavailable
+          ),
+          RecordingStateStore(),
+          CountingMetadataClient(),
+          RecordingLockFileStore(),
+          resolutionOptions = testResolutionOptions,
+          profileSource = ProfileSource.yamlText(sudoYaml)
+        )
+
+        val result = service.apply(legacyOptions())
+        assert(result.status == InstallerRunStatus.Failed)
+        assert(result.lines.exists(line =>
+          line.contains("failed alpha: symlink:") &&
+            line.contains("command executor returned null result")
+        ))
+      finally deleteRecursivelyBestEffort(tempRoot)
 
   private def installer(
       httpTextClient: HttpTextClient,

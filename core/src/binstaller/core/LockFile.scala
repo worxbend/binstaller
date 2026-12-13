@@ -1,11 +1,9 @@
 package binstaller.core
 
-import binstaller.config.Diagnostics
 import binstaller.config.ToolName
 
 import java.nio.file.Path
 import java.util.Objects
-import scala.util.control.NonFatal
 import upickle.default.*
 
 import binstaller.core.ToolNameCodec.given
@@ -81,12 +79,14 @@ object LockedChecksumSource:
     ReadWriter.derived[LockedChecksumSource]
 
   given ReadWriter[LockedChecksumSource] =
-    PersistedJson.strictReadWriter(baseReadWriter, "checksum source"):
-      case LockedChecksumSource.Discovered(url, file, provenance) =>
-        PersistedJson.requireField(url, "url")
-        PersistedJson.requireField(file, "file")
-        PersistedJson.requireField(provenance, "provenance")
-      case LockedChecksumSource.Configured | LockedChecksumSource.Inspected => ()
+    PersistedJson.strictReadWriter(baseReadWriter, "checksum source")(requireValid)
+
+  private[core] def requireValid(source: LockedChecksumSource): Unit = source match
+    case LockedChecksumSource.Discovered(url, file, provenance) =>
+      PersistedJson.requireField(url, "url")
+      PersistedJson.requireField(file, "file")
+      PersistedJson.requireField(provenance, "provenance")
+    case LockedChecksumSource.Configured | LockedChecksumSource.Inspected => ()
 
 /** Serialized checksum metadata copied from the manifest or a typed discovery source. */
 final case class LockFileChecksum(
@@ -157,27 +157,53 @@ object LockFile:
 
   /** JSON codec for checksum metadata. */
   given ReadWriter[LockFileChecksum] =
-    PersistedJson.strictReadWriter(macroRW[LockFileChecksum], "lock checksum"): checksum =>
-      PersistedJson.requireField(checksum.algorithm, "algorithm")
-      PersistedJson.requireField(checksum.value, "value")
-      PersistedJson.requireField(checksum.source, "source")
+    PersistedJson.strictReadWriter(macroRW[LockFileChecksum], "lock checksum")(requireValidChecksum)
 
   /** JSON codec for tool lock entries. */
   given ReadWriter[LockFileTool] =
-    PersistedJson.strictReadWriter(macroRW[LockFileTool], "lock tool"): tool =>
-      PersistedJson.requireField(tool.name, "name")
-      PersistedJson.requireOptionField(tool.resolvedVersion, "resolvedVersion")
-      PersistedJson.requireOptionField(tool.versionProvenance, "versionProvenance")
-      PersistedJson.requireField(tool.downloadProvenance, "downloadProvenance")
-      PersistedJson.requireOptionField(tool.sizeBytes, "sizeBytes")
-      PersistedJson.requireOptionField(tool.checksum, "checksum")
+    PersistedJson.strictReadWriter(macroRW[LockFileTool], "lock tool")(requireValidTool)
 
   /** JSON codec for complete lock files. */
   given ReadWriter[LockFile] =
-    PersistedJson.strictReadWriter(macroRW[LockFile], "lock file"): lockFile =>
-      PersistedJson.requireField(lockFile.profileName, "profileName")
-      PersistedJson.requireField(lockFile.manifestFingerprint, "manifestFingerprint")
-      PersistedJson.requireVectorElements(lockFile.tools, "tools")
+    PersistedJson.strictReadWriter(macroRW[LockFile], "lock file")(requireValidLockFile)
+
+  private[core] def validateStructure(lockFile: LockFile): Either[String, LockFile] =
+    try
+      if lockFile == null then throw upickle.core.Abort("expected lock file, found null")
+      requireValidLockFile(lockFile)
+      lockFile.tools.foreach(requireValidToolTree)
+      Right(lockFile)
+    catch case error: upickle.core.Abort => Left(error.getMessage)
+
+  private def requireValidChecksum(checksum: LockFileChecksum): Unit =
+    PersistedJson.requireField(checksum.algorithm, "algorithm")
+    PersistedJson.requireField(checksum.value, "value")
+    PersistedJson.requireField(checksum.source, "source")
+
+  private def requireValidTool(tool: LockFileTool): Unit =
+    PersistedJson.requireField(tool.name, "name")
+    PersistedJson.requireOptionField(tool.resolvedVersion, "resolvedVersion")
+    PersistedJson.requireOptionField(tool.versionProvenance, "versionProvenance")
+    PersistedJson.requireField(tool.downloadProvenance, "downloadProvenance")
+    PersistedJson.requireOptionField(tool.sizeBytes, "sizeBytes")
+    PersistedJson.requireOptionField(tool.checksum, "checksum")
+
+  private def requireValidLockFile(lockFile: LockFile): Unit =
+    PersistedJson.requireField(lockFile.profileName, "profileName")
+    PersistedJson.requireField(lockFile.manifestFingerprint, "manifestFingerprint")
+    PersistedJson.requireVectorElements(lockFile.tools, "tools")
+
+  private def requireValidToolTree(tool: LockFileTool): Unit =
+    requireValidTool(tool)
+    tool.versionProvenance.foreach(PortBoundary.requireValidProvenance)
+    PortBoundary.requireValidProvenance(tool.downloadProvenance)
+    tool.checksum.foreach: checksum =>
+      requireValidChecksum(checksum)
+      LockedChecksumSource.requireValid(checksum.source)
+      checksum.source match
+        case LockedChecksumSource.Discovered(_, _, provenance) =>
+          PortBoundary.requireValidProvenance(provenance)
+        case LockedChecksumSource.Configured | LockedChecksumSource.Inspected => ()
 
 /**
  * Boundary for loading and atomically saving lock files.
@@ -201,37 +227,21 @@ object LockFileStore:
 private[core] object LockFileStoreOps:
 
   def load(lockFileStore: LockFileStore, normalized: Path): Either[LockFileError, LockFile] =
-    val raw =
-      try lockFileStore.load(normalized)
-      catch
-        case NonFatal(error) =>
-          Left(LockFileError.ReadFailed(normalized, Diagnostics.describe(error)))
-    raw match
-      case null => Left(LockFileError.ReadFailed(normalized, "lock file store returned null"))
-      case Right(null) =>
-        Left(LockFileError.ReadFailed(normalized, "lock file store returned null lock file"))
-      case Left(null) =>
-        Left(LockFileError.ReadFailed(normalized, "lock file store returned null error"))
-      case other => other
+    PortBoundary
+      .invoke("lock file store", "lock file", LockFileError.ReadFailed(normalized, _))(
+        lockFileStore.load(normalized)
+      )
+      .flatMap: lockFile =>
+        LockFile.validateStructure(lockFile).left.map(LockFileError.DecodeFailed(normalized, _))
 
   def save(
       lockFileStore: LockFileStore,
       normalized: Path,
       lockFile: LockFile
-  ): Either[LockFileError, Unit] =
-    val raw: Either[LockFileError, Any] =
-      try lockFileStore.save(normalized, lockFile)
-      catch
-        case NonFatal(error) =>
-          Left(LockFileError.WriteFailed(normalized, Diagnostics.describe(error)))
-    raw match
-      case null => Left(LockFileError.WriteFailed(normalized, "lock file store returned null"))
-      case Right(null) =>
-        Left(LockFileError.WriteFailed(normalized, "lock file store returned null result"))
-      case Left(null) =>
-        Left(LockFileError.WriteFailed(normalized, "lock file store returned null error"))
-      case Right(_)      => Right(())
-      case Left(failure) => Left(failure)
+  ): Either[LockFileError, Unit] = PortBoundary.invokeUnit(
+    "lock file store",
+    LockFileError.WriteFailed(normalized, _)
+  )(lockFileStore.save(normalized, lockFile))
 
 private[core] object NioLockFileStore extends LockFileStore:
 

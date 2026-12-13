@@ -54,7 +54,7 @@ private[core] object ResolvedPathValidator:
     }.flatMap: (root, normalizedLink) =>
       if normalizedLink == root then
         Left(Vector(ValidationError(path, s"$label must not equal installDir")))
-      else if InstalledMetadata.isReservedMetadataPath(root, normalizedLink) then
+      else if InstalledMetadata.isReservedMetadataPathNormalized(root, normalizedLink) then
         Left(Vector(ValidationError(path, s"$label must not target reserved binstaller metadata")))
       else Right(normalizedLink)
 

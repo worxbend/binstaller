@@ -2591,3 +2591,97 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(singleBounded.read() == -1)
       assert(singleBounded.read(Array.ofDim[Byte](4), 0, 4) == -1)
       assert(singleUnderlying.bytesRead == 4L)
+
+    test(
+      "corrupted completed stateful tool verifies metadata once while non-completed tools fall back to on-disk skip"
+    ):
+      val tempRoot  = tempDirectory("meta-stateful-single-probe")
+      val bytes     = "clean-binary".getBytes(StandardCharsets.UTF_8)
+      val stateFile = "single-probe.state.json"
+      val config    = writeConfig(
+        tempRoot,
+        pinnedToolYaml(tempRoot, "1.0.0", Some(sha256(bytes)), stateFile = Some(stateFile))
+      )
+      val downloads           = CountingDownloadClient(_ => Right(bytes))
+      val readMetadataCalls   = AtomicInteger(0)
+      val verifyChecksumCalls = AtomicInteger(0)
+      val countingFs          = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+          val _ = readMetadataCalls.incrementAndGet()
+          super.readInstalledMetadata(installDir)
+
+        override def verifyInstalledChecksums(
+            installDir: Path,
+            metadata: InstalledMetadata
+        ): Boolean =
+          val _ = verifyChecksumCalls.incrementAndGet()
+          super.verifyInstalledChecksums(installDir, metadata)
+
+      val stateStore = ApplyStateStore.nio(tempRoot)
+      val service    = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer = DirectBinaryInstaller(downloads, countingFs),
+        stateStore = stateStore
+      )
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+
+      // (a) Tampered completed stateful tool checks installed metadata and checksums once before reinstalling.
+      val binary = tempRoot.resolve("apps/alpha/bin/alpha")
+      Files.writeString(binary, "tampered-binary")
+      readMetadataCalls.set(0)
+      verifyChecksumCalls.set(0)
+
+      val tamperedResult = service.apply(applyOptions(config))
+
+      assert(tamperedResult.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(tamperedResult.skippedTools == 0)
+      assert(tamperedResult.lines.exists(_.contains("installed alpha")))
+      assert(Files.readString(binary) == "clean-binary")
+      assert(readMetadataCalls.get() == 1)
+      assert(verifyChecksumCalls.get() == 1)
+
+      // (b1) Control: --reset-state with valid on-disk metadata falls back to isPreDownloadUpToDate and skips.
+      readMetadataCalls.set(0)
+      verifyChecksumCalls.set(0)
+
+      val resetResult = service.apply(applyOptions(config).copy(resetState = ResetState.Enabled))
+
+      assert(resetResult.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(resetResult.skippedTools == 1)
+      assert(resetResult.lines == Vector(
+        "skipped alpha: already installed (1.0.0, checksum unchanged)"
+      ))
+      assert(readMetadataCalls.get() == 1)
+      assert(verifyChecksumCalls.get() == 1)
+
+      // (b2) Control: prior Failed entry with valid on-disk metadata falls back to isPreDownloadUpToDate and skips.
+      val failedState = loadState(tempRoot, stateFile).copy(tools =
+        Vector(ApplyStateTool(
+          toolName("alpha"),
+          ApplyStateToolStatus.Failed,
+          None,
+          Some("previous failure")
+        ))
+      )
+      assert(stateStore.save(tempRoot.resolve(stateFile), failedState).isRight)
+      readMetadataCalls.set(0)
+      verifyChecksumCalls.set(0)
+
+      val failedEntryResult = service.apply(applyOptions(config))
+
+      assert(failedEntryResult.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(failedEntryResult.skippedTools == 1)
+      assert(failedEntryResult.lines == Vector(
+        "skipped alpha: already installed (1.0.0, checksum unchanged)"
+      ))
+      assert(readMetadataCalls.get() == 1)
+      assert(verifyChecksumCalls.get() == 1)
+      assert(
+        loadState(tempRoot, stateFile).tools.map(tool => tool.name.value -> tool.status) ==
+          Vector("alpha" -> ApplyStateToolStatus.Completed)
+      )

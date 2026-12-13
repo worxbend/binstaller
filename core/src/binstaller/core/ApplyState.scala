@@ -102,19 +102,33 @@ object ApplyState:
 
   /** JSON codec for individual tool state rows. */
   given ReadWriter[ApplyStateTool] =
-    PersistedJson.strictReadWriter(macroRW[ApplyStateTool], "apply state tool"): tool =>
-      PersistedJson.requireField(tool.name, "name")
-      PersistedJson.requireField(tool.status, "status")
-      PersistedJson.requireOptionField(tool.installDir, "installDir")
-      PersistedJson.requireOptionField(tool.message, "message")
-      PersistedJson.requireOptionField(tool.download, "download")
+    PersistedJson.strictReadWriter(macroRW[ApplyStateTool], "apply state tool")(requireValidTool)
 
   /** JSON codec for the complete apply state. */
   given ReadWriter[ApplyState] =
-    PersistedJson.strictReadWriter(macroRW[ApplyState], "apply state"): state =>
-      PersistedJson.requireField(state.profileName, "profileName")
-      PersistedJson.requireField(state.manifestFingerprint, "manifestFingerprint")
-      PersistedJson.requireVectorElements(state.tools, "tools")
+    PersistedJson.strictReadWriter(macroRW[ApplyState], "apply state")(requireValidState)
+
+  private[core] def validateStructure(state: ApplyState): Either[String, ApplyState] =
+    try
+      if state == null then throw upickle.core.Abort("expected apply state, found null")
+      requireValidState(state)
+      state.tools.foreach: tool =>
+        requireValidTool(tool)
+        tool.download.foreach(PortBoundary.requireValidProvenance)
+      Right(state)
+    catch case error: upickle.core.Abort => Left(error.getMessage)
+
+  private def requireValidTool(tool: ApplyStateTool): Unit =
+    PersistedJson.requireField(tool.name, "name")
+    PersistedJson.requireField(tool.status, "status")
+    PersistedJson.requireOptionField(tool.installDir, "installDir")
+    PersistedJson.requireOptionField(tool.message, "message")
+    PersistedJson.requireOptionField(tool.download, "download")
+
+  private def requireValidState(state: ApplyState): Unit =
+    PersistedJson.requireField(state.profileName, "profileName")
+    PersistedJson.requireField(state.manifestFingerprint, "manifestFingerprint")
+    PersistedJson.requireVectorElements(state.tools, "tools")
 
   /** Create an empty state file for a compatible profile and manifest fingerprint. */
   def empty(profileName: String, manifestFingerprint: String): ApplyState = ApplyState(
@@ -150,38 +164,28 @@ private[core] object ApplyStateStoreOps:
   def load(
       stateStore: ApplyStateStore,
       path: Path
-  ): Either[ApplyStateError, Option[ApplyState]] =
-    val raw =
-      try stateStore.load(path)
-      catch
-        case NonFatal(error) => Left(ApplyStateError.ReadFailed(path, Diagnostics.describe(error)))
-    raw match
-      case null       => Left(ApplyStateError.ReadFailed(path, "apply state store returned null"))
-      case Left(null) =>
-        Left(ApplyStateError.ReadFailed(path, "apply state store returned null error"))
-      case Right(null) =>
-        Left(ApplyStateError.ReadFailed(path, "apply state store returned null state option"))
-      case Right(Some(null)) =>
-        Left(ApplyStateError.ReadFailed(path, "apply state store returned null state"))
-      case other => other
+  ): Either[ApplyStateError, Option[ApplyState]] = PortBoundary
+    .invokeOption(
+      "apply state store",
+      "state option",
+      "state",
+      ApplyStateError.ReadFailed(path, _)
+    )(stateStore.load(path))
+    .flatMap:
+      case None        => Right(None)
+      case Some(state) => ApplyState
+          .validateStructure(state)
+          .left.map(ApplyStateError.DecodeFailed(path, _))
+          .map(Some(_))
 
   def save(
       stateStore: ApplyStateStore,
       path: Path,
       state: ApplyState
-  ): Either[ApplyStateError, Unit] =
-    val raw: Either[ApplyStateError, Any] =
-      try stateStore.save(path, state)
-      catch
-        case NonFatal(error) => Left(ApplyStateError.WriteFailed(path, Diagnostics.describe(error)))
-    raw match
-      case null       => Left(ApplyStateError.WriteFailed(path, "apply state store returned null"))
-      case Left(null) =>
-        Left(ApplyStateError.WriteFailed(path, "apply state store returned null error"))
-      case Right(null) =>
-        Left(ApplyStateError.WriteFailed(path, "apply state store returned null result"))
-      case Right(_)      => Right(())
-      case Left(failure) => Left(failure)
+  ): Either[ApplyStateError, Unit] = PortBoundary.invokeUnit(
+    "apply state store",
+    ApplyStateError.WriteFailed(path, _)
+  )(stateStore.save(path, state))
 
 private[core] final case class ResolvedStateFile(rawPath: String, resolvedPath: Path)
 

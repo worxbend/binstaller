@@ -62,16 +62,18 @@ private[core] object SymlinkPaths:
     else
       privilege match
         case SymlinkPrivilege.User => SafePaths.resolveInside(installDir, path)
-        case SymlinkPrivilege.Sudo => Try(Path.of(path)).toEither
-            .left.map(error => s"is invalid: ${Diagnostics.describe(error)}")
-            .flatMap: destination =>
-              // A privileged write must name its destination outright. A relative one would depend
-              // on the process working directory, and the filesystem root cannot be a symlink.
-              if !destination.isAbsolute then Left("must be absolute")
-              else
-                val normalized = destination.normalize()
-                if normalized.getNameCount == 0 then Left("must not be filesystem root")
-                else Right(normalized)
+        case SymlinkPrivilege.Sudo => resolveSudoLinkPath(path)
+
+  private def resolveSudoLinkPath(path: String): Either[String, Path] = Try(Path.of(path)).toEither
+    .left.map(error => s"is invalid: ${Diagnostics.describe(error)}")
+    .flatMap: destination =>
+      // A privileged write must name its destination outright. A relative one would depend
+      // on the process working directory, and the filesystem root cannot be a symlink.
+      if !destination.isAbsolute then Left("must be absolute")
+      else
+        val normalized = destination.normalize()
+        if normalized.getNameCount == 0 then Left("must not be filesystem root")
+        else Right(normalized)
 
   /** What the link points at: an absolute value or one taken from installDir, always inside it. */
   def target(installDir: Path, target: String): Either[String, Path] =
@@ -212,7 +214,7 @@ private[core] object SymlinkPaths:
 
   /** Check reserved-metadata conflict for a normalized link path under `normalizedRoot`. */
   def reservedMetadataConflict(normalizedRoot: Path, normalizedLink: Path): Option[String] =
-    Option.when(InstalledMetadata.isReservedMetadataPath(normalizedRoot, normalizedLink))(
+    Option.when(InstalledMetadata.isReservedMetadataPathNormalized(normalizedRoot, normalizedLink))(
       "symlink path must not target reserved binstaller metadata"
     )
 
