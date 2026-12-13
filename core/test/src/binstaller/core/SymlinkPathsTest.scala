@@ -257,3 +257,124 @@ object SymlinkPathsTest extends TestSuite with CoreTestSupport:
         index.installCollision(root.getParent)
           .exists(_.contains("ancestor of declared executable 'bin/sub/alpha'"))
       )
+
+    test(
+      "root-mapped archive tool with empty executables rejects sudo symlinks targeting appsDir or ancestors of installDir"
+    ):
+      val tempRoot   = tempDirectory("symlink-root-mapped-archive")
+      val appsDir    = tempRoot.resolve("apps")
+      val installDir = appsDir.resolve("bundle")
+
+      // 1) Direct CollisionIndex check when only root-mapped (`.`) archive directory is declared.
+      val rootMappedIndex = SymlinkPaths.collisionIndex(
+        normalizedRoot = installDir.toAbsolutePath.normalize(),
+        targets = InstallTargetPaths(archiveDirectoryPaths = Vector("."))
+      )
+      assert(
+        rootMappedIndex.installCollision(appsDir.toAbsolutePath.normalize()) ==
+          Some("symlink path must not collide with ancestor of installDir")
+      )
+      assert(
+        rootMappedIndex.installCollision(tempRoot.toAbsolutePath.normalize()) ==
+          Some("symlink path must not collide with ancestor of installDir")
+      )
+      assert(rootMappedIndex.installCollision(Path.of("/usr/local/bin/bundle")).isEmpty)
+
+      // 2) Plan-time validation rejects a strict-mode archive tool declaring a sudo symlink at
+      // appsDir (or higher ancestor of installDir).
+      def resolveAncestorSymlink(linkPath: Path): Vector[binstaller.config.ValidationError] =
+        val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                      |kind: BinaryDistributionProfile
+                      |metadata:
+                      |  name: root-mapped-archive
+                      |spec:
+                      |  policy:
+                      |    mode: strict
+                      |    appsDir: "$appsDir"
+                      |    allowSudoSymlinks: true
+                      |    allowMissingChecksums: true
+                      |  vars: {}
+                      |  versions:
+                      |    bundle: "1.0.0"
+                      |  plan:
+                      |    - name: bundle
+                      |      kind: binary-tool
+                      |      spec:
+                      |        versionRef: bundle
+                      |        installDir: "$installDir"
+                      |        download:
+                      |          url: https://example.invalid/bundle.tar.gz
+                      |          filename: bundle.tar.gz
+                      |          archive:
+                      |            type: tar.gz
+                      |            extract:
+                      |              directories:
+                      |                - from: "."
+                      |                  to: "."
+                      |        executables: []
+                      |        symlinks:
+                      |          - path: "$linkPath"
+                      |            target: "."
+                      |            sudo: true
+                      |""".stripMargin
+        val profile = binstaller.config.ConfigModule.loadString(yaml) match
+          case Right(value) => value
+          case Left(error)  => abort(s"unexpected config error: $error")
+        PlanResolver.resolve(
+          profile,
+          ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+          FakeHttpTextClient("")
+        ) match
+          case Left(ResolvePlanError.ValidationFailed(errors)) => errors
+          case other => abort(s"expected validation errors, got $other")
+
+      val appsDirErrors = resolveAncestorSymlink(appsDir)
+      assert(appsDirErrors.exists(err =>
+        err.path == "spec.plan[0].spec.symlinks[0].path" &&
+          err.message == "symlink path must not collide with ancestor of installDir"
+      ))
+      val parentDirErrors = resolveAncestorSymlink(tempRoot)
+      assert(parentDirErrors.exists(err =>
+        err.path == "spec.plan[0].spec.symlinks[0].path" &&
+          err.message == "symlink path must not collide with ancestor of installDir"
+      ))
+
+      // 3) Apply-time SymlinkInstaller rejects the same ancestor symlink even before appsDir
+      // exists on disk, without invoking sudo or prompting for credentials.
+      val policy = ResolvedPolicy.restricted(appsDir.toString).copy(
+        allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled
+      )
+      val archive = ResolvedArchive(
+        original = binstaller.config.ArchiveSpec(
+          binstaller.config.ArchiveType.TarGz,
+          binstaller.config.ArchiveExtract(
+            Vector.empty,
+            Vector(binstaller.config.ExtractMapping(".", "."))
+          )
+        ),
+        files = Vector.empty,
+        directories = Vector(ResolvedExtractMapping(".", "."))
+      )
+      val rootMappedTool = ResolvedTool(
+        name = toolName("bundle"),
+        description = None,
+        version = ResolvedVersion.Concrete("1.0.0"),
+        installDir = installDir.toString,
+        createDirectories = Vector.empty,
+        download = ResolvedDownload(
+          url = "https://example.invalid/bundle.tar.gz",
+          filename = "bundle.tar.gz",
+          checksum = None,
+          archive = Some(archive)
+        ),
+        executables = Vector.empty,
+        symlinks = Vector(ResolvedSymlink(appsDir.toString, ".", SymlinkPrivilege.Sudo))
+      )
+      val commands = RecordingCommandExecutor()
+      val creds    = RecordingSudoCredentialProvider(Left(SudoCredentialError.Canceled))
+      val applyRes = SymlinkInstaller.create(policy, rootMappedTool, commands, creds)
+      assert(
+        applyRes.left.exists(_.toString.contains("must not collide with ancestor of installDir"))
+      )
+      assert(commands.commands.isEmpty)
+      assert(creds.requests.isEmpty)

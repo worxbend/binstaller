@@ -1083,6 +1083,76 @@ object ConfigModuleTest extends TestSuite:
         ).forall(p => errs.exists(_.path == p))
       ))
 
+      // Null map keys/values, version sources, checksum discovery, and archive mappings.
+      val badDownload = firstEntry.spec.download.copy(
+        checksum = Some(ChecksumSpec.discovery(
+          null,
+          ChecksumDiscoverySpec(null, " ", Some(null))
+        )),
+        archive = Some(ArchiveSpec(
+          null,
+          ArchiveExtract(
+            files = Vector(ExtractMapping(null, "")),
+            directories = Vector(null)
+          )
+        ))
+      )
+      val deepNullResult = BinaryDistributionProfile.validated(
+        base.apiVersion,
+        base.kind,
+        base.metadata.copy(
+          labels = Map((null: String) -> "v", "k" -> (null: String))
+        ),
+        base.spec.copy(
+          versions = Map(
+            (null: String) -> VersionSource.Pinned("1.0.0"),
+            "dyn"          -> VersionSource.Dynamic(null, Some(null)),
+            "res"          -> VersionSource.Resolver(null, " ")
+          ),
+          plan = Vector(firstEntry.copy(spec = firstEntry.spec.copy(download = badDownload)))
+        )
+      )
+      assert(deepNullResult.left.exists(errs =>
+        Vector(
+          ValidationError("metadata.labels", "map key must not be null"),
+          ValidationError("metadata.labels.k", "value must not be null"),
+          ValidationError("spec.versions", "map key must not be null"),
+          ValidationError("spec.versions.dyn.dynamic.type", "value must not be null"),
+          ValidationError("spec.versions.dyn.dynamic.note", "value must not be null"),
+          ValidationError("spec.versions.res.resolver.type", "value must not be null"),
+          ValidationError("spec.versions.res.resolver.url", "required string must not be empty"),
+          ValidationError(
+            "spec.plan[0].spec.download.checksum.algorithm",
+            "value must not be null"
+          ),
+          ValidationError(
+            "spec.plan[0].spec.download.checksum.discover.type",
+            "value must not be null"
+          ),
+          ValidationError(
+            "spec.plan[0].spec.download.checksum.discover.url",
+            "required string must not be empty"
+          ),
+          ValidationError(
+            "spec.plan[0].spec.download.checksum.discover.file",
+            "value must not be null"
+          ),
+          ValidationError("spec.plan[0].spec.download.archive.type", "value must not be null"),
+          ValidationError(
+            "spec.plan[0].spec.download.archive.extract.files[0].from",
+            "required string must not be null"
+          ),
+          ValidationError(
+            "spec.plan[0].spec.download.archive.extract.files[0].to",
+            "required string must not be empty"
+          ),
+          ValidationError(
+            "spec.plan[0].spec.download.archive.extract.directories[0]",
+            "value must not be null"
+          )
+        ).forall(errs.contains)
+      ))
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

@@ -10,7 +10,7 @@ private[config] object ProfileValidator:
    * never throws `NullPointerException` or accepts null/blank fields that YAML decoding rejects.
    */
   def validateProgrammatic(profile: BinaryDistributionProfile): Vector[ValidationError] =
-    val structural = structuralErrors(profile)
+    val structural = StructuralProfileValidator().validate(profile)
     if structural.nonEmpty then structural
     else validate(profile)
 
@@ -119,36 +119,137 @@ private[config] object ProfileValidator:
     case PolicyMode.Developer =>
       s"$subject uses a sudo symlink but policy.allowSudoSymlinks is false"
 
-  private def structuralErrors(profile: BinaryDistributionProfile): Vector[ValidationError] =
-    val acc = Vector.newBuilder[ValidationError]
+  private val nonNullMessage    = "value must not be null"
+  private val nullMapKeyMessage = "map key must not be null"
 
-    def fail(path: String, message: String): Unit =
+  private final class StructuralProfileValidator:
+    private val acc = Vector.newBuilder[ValidationError]
+
+    def validate(profile: BinaryDistributionProfile): Vector[ValidationError] =
+      val _ = requireNonNull(profile.apiVersion, "apiVersion")
+      val _ = requireNonNull(profile.kind, "kind")
+      if requireNonNull(profile.metadata, "metadata") then validateMetadata(profile.metadata)
+      if requireNonNull(profile.spec, "spec") then validateSpec(profile.spec)
+      acc.result()
+
+    private def fail(path: String, message: String): Unit =
       val _ = acc += ValidationError(path, message)
 
-    def requireNonNull(value: AnyRef, path: String): Boolean =
+    private def requireNonNull(value: AnyRef, path: String): Boolean =
       if value == null then
-        fail(path, "value must not be null")
+        fail(path, nonNullMessage)
         false
       else true
 
-    def requireNonBlankString(value: String, path: String): Unit =
+    private def requireNonBlankString(value: String, path: String): Unit =
       if value == null then fail(path, "required string must not be null")
       else if value.trim.isEmpty then fail(path, "required string must not be empty")
 
-    def requireOption[A <: AnyRef](opt: Option[A], path: String)(onSome: A => Unit): Unit =
-      if opt == null then fail(path, "value must not be null")
-      else
+    private def requireOption[A <: AnyRef](opt: Option[A], path: String)(onSome: A => Unit): Unit =
+      if requireNonNull(opt, path) then
         opt.foreach: inner =>
-          if inner == null then fail(path, "value must not be null")
-          else onSome(inner)
+          if requireNonNull(inner, path) then onSome(inner)
 
-    def requireStringMap(map: Map[String, String], path: String): Unit =
-      if requireNonNull(map, path) then
-        map.foreach: (key, value) =>
-          if key == null then fail(path, "map key must not be null")
-          else if value == null then fail(s"$path.$key", "value must not be null")
+    private def requireStringMap(
+        map: Map[String, String],
+        path: String
+    ): Unit = if requireNonNull(map, path) then
+      map.foreach: (key, value) =>
+        if key == null then fail(path, nullMapKeyMessage)
+        else
+          val _ = requireNonNull(value, s"$path.$key")
 
-    def validateExtractMappings(mappings: Vector[ExtractMapping], path: String): Unit =
+    private def validateMetadata(metadata: ManifestMetadata): Unit =
+      val _ = requireNonNull(metadata.name, "metadata.name")
+      requireStringMap(metadata.labels, "metadata.labels")
+      requireStringMap(metadata.annotations, "metadata.annotations")
+
+    private def validateSpec(spec: ProfileSpec): Unit =
+      if requireNonNull(spec.policy, "spec.policy") then validatePolicy(spec.policy)
+      requireStringMap(spec.vars, "spec.vars")
+      if requireNonNull(spec.versions, "spec.versions") then validateVersions(spec.versions)
+      if requireNonNull(spec.plan, "spec.plan") then validatePlan(spec.plan)
+
+    private def validatePolicy(policy: InstallPolicy): Unit =
+      val _ = requireNonNull(policy.mode, "spec.policy.mode")
+      val _ = requireNonNull(policy.continueOnError, "spec.policy.continueOnError")
+      requireNonBlankString(policy.appsDir, "spec.policy.appsDir")
+      val _ = requireNonNull(policy.allowSudoSymlinks, "spec.policy.allowSudoSymlinks")
+      requireOption(policy.allowDynamicLatestUrls, "spec.policy.allowDynamicLatestUrls")(_ => ())
+      requireOption(policy.allowMissingChecksums, "spec.policy.allowMissingChecksums")(_ => ())
+      requireOption(policy.stateFile, "spec.policy.stateFile")(_ => ())
+
+    private def validateVersions(versions: Map[String, VersionSource]): Unit = versions.foreach:
+      (name, source) =>
+        if name == null then fail("spec.versions", nullMapKeyMessage)
+        else validateVersionSource(source, s"spec.versions.$name")
+
+    private def validateVersionSource(source: VersionSource, path: String): Unit =
+      if requireNonNull(source, path) then
+        source match
+          case VersionSource.Pinned(value)       => val _ = requireNonNull(value, path)
+          case VersionSource.Dynamic(kind, note) =>
+            val _ = requireNonNull(kind, s"$path.dynamic.type")
+            requireOption(note, s"$path.dynamic.note")(_ => ())
+          case VersionSource.Resolver(kind, url) =>
+            val _ = requireNonNull(kind, s"$path.resolver.type")
+            requireNonBlankString(url, s"$path.resolver.url")
+
+    private def validatePlan(plan: Vector[PlanEntry]): Unit = plan.zipWithIndex.foreach:
+      (entry, idx) =>
+        validatePlanEntry(entry, idx)
+
+    private def validatePlanEntry(entry: PlanEntry, idx: Int): Unit =
+      val entryPath = ManifestPath.planEntry(idx)
+      if requireNonNull(entry, entryPath) then
+        val _ = requireNonNull(entry.name, ManifestPath.planEntryName(idx))
+        val _ = requireNonNull(entry.kind, s"$entryPath.kind")
+        requireOption(entry.description, s"$entryPath.description")(_ => ())
+        requireOption(entry.when, s"$entryPath.when")(validateWhen(_, s"$entryPath.when"))
+        if requireNonNull(entry.spec, s"$entryPath.spec") then
+          validateToolSpec(entry.spec, s"$entryPath.spec")
+
+    private def validateToolSpec(spec: BinaryToolSpec, path: String): Unit =
+      requireNonBlankString(spec.versionRef, s"$path.versionRef")
+      requireNonBlankString(spec.installDir, s"$path.installDir")
+      validateCreateDirectories(spec.createDirectories, s"$path.createDirectories")
+      if requireNonNull(spec.download, s"$path.download") then
+        validateDownload(spec.download, s"$path.download")
+      validateExecutables(spec.executables, s"$path.executables")
+      validateSymlinks(spec.symlinks, s"$path.symlinks")
+
+    private def validateCreateDirectories(dirs: Vector[String], path: String): Unit =
+      if requireNonNull(dirs, path) then
+        dirs.zipWithIndex.foreach: (dir, idx) =>
+          val _ = requireNonNull(dir, s"$path[$idx]")
+
+    private def validateDownload(download: DownloadSpec, path: String): Unit =
+      requireNonBlankString(download.url, s"$path.url")
+      requireNonBlankString(download.filename, s"$path.filename")
+      requireOption(download.checksum, s"$path.checksum")(validateChecksum(_, s"$path.checksum"))
+      requireOption(download.archive, s"$path.archive")(validateArchive(_, s"$path.archive"))
+
+    private def validateChecksum(checksum: ChecksumSpec, path: String): Unit =
+      val _ = requireNonNull(checksum.algorithm, s"$path.algorithm")
+      if requireNonNull(checksum.source, path) then
+        checksum.source match
+          case ChecksumSource.Literal(digest)      => val _ = requireNonNull(digest, s"$path.value")
+          case ChecksumSource.Discovery(discovery) =>
+            validateChecksumDiscovery(discovery, s"$path.discover")
+
+    private def validateChecksumDiscovery(discovery: ChecksumDiscoverySpec, path: String): Unit =
+      if requireNonNull(discovery, path) then
+        val _ = requireNonNull(discovery.kind, s"$path.type")
+        requireNonBlankString(discovery.url, s"$path.url")
+        requireOption(discovery.file, s"$path.file")(_ => ())
+
+    private def validateArchive(archive: ArchiveSpec, path: String): Unit =
+      val _ = requireNonNull(archive.archiveType, s"$path.type")
+      if requireNonNull(archive.extract, s"$path.extract") then
+        validateExtractMappings(archive.extract.files, s"$path.extract.files")
+        validateExtractMappings(archive.extract.directories, s"$path.extract.directories")
+
+    private def validateExtractMappings(mappings: Vector[ExtractMapping], path: String): Unit =
       if requireNonNull(mappings, path) then
         mappings.zipWithIndex.foreach: (mapping, idx) =>
           val itemPath = s"$path[$idx]"
@@ -156,99 +257,24 @@ private[config] object ProfileValidator:
             requireNonBlankString(mapping.from, s"$itemPath.from")
             requireNonBlankString(mapping.to, s"$itemPath.to")
 
-    def validateChecksum(checksum: ChecksumSpec, path: String): Unit =
-      val _ = requireNonNull(checksum.algorithm, s"$path.algorithm")
-      if requireNonNull(checksum.source, path) then
-        checksum.source match
-          case ChecksumSource.Literal(digest)      => val _ = requireNonNull(digest, s"$path.value")
-          case ChecksumSource.Discovery(discovery) =>
-            val discoverPath = s"$path.discover"
-            if requireNonNull(discovery, discoverPath) then
-              val _ = requireNonNull(discovery.kind, s"$discoverPath.type")
-              requireNonBlankString(discovery.url, s"$discoverPath.url")
-              requireOption(discovery.file, s"$discoverPath.file")(_ => ())
-
-    def validateArchive(archive: ArchiveSpec, path: String): Unit =
-      val _ = requireNonNull(archive.archiveType, s"$path.type")
-      if requireNonNull(archive.extract, s"$path.extract") then
-        validateExtractMappings(archive.extract.files, s"$path.extract.files")
-        validateExtractMappings(archive.extract.directories, s"$path.extract.directories")
-
-    def validateToolSpec(spec: BinaryToolSpec, path: String): Unit =
-      requireNonBlankString(spec.versionRef, s"$path.versionRef")
-      requireNonBlankString(spec.installDir, s"$path.installDir")
-      if requireNonNull(spec.createDirectories, s"$path.createDirectories") then
-        spec.createDirectories.zipWithIndex.foreach: (dir, idx) =>
-          val _ = requireNonNull(dir, s"$path.createDirectories[$idx]")
-      if requireNonNull(spec.download, s"$path.download") then
-        val dlPath = s"$path.download"
-        requireNonBlankString(spec.download.url, s"$dlPath.url")
-        requireNonBlankString(spec.download.filename, s"$dlPath.filename")
-        requireOption(spec.download.checksum, s"$dlPath.checksum")(
-          validateChecksum(_, s"$dlPath.checksum")
-        )
-        requireOption(spec.download.archive, s"$dlPath.archive")(
-          validateArchive(_, s"$dlPath.archive")
-        )
-      if requireNonNull(spec.executables, s"$path.executables") then
-        spec.executables.zipWithIndex.foreach: (exe, idx) =>
-          val itemPath = s"$path.executables[$idx]"
+    private def validateExecutables(executables: Vector[ExecutableSpec], path: String): Unit =
+      if requireNonNull(executables, path) then
+        executables.zipWithIndex.foreach: (exe, idx) =>
+          val itemPath = s"$path[$idx]"
           if requireNonNull(exe, itemPath) then
             requireNonBlankString(exe.path, s"$itemPath.path")
             requireOption(exe.mode, s"$itemPath.mode")(_ => ())
-      if requireNonNull(spec.symlinks, s"$path.symlinks") then
-        spec.symlinks.zipWithIndex.foreach: (link, idx) =>
-          val itemPath = s"$path.symlinks[$idx]"
+
+    private def validateSymlinks(symlinks: Vector[SymlinkSpec], path: String): Unit =
+      if requireNonNull(symlinks, path) then
+        symlinks.zipWithIndex.foreach: (link, idx) =>
+          val itemPath = s"$path[$idx]"
           if requireNonNull(link, itemPath) then
             requireNonBlankString(link.path, s"$itemPath.path")
             requireNonBlankString(link.target, s"$itemPath.target")
             val _ = requireNonNull(link.privilege, s"$itemPath.sudo")
 
-    def validateWhen(when: WhenClause, path: String): Unit =
+    private def validateWhen(when: WhenClause, path: String): Unit =
       requireOption(when.os, s"$path.os"): os =>
         requireOption(os.family, s"$path.os.family")(_ => ())
       requireOption(when.architecture, s"$path.architecture")(_ => ())
-
-    val _ = requireNonNull(profile.apiVersion, "apiVersion")
-    val _ = requireNonNull(profile.kind, "kind")
-    if requireNonNull(profile.metadata, "metadata") then
-      val _ = requireNonNull(profile.metadata.name, "metadata.name")
-      requireStringMap(profile.metadata.labels, "metadata.labels")
-      requireStringMap(profile.metadata.annotations, "metadata.annotations")
-    if requireNonNull(profile.spec, "spec") then
-      if requireNonNull(profile.spec.policy, "spec.policy") then
-        val policy = profile.spec.policy
-        val _      = requireNonNull(policy.mode, "spec.policy.mode")
-        val _      = requireNonNull(policy.continueOnError, "spec.policy.continueOnError")
-        requireNonBlankString(policy.appsDir, "spec.policy.appsDir")
-        val _ = requireNonNull(policy.allowSudoSymlinks, "spec.policy.allowSudoSymlinks")
-        requireOption(policy.allowDynamicLatestUrls, "spec.policy.allowDynamicLatestUrls")(_ => ())
-        requireOption(policy.allowMissingChecksums, "spec.policy.allowMissingChecksums")(_ => ())
-        requireOption(policy.stateFile, "spec.policy.stateFile")(_ => ())
-      requireStringMap(profile.spec.vars, "spec.vars")
-      if requireNonNull(profile.spec.versions, "spec.versions") then
-        profile.spec.versions.foreach: (name, source) =>
-          if name == null then fail("spec.versions", "map key must not be null")
-          else
-            val versionPath = s"spec.versions.$name"
-            if requireNonNull(source, versionPath) then
-              source match
-                case VersionSource.Pinned(value)       => val _ = requireNonNull(value, versionPath)
-                case VersionSource.Dynamic(kind, note) =>
-                  val _ = requireNonNull(kind, s"$versionPath.dynamic.type")
-                  requireOption(note, s"$versionPath.dynamic.note")(_ => ())
-                case VersionSource.Resolver(kind, url) =>
-                  val _ = requireNonNull(kind, s"$versionPath.resolver.type")
-                  requireNonBlankString(url, s"$versionPath.resolver.url")
-      if requireNonNull(profile.spec.plan, "spec.plan") then
-        profile.spec.plan.zipWithIndex.foreach: (entry, idx) =>
-          val entryPath = ManifestPath.planEntry(idx)
-          if requireNonNull(entry, entryPath) then
-            val _ = requireNonNull(entry.name, ManifestPath.planEntryName(idx))
-            val _ = requireNonNull(entry.kind, s"$entryPath.kind")
-            requireOption(entry.description, s"$entryPath.description")(_ => ())
-            requireOption(entry.when, s"$entryPath.when")(validateWhen(_, s"$entryPath.when"))
-            if requireNonNull(entry.spec, s"$entryPath.spec") then
-              validateToolSpec(entry.spec, s"$entryPath.spec")
-
-    acc.result()

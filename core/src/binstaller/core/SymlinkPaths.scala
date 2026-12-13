@@ -117,7 +117,10 @@ private[core] object SymlinkPaths:
       archiveDirectories: TargetIndex
   ):
 
-    /** Check installDir equality and declared file/directory collisions for `normalizedLink`. */
+    /**
+     * Check installDir equality, strict-ancestor conflicts, and declared file/directory collisions
+     * for `normalizedLink`.
+     */
     def installCollision(normalizedLink: Path): Option[String] =
       if normalizedLink == installRoot then Some("symlink path must not equal installDir")
       else
@@ -126,6 +129,11 @@ private[core] object SymlinkPaths:
           .orElse(archiveFiles.collisionFor(normalizedLink))
           .orElse(createDirectories.collisionFor(normalizedLink))
           .orElse(archiveDirectories.collisionFor(normalizedLink))
+          .orElse(
+            Option.when(installRoot.startsWith(normalizedLink))(
+              "symlink path must not collide with ancestor of installDir"
+            )
+          )
 
   private enum TargetKind:
     case File, Directory
