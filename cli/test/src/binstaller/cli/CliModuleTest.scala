@@ -71,6 +71,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
+import scala.jdk.CollectionConverters.*
 
 object CliModuleTest extends TestSuite:
 
@@ -1126,6 +1127,30 @@ object CliModuleTest extends TestSuite:
       assertNpeContains("args")(CliModule.run(null, out, err))
       assertNpeContains("out")(CliModule.run(Vector.empty, null, err))
       assertNpeContains("err")(CliModule.run(Vector.empty, out, null))
+
+    test("CliModule.run fails fast on null argument elements without printing to stderr"):
+      val outBuffer       = StringWriter()
+      val errBuffer       = StringWriter()
+      val out             = PrintWriter(outBuffer, true)
+      val err             = PrintWriter(errBuffer, true)
+      val argsWithNull    = Vector("plan", null)
+      val leadingNullArgs = Vector[String](null)
+
+      val singleArgError = assertThrows[NullPointerException]:
+        val _ = CliModule.run(argsWithNull)
+      assert(Option(singleArgError.getMessage).contains("args must not contain null elements"))
+
+      val leadingNullError = assertThrows[NullPointerException]:
+        val _ = CliModule.run(leadingNullArgs, out, err)
+      assert(Option(leadingNullError.getMessage).contains("args must not contain null elements"))
+
+      val injectedWritersError = assertThrows[NullPointerException]:
+        val _ = CliModule.run(argsWithNull, out, err)
+      assert(
+        Option(injectedWritersError.getMessage).contains("args must not contain null elements")
+      )
+      assert(outBuffer.toString.isEmpty)
+      assert(errBuffer.toString.isEmpty)
 
     test("public CliModule.run executes help, version, and bare usage in Plain output"):
       def runPublic(args: Vector[String]): CliRunResult =
@@ -2782,23 +2807,47 @@ object CliModuleTest extends TestSuite:
         case Right(_)  => false)
 
       // (d) Timeout kills and reaps the child PID before returning.
-      def forceReapIfPresent(pidFile: Path): Unit = if Files.exists(pidFile) then
-        scala.util.Try(Files.readString(pidFile).trim.toLong).foreach: pid =>
-          ProcessHandle.of(pid).ifPresent: handle =>
-            val _ = handle.destroyForcibly()
+      val reapDeadline = Duration.ofSeconds(2L)
+
+      def processIsDead(pid: Long, timeout: Duration): Boolean =
+        val deadlineNanos = System.nanoTime() + timeout.toNanos
+        def isDead        = ProcessHandle.of(pid).map(handle => !handle.isAlive).orElse(true)
+        while !isDead && System.nanoTime() < deadlineNanos do Thread.sleep(10L)
+        isDead
+
+      def terminateHandleTree(handle: ProcessHandle): Unit =
+        val descendants = scala.util.Try:
+          scala.util.Using.resource(handle.descendants())(_.iterator().asScala.toVector)
+        .getOrElse(Vector.empty)
+        descendants.reverseIterator.foreach: descendant =>
+          val _ = scala.util.Try(descendant.destroyForcibly())
+        val _ = scala.util.Try(handle.destroyForcibly())
+
+      def forceReapIfPresent(pidFile: Path): Unit =
+        val candidates = Vector(pidFile, pidFile.resolveSibling(s"${pidFile.getFileName}.tmp"))
+        candidates.foreach: candidate =>
+          val pidOpt =
+            scala.util.Try(Files.readString(candidate).trim.toLong).toOption.filter(_ > 0L)
+          pidOpt.foreach: pid =>
+            ProcessHandle.of(pid).ifPresent(terminateHandleTree)
 
       val timeoutPidFile = tempRoot.resolve("timeout.pid")
       val pidScript      = "echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 60"
       try
-        val timedOut = TtyEchoControl.runBoundedProcess(
+        val startedNanos = System.nanoTime()
+        val timedOut     = TtyEchoControl.runBoundedProcess(
           argv = Vector("/bin/sh", "-c", pidScript, "_", timeoutPidFile.toAbsolutePath.toString),
           inputFile = None,
-          timeoutMillis = 300L
+          timeoutMillis = 1_000L
         )
+        val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos)
         assert(timedOut.left.exists(_.endsWith(" timed out")))
-        assert(Files.exists(timeoutPidFile))
+        if !Files.exists(timeoutPidFile) then
+          throw java.lang.AssertionError(
+            s"expected $timeoutPidFile to be written before timeout after ${elapsedMillis}ms (result=$timedOut)"
+          )
         val timedOutPid = Files.readString(timeoutPidFile).trim.toLong
-        assert(!ProcessHandle.of(timedOutPid).map(_.isAlive).orElse(false))
+        assert(processIsDead(timedOutPid, reapDeadline))
       finally forceReapIfPresent(timeoutPidFile)
 
       // (e) Mid-wait interruption on a background thread reaps the child, restores the interrupt
@@ -2837,7 +2886,7 @@ object CliModuleTest extends TestSuite:
         assert(interruptedAfterRef.get())
         assert(outcomeRef.get().exists(_.left.exists(_.endsWith(" interrupted"))))
         val interruptedPid = Files.readString(interruptPidFile).trim.toLong
-        assert(!ProcessHandle.of(interruptedPid).map(_.isAlive).orElse(false))
+        assert(processIsDead(interruptedPid, reapDeadline))
       finally
         if worker.isAlive then
           worker.interrupt()

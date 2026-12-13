@@ -1255,6 +1255,110 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       assert(directResult.left.exists(_.contains("archive target path is an existing directory")))
       assert(Files.isDirectory(preDir, java.nio.file.LinkOption.NOFOLLOW_LINKS))
 
+    test(
+      "pre-interrupted archive extraction propagates InterruptedException across Zip, TarGz, and TarXz and cleans staging and temp artifacts"
+    ):
+      val tempRoot = tempDirectory("core-archive-pre-interrupt")
+      val formats  = Vector(
+        ("zip", ArchiveType.Zip, zipArchive(Vector("pkg/bin/alpha" -> "zip-payload"))),
+        ("targz", ArchiveType.TarGz, tarGzArchive(Vector("pkg/bin/alpha" -> "targz-payload"))),
+        ("tarxz", ArchiveType.TarXz, tarXzArchive(Vector("pkg/bin/alpha" -> "tarxz-payload")))
+      )
+
+      formats.foreach: (label, archiveType, payload) =>
+        val artifact = tempRoot.resolve(s"alpha-$label.archive")
+        val _        = Files.write(artifact, payload)
+        val tool     = archiveTool(
+          tempRoot.resolve(s"install-$label/alpha"),
+          archiveType,
+          files = Vector("pkg/bin/alpha" -> "bin/alpha")
+        )
+        val archive = tool.download.archive.get
+
+        // (a) Direct ArchiveExtractor.extractFile propagates InterruptedException (not Left).
+        val directStage = Files.createDirectories(tempRoot.resolve(s"direct-stage-$label"))
+        assertInterruptedOnWorker():
+          val unexpected = ArchiveExtractor.extractFile(archive, artifact, directStage)
+          abort(s"expected InterruptedException for extractFile($label), got $unexpected")
+        assert(!Files.exists(directStage.resolve("bin/alpha")))
+
+        // (b1) InstallFileSystem.nio.stageArchiveFromFile propagates InterruptedException and
+        // deletes the created .<name>.stage-* directory.
+        val stageAppsDir = Files.createDirectories(tempRoot.resolve(s"stage-apps-$label"))
+        val stageInstall = stageAppsDir.resolve("alpha")
+        assertInterruptedOnWorker():
+          val unexpected = InstallFileSystem.nio.stageArchiveFromFile(
+            stageInstall,
+            Vector.empty,
+            archive,
+            artifact
+          )
+          abort(s"expected InterruptedException for stageArchiveFromFile($label), got $unexpected")
+        assert(!hasStagedInstall(stageAppsDir, "alpha"))
+        assert(!Files.exists(stageInstall))
+
+        // (b2) DirectBinaryInstaller.installTool propagates InterruptedException while cleaning
+        // up both the .<name>.stage-* staging directory and the downloaded temp artifact.
+        val toolAppsDir        = Files.createDirectories(tempRoot.resolve(s"tool-apps-$label"))
+        val toolInstall        = toolAppsDir.resolve("alpha")
+        val downloadedArtifact = tempRoot.resolve(s"downloaded-$label.artifact")
+        val _                  = Files.write(downloadedArtifact, payload)
+        val artifactDigest     = Sha256Digest.trusted(Sha256.digest(payload))
+        val downloadClient     = new BinaryDownloadClient:
+          def downloadArtifactWithProvenance(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadArtifact] = Right(BinaryDownloadArtifact(
+            downloadedArtifact,
+            UrlProvenance.direct(url),
+            artifactDigest,
+            payload.length.toLong
+          ))
+        val installer   = DirectBinaryInstaller(downloadClient, InstallFileSystem.nio)
+        val installSpec = archiveTool(
+          toolInstall,
+          archiveType,
+          files = Vector("pkg/bin/alpha" -> "bin/alpha")
+        )
+        assert(Files.exists(downloadedArtifact))
+        assertInterruptedOnWorker():
+          val unexpected = installer.installTool(installSpec)
+          abort(s"expected InterruptedException for installTool($label), got $unexpected")
+        assert(!hasStagedInstall(toolAppsDir, "alpha"))
+        assert(!Files.exists(downloadedArtifact))
+        assert(!Files.exists(toolInstall))
+
+    test(
+      "ArchiveExtractor.extractFile deterministically fails when timeBudgetMillis is already expired"
+    ):
+      val tempRoot      = tempDirectory("core-archive-time-budget")
+      val expiredLimits = ArchiveExtractionLimits(
+        maxExtractedBytes = 1024L * 1024L,
+        maxInflatedBytes = 1024L * 1024L,
+        maxEntries = 100,
+        timeBudgetMillis = -1L
+      )
+      val formats = Vector(
+        ("zip", ArchiveType.Zip, zipArchive(Vector("pkg/bin/alpha" -> "zip-payload"))),
+        ("targz", ArchiveType.TarGz, tarGzArchive(Vector("pkg/bin/alpha" -> "targz-payload"))),
+        ("tarxz", ArchiveType.TarXz, tarXzArchive(Vector("pkg/bin/alpha" -> "tarxz-payload")))
+      )
+
+      formats.foreach: (label, archiveType, payload) =>
+        val artifact = tempRoot.resolve(s"expired-$label.archive")
+        val _        = Files.write(artifact, payload)
+        val stage    = Files.createDirectories(tempRoot.resolve(s"expired-stage-$label"))
+        val archive  = archiveTool(
+          tempRoot.resolve(s"expired-install-$label"),
+          archiveType,
+          files = Vector("pkg/bin/alpha" -> "bin/alpha")
+        ).download.archive.get
+
+        val result = ArchiveExtractor.extractFile(archive, artifact, stage, expiredLimits)
+
+        assert(result.left.exists(_.contains("archive extraction exceeded time budget")))
+        assert(!Files.exists(stage.resolve("bin/alpha")))
+
   private def freshTarBudget(): ExtractedByteBudget =
     ExtractedByteBudget(ArchiveExtractionLimits(1024L, 4096L, 64, 10_000L))
 

@@ -1532,6 +1532,162 @@ object ConfigModuleTest extends TestSuite:
         ValidationError("apiVersion", "required string is missing")
       ))
 
+    test(
+      "ManifestPath.isAtOrUnder and hasAncestorIn agree across root, nested, sibling, and special-key paths"
+    ):
+      val cases = Vector(
+        ("spec.plan[0].name", "$", true),
+        ("$", "$", true),
+        ("spec.versions", "spec.versions", true),
+        ("spec.plan[0].name", "spec.plan[0]", true),
+        ("spec.plan[0].name", "spec.plan", true),
+        ("spec.plan[0].name", "spec", true),
+        ("spec.plan2", "spec.plan", false),
+        ("spec.plan[10].name", "spec.plan[1]", false),
+        ("spec.plan", "spec.plan[0]", false),
+        ("spec.policy.allowSudoSymlinksExtra", "spec.policy.allowSudoSymlinks", false),
+        ("spec.versions.a.b.dynamic.type", "spec.versions.a.b", true),
+        ("spec.versions.a.b.dynamic.type", "spec.versions.a", true),
+        ("spec.versions.a[0].dynamic.type", "spec.versions.a[0]", true),
+        ("spec.versions.a[0].dynamic.type", "spec.versions.a", true),
+        ("spec.versions.a.bc", "spec.versions.a.b", false),
+        (".leading", "", true),
+        ("[0]", "", true),
+        ("plain", "", false)
+      )
+      cases.foreach: (path, ancestor, expected) =>
+        assert(ManifestPath.isAtOrUnder(path, ancestor) == expected)
+        assert(ManifestPath.hasAncestorIn(path, Set(ancestor)) == expected)
+        assert(!ManifestPath.hasAncestorIn(path, Set.empty))
+
+      val ancestorSets = Vector(
+        Set.empty[String],
+        Set("$"),
+        Set("spec.versions", "spec.plan[0].name"),
+        Set("spec.versions.a.b", "spec.versions.a[0]", "spec.plan[1]"),
+        Set("spec.plan", "metadata.labels"),
+        Set("", "spec.policy")
+      )
+      val samplePaths = Vector(
+        "$",
+        "metadata.name",
+        "metadata.labels.env",
+        "spec.policy.allowSudoSymlinks",
+        "spec.versions",
+        "spec.versions.a.b.dynamic.type",
+        "spec.versions.a[0].dynamic.type",
+        "spec.versions.a.bc",
+        "spec.plan[0].name",
+        "spec.plan[1].spec.versionRef",
+        "spec.plan[10].spec.versionRef",
+        "spec.plan2",
+        ".leading",
+        "[0]",
+        "plain"
+      )
+      for
+        ancestors <- ancestorSets
+        path      <- samplePaths
+      do
+        assert(
+          ManifestPath.hasAncestorIn(path, ancestors) ==
+            ancestors.exists(ManifestPath.isAtOrUnder(path, _))
+        )
+
+    test("ProfileValidator handles empty and non-empty failedDecoderPaths consistently"):
+      val base    = exampleProfile
+      val entries = base.spec.plan
+      val entry0  = entries(0).copy(
+        when = Some(WhenClause(Some(OsClause(Some("linx"))), Some("sparc"))),
+        spec = entries(0).spec.copy(
+          versionRef = "missing-0",
+          symlinks = Vector(SymlinkSpec("/usr/local/bin/t0", "bin/t0", SymlinkPrivilege.Sudo))
+        )
+      )
+      val entry1 = entries(1).copy(
+        name = entries(0).name,
+        when = Some(WhenClause(Some(OsClause(Some("linux"))), Some("amd64"))),
+        spec = entries(1).spec.copy(versionRef = "missing-1", symlinks = Vector.empty)
+      )
+      val brokenProfile = base.copy(
+        spec = base.spec.copy(
+          policy = base.spec.policy.copy(allowSudoSymlinks = PolicyOverride.Disabled),
+          plan = Vector(entry0, entry1)
+        )
+      )
+
+      val withoutFailedPaths = ProfileValidator.validate(brokenProfile, Set.empty)
+      assert(withoutFailedPaths == Vector(
+        ValidationError("spec.plan", s"duplicate tool name '${entry0.name}'"),
+        ValidationError(
+          "spec.plan[0].spec.versionRef",
+          s"tool '${entry0.name}' references unknown version 'missing-0'"
+        ),
+        ValidationError(
+          "spec.plan[1].spec.versionRef",
+          s"tool '${entry1.name}' references unknown version 'missing-1'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.symlinks[0].sudo",
+          s"tool '${entry0.name}' uses a sudo symlink but policy.allowSudoSymlinks is false"
+        ),
+        ValidationError(
+          "spec.plan[0].when.os.family",
+          s"unsupported value 'linx', expected $osFamilySpellings"
+        ),
+        ValidationError(
+          "spec.plan[0].when.architecture",
+          "unsupported value 'sparc', expected one of " +
+            "amd64, x86_64, x64, arm64, aarch64, 386, x86, i386, i486, i586, i686"
+        )
+      ))
+
+      val withNameAndWhenFailed = ProfileValidator.validate(
+        brokenProfile,
+        Set("spec.plan[0].name", "spec.plan[0].when")
+      )
+      assert(withNameAndWhenFailed == Vector(
+        ValidationError(
+          "spec.plan[0].spec.versionRef",
+          "plan entry 0 references unknown version 'missing-0'"
+        ),
+        ValidationError(
+          "spec.plan[1].spec.versionRef",
+          s"tool '${entry1.name}' references unknown version 'missing-1'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.symlinks[0].sudo",
+          "plan entry 0 uses a sudo symlink but policy.allowSudoSymlinks is false"
+        )
+      ))
+
+      val withVersionsAndPolicyFailed = ProfileValidator.validate(
+        brokenProfile,
+        Set("spec.versions", "spec.policy")
+      )
+      assert(withVersionsAndPolicyFailed.map(_.path) == Vector(
+        "spec.plan",
+        "spec.plan[0].when.os.family",
+        "spec.plan[0].when.architecture"
+      ))
+
+      assert(ProfileValidator.validate(brokenProfile, Set("$")).isEmpty)
+
+    test("ConfigLoadError.renderLines rejects null error, null error list, and null entries"):
+      val nullError = assertThrows[NullPointerException]:
+        val _ = ConfigLoadError.renderLines(null)
+      assert(Option(nullError.getMessage).contains("error must not be null"))
+
+      val nullVectorError = ConfigLoadError.ValidationFailed(null)
+      val nullErrors      = assertThrows[NullPointerException]:
+        val _ = ConfigLoadError.renderLines(nullVectorError)
+      assert(Option(nullErrors.getMessage).contains("errors must not be null"))
+
+      val nullEntryError = ConfigLoadError.ValidationFailed(Vector(null))
+      val nullEntry      = assertThrows[NullPointerException]:
+        val _ = ConfigLoadError.renderLines(nullEntryError)
+      assert(Option(nullEntry.getMessage).contains("validation error must not be null"))
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

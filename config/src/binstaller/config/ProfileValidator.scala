@@ -22,20 +22,20 @@ private[config] object ProfileValidator:
   ): Vector[ValidationError] =
     // A failed decode leaves a placeholder at its path and below it. A check that reads one, or
     // an error that points at one, is about a value the user never wrote.
-    def isPlaceholder(path: String): Boolean =
-      failedDecoderPaths.exists(ManifestPath.isAtOrUnder(path, _))
-    val versionRefErrors =
+    def isPlaceholder(path: String): Boolean = ManifestPath.hasAncestorIn(path, failedDecoderPaths)
+    val versionRefErrors                     =
       if isPlaceholder("spec.versions") then Vector.empty
-      else unknownVersionRefErrors(profile, isPlaceholder)
+      else unknownVersionRefErrors(profile, failedDecoderPaths)
     val sudoErrors =
       if isPlaceholder("spec.policy.allowSudoSymlinks") then Vector.empty
-      else sudoSymlinkErrors(profile, isPlaceholder)
+      else sudoSymlinkErrors(profile, failedDecoderPaths)
     val errors = metadataNameErrors(profile) ++
-      duplicateToolNameErrors(profile, isPlaceholder) ++
+      duplicateToolNameErrors(profile, failedDecoderPaths) ++
       versionRefErrors ++
       sudoErrors ++
       whenSelectorErrors(profile)
-    errors.filterNot(error => isPlaceholder(error.path))
+    if failedDecoderPaths.isEmpty then errors
+    else errors.filterNot(error => isPlaceholder(error.path))
 
   private def metadataNameErrors(profile: BinaryDistributionProfile): Vector[ValidationError] =
     ToolName.unsafeNameReason(profile.metadata.name)
@@ -44,7 +44,7 @@ private[config] object ProfileValidator:
 
   private def duplicateToolNameErrors(
       profile: BinaryDistributionProfile,
-      isPlaceholder: String => Boolean
+      failedDecoderPaths: Set[String]
   ): Vector[ValidationError] =
     val plan = profile.spec.plan
     if plan.size <= 1 then Vector.empty
@@ -53,7 +53,7 @@ private[config] object ProfileValidator:
       var hasDuplicate = false
       var index        = 0
       while index < plan.length do
-        if !isPlaceholder(ManifestPath.planEntryName(index)) then
+        if !isPlanEntryNamePlaceholder(index, failedDecoderPaths) then
           val name     = plan(index).name
           val previous = counts.getOrElse(name, 0)
           if previous > 0 then hasDuplicate = true
@@ -69,12 +69,12 @@ private[config] object ProfileValidator:
 
   private def unknownVersionRefErrors(
       profile: BinaryDistributionProfile,
-      isPlaceholder: String => Boolean
+      failedDecoderPaths: Set[String]
   ): Vector[ValidationError] =
     val versionNames = profile.spec.versions.keySet
     profile.spec.plan.zipWithIndex.collect:
       case (entry, index) if !versionNames(entry.spec.versionRef) =>
-        val subject = planEntrySubject(entry, index, isPlaceholder)
+        val subject = planEntrySubject(entry, index, failedDecoderPaths)
         ValidationError(
           s"spec.plan[$index].spec.versionRef",
           s"$subject references unknown version '${entry.spec.versionRef}'"
@@ -82,38 +82,53 @@ private[config] object ProfileValidator:
 
   private def sudoSymlinkErrors(
       profile: BinaryDistributionProfile,
-      isPlaceholder: String => Boolean
+      failedDecoderPaths: Set[String]
   ): Vector[ValidationError] = profile.spec.policy.allowSudoSymlinks match
     case PolicyOverride.Enabled  => Vector.empty
     case PolicyOverride.Disabled => profile.spec.plan.zipWithIndex.flatMap:
         case (entry, entryIndex) =>
-          val subject = planEntrySubject(entry, entryIndex, isPlaceholder)
-          entry.spec.symlinks.zipWithIndex.collect:
-            case (symlink, symlinkIndex) if symlink.privilege == SymlinkPrivilege.Sudo =>
-              ValidationError(
-                s"spec.plan[$entryIndex].spec.symlinks[$symlinkIndex].sudo",
-                sudoSymlinkPolicyMessage(profile, subject)
-              )
+          if entry.spec.symlinks.exists(_.privilege == SymlinkPrivilege.Sudo) then
+            val subject = planEntrySubject(entry, entryIndex, failedDecoderPaths)
+            entry.spec.symlinks.zipWithIndex.collect:
+              case (symlink, symlinkIndex) if symlink.privilege == SymlinkPrivilege.Sudo =>
+                ValidationError(
+                  s"spec.plan[$entryIndex].spec.symlinks[$symlinkIndex].sudo",
+                  sudoSymlinkPolicyMessage(profile, subject)
+                )
+          else Vector.empty
 
   private def planEntrySubject(
       entry: PlanEntry,
       index: Int,
-      isPlaceholder: String => Boolean
+      failedDecoderPaths: Set[String]
   ): String =
-    if isPlaceholder(ManifestPath.planEntryName(index)) then s"plan entry $index"
+    if isPlanEntryNamePlaceholder(index, failedDecoderPaths) then s"plan entry $index"
     else s"tool '${entry.name}'"
+
+  private def isPlanEntryNamePlaceholder(index: Int, failedDecoderPaths: Set[String]): Boolean =
+    failedDecoderPaths.nonEmpty &&
+      ManifestPath.hasAncestorIn(ManifestPath.planEntryName(index), failedDecoderPaths)
 
   // A selector outside the vocabulary equals no host, so its entry would be left out of every
   // plan without a message.
   private def whenSelectorErrors(profile: BinaryDistributionProfile): Vector[ValidationError] =
     profile.spec.plan.zipWithIndex.flatMap: (entry, index) =>
+      entry.when match
+        case None       => Vector.empty
+        case Some(when) => invalidWhenSelectors(when, index)
+
+  private def invalidWhenSelectors(when: WhenClause, index: Int): Vector[ValidationError] =
+    val invalidFamily = when.os.flatMap(_.family).filter(HostVocabulary.osFamily(_).isEmpty)
+    val invalidArch   = when.architecture.filter(HostVocabulary.architecture(_).isEmpty)
+    if invalidFamily.isEmpty && invalidArch.isEmpty then Vector.empty
+    else
       val path        = s"${ManifestPath.planEntry(index)}.when"
-      val familyError = entry.when.flatMap(_.os).flatMap(_.family)
-        .filter(HostVocabulary.osFamily(_).isEmpty)
-        .map(unsupportedSelector(s"$path.os.family", _, HostVocabulary.osFamilyExpectation))
-      val architectureError = entry.when.flatMap(_.architecture)
-        .filter(HostVocabulary.architecture(_).isEmpty)
-        .map(unsupportedSelector(s"$path.architecture", _, HostVocabulary.architectureExpectation))
+      val familyError = invalidFamily.map(
+        unsupportedSelector(s"$path.os.family", _, HostVocabulary.osFamilyExpectation)
+      )
+      val architectureError = invalidArch.map(
+        unsupportedSelector(s"$path.architecture", _, HostVocabulary.architectureExpectation)
+      )
       familyError.toVector ++ architectureError.toVector
 
   private def unsupportedSelector(path: String, value: String, expectation: String)

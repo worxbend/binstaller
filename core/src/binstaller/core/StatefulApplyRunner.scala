@@ -13,24 +13,19 @@ private[core] object StatefulApplyRunner:
       installer: DirectBinaryInstaller,
       stateStore: ApplyStateStore,
       eventContext: InstallerEventContext
-  ): InstallerResult = StatePathResolver.selected(options, prepared.plan) match
-    case None => runWithResolvedState(options, prepared, None, installer, stateStore, eventContext)
-    case Some(rawPath) =>
-      // State files are intentionally CWD-local filenames only; this prevents a profile or CLI
-      // option from writing outside the working directory or targeting an install path.
-      StatePathResolver.resolveInStore(rawPath, stateStore) match
-        case Left(error) => InstallerResult(
-            Vector(ApplyStateError.render(error, prepared.plan.redactions)),
-            InstallerRunStatus.Failed
-          )
-        case Right(resolvedPath) => runWithResolvedState(
-            options,
-            prepared,
-            Some(ResolvedStateFile(rawPath, resolvedPath)),
-            installer,
-            stateStore,
-            eventContext
-          )
+  ): InstallerResult = StatePathResolver.resolveSelected(options, prepared.plan, stateStore) match
+    case Left(error) => InstallerResult(
+        Vector(ApplyStateError.render(error, prepared.plan.redactions)),
+        InstallerRunStatus.Failed
+      )
+    case Right(resolvedStateFile) => runWithResolvedState(
+        options,
+        prepared,
+        resolvedStateFile,
+        installer,
+        stateStore,
+        eventContext
+      )
 
   private[core] def runWithResolvedState(
       options: InstallerOptions,
@@ -40,17 +35,12 @@ private[core] object StatefulApplyRunner:
       stateStore: ApplyStateStore,
       eventContext: InstallerEventContext
   ): InstallerResult = resolvedStateFile match
-    case None => installer.installPlanWithContext(
+    case None => runWithHooks(
         prepared.plan,
-        ApplyRunContext(
-          policy = prepared.plan.policy,
-          redactions = prepared.plan.redactions,
-          verboseOutput = options.verboseOutput,
-          eventContext = eventContext,
-          applyParallelism = options.applyParallelism,
-          forceInstalled = options.forceInstalled,
-          hooks = ApplyLifecycleHooks.stateless
-        )
+        options,
+        eventContext,
+        ApplyLifecycleHooks.stateless,
+        installer
       )
     case Some(ResolvedStateFile(rawPath, statePath)) =>
       val safePath = RenderSafety.display(rawPath, prepared.plan.redactions)
@@ -123,13 +113,22 @@ private[core] object StatefulApplyRunner:
     val plan          = session.prepared.plan
     val safeStatePath = RenderSafety.display(session.path.toString, plan.redactions)
     val hooks         = StatefulLifecycleHooks(session, safeStatePath)
-    val context       = ApplyRunContext(
+    runWithHooks(plan, session.options, eventContext, hooks, installer)
+
+  private def runWithHooks(
+      plan: ResolvedPlan,
+      options: InstallerOptions,
+      eventContext: InstallerEventContext,
+      hooks: ApplyLifecycleHooks,
+      installer: DirectBinaryInstaller
+  ): InstallerResult =
+    val context = ApplyRunContext(
       policy = plan.policy,
       redactions = plan.redactions,
-      verboseOutput = session.options.verboseOutput,
+      verboseOutput = options.verboseOutput,
       eventContext = eventContext,
-      applyParallelism = session.options.applyParallelism,
-      forceInstalled = session.options.forceInstalled,
+      applyParallelism = options.applyParallelism,
+      forceInstalled = options.forceInstalled,
       hooks = hooks
     )
     installer.installPlanWithContext(plan, context)
@@ -235,28 +234,32 @@ private[core] object StatefulApplyRunner:
       case ResolvedChecksumSource.Locked(_) | _: ResolvedChecksumSource.Discovered => true
       case ResolvedChecksumSource.Configured                                       => false)
 
+  private enum ToolStorage:
+    case Distinct(ordered: mutable.LinkedHashMap[ToolName, ApplyStateTool])
+    case DuplicatePreserving(tools: Vector[ApplyStateTool])
+
   private final class MutableToolState private (
       baseState: ApplyState,
-      distinctTools: Option[mutable.LinkedHashMap[ToolName, ApplyStateTool]],
-      private var fallbackTools: Vector[ApplyStateTool]
+      private var storage: ToolStorage
   ):
 
-    def find(name: ToolName): Option[ApplyStateTool] = distinctTools match
-      case Some(map) => map.get(name)
-      case None      => fallbackTools.find(_.name == name)
+    def find(name: ToolName): Option[ApplyStateTool] = storage match
+      case ToolStorage.Distinct(ordered)          => ordered.get(name)
+      case ToolStorage.DuplicatePreserving(tools) => tools.find(_.name == name)
 
     def update(result: TerminalToolResult): Unit =
       val updated = toApplyStateTool(result)
-      distinctTools match
-        case Some(map) =>
-          val _ = map.remove(updated.name)
-          map.update(updated.name, updated)
-        case None => fallbackTools = replaceTool(fallbackTools, updated)
+      storage match
+        case ToolStorage.Distinct(ordered) =>
+          val _ = ordered.remove(updated.name)
+          ordered.update(updated.name, updated)
+        case ToolStorage.DuplicatePreserving(tools) =>
+          storage = ToolStorage.DuplicatePreserving(replaceTool(tools, updated))
 
     def snapshot(): ApplyState =
-      val tools = distinctTools match
-        case Some(map) => map.valuesIterator.toVector
-        case None      => fallbackTools
+      val tools = storage match
+        case ToolStorage.Distinct(ordered)          => ordered.valuesIterator.toVector
+        case ToolStorage.DuplicatePreserving(tools) => tools
       baseState.copy(tools = tools)
 
   private object MutableToolState:
@@ -268,10 +271,10 @@ private[core] object StatefulApplyRunner:
         if ordered.contains(tool.name) then hasDuplicates = true
         else ordered.update(tool.name, tool)
       val initialByName = ordered.toMap
-      val state         =
-        if hasDuplicates then MutableToolState(initialState, None, initialState.tools)
-        else MutableToolState(initialState, Some(ordered), Vector.empty)
-      initialByName -> state
+      val storage       =
+        if hasDuplicates then ToolStorage.DuplicatePreserving(initialState.tools)
+        else ToolStorage.Distinct(ordered)
+      initialByName -> MutableToolState(initialState, storage)
 
   private def toApplyStateTool(result: TerminalToolResult): ApplyStateTool = result match
     case TerminalToolResult.Completed(toolName, installDir, download) => ApplyStateTool(

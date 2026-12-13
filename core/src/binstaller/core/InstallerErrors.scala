@@ -2,6 +2,8 @@ package binstaller.core
 
 import binstaller.config.ToolName
 
+import java.util.Objects
+
 /** Expected failure while resolving, building, or saving a lock file. */
 enum LockCommandError:
   case ResolutionFailed(error: ResolvePlanError)
@@ -16,7 +18,7 @@ object LockCommandError:
   def renderLines(
       error: LockCommandError,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): Vector[String] = error match
+  ): Vector[String] = Objects.requireNonNull(error, "error must not be null") match
     case LockCommandError.ResolutionFailed(resolveError) =>
       ResolvePlanError.renderLines(resolveError, redactions)
     case LockCommandError.InspectionFailed(toolName, message) =>
@@ -38,9 +40,13 @@ enum ApplyPreflightError:
 object ApplyPreflightError:
 
   /** Render a preflight failure into a concise user-facing line. */
-  def render(error: ApplyPreflightError): String = error match
-    case ApplyPreflightError.SudoSymlinkNotAllowed(toolName) =>
-      ToolInstallError.renderSudoSymlinkNotAllowed(toolName)
+  def render(error: ApplyPreflightError): String = render(error, SensitiveValueRedactions.empty)
+
+  /** Render a preflight failure into a concise scrubbed and redacted user-facing line. */
+  def render(error: ApplyPreflightError, redactions: SensitiveValueRedactions): String =
+    Objects.requireNonNull(error, "error must not be null") match
+      case ApplyPreflightError.SudoSymlinkNotAllowed(toolName) =>
+        ToolInstallError.renderSudoSymlinkNotAllowed(toolName, redactions)
 
 /**
  * Expected failure while installing one tool.
@@ -101,12 +107,14 @@ object ToolInstallError:
   def render(
       error: ToolInstallError,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): String = error match
-    case ToolInstallError.DownloadFailed(toolName, url, message, provenance) => detailBlock(
+  ): String = Objects.requireNonNull(error, "error must not be null") match
+    case ToolInstallError.DownloadFailed(toolName, url, message, provenance) =>
+      val validProvenance = Objects.requireNonNull(provenance, "provenance must not be null")
+      detailBlock(
         summary = s"download: $url: $message",
         toolName = toolName,
         details = Vector("url" -> url, messageKey -> message) ++
-          UrlProvenance.redirectDetailPairs("download", provenance),
+          UrlProvenance.redirectDetailPairs("download", validProvenance),
         suggestion = "check the URL resolves and the release asset exists; " +
           "run `binstaller plan` to see the resolved URL",
         redactions = redactions
@@ -191,8 +199,12 @@ object ToolInstallError:
     "sudo symlinks are not allowed by policy.allowSudoSymlinks"
 
   /** The one spelling of the sudo-symlink policy refusal, shared with [[ApplyPreflightError]]. */
-  private[core] def renderSudoSymlinkNotAllowed(toolName: ToolName): String =
-    RenderSafety.display(s"failed $toolName: $sudoSymlinkNotAllowedReason")
+  private[core] def renderSudoSymlinkNotAllowed(
+      toolName: ToolName,
+      redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
+  ): String =
+    val validToolName = Objects.requireNonNull(toolName, "toolName must not be null")
+    RenderSafety.display(s"failed $validToolName: $sudoSymlinkNotAllowedReason", redactions)
 
   private def detailBlock(
       summary: String,
@@ -201,6 +213,7 @@ object ToolInstallError:
       suggestion: String,
       redactions: SensitiveValueRedactions
   ): String =
-    val entries = ("tool" -> toolName.value) +: details :+ ("suggestion" -> suggestion)
-    val lines   = summary +: entries.map((name, value) => s"  $name: $value")
+    val validToolName = Objects.requireNonNull(toolName, "toolName must not be null")
+    val entries       = ("tool" -> validToolName.value) +: details :+ ("suggestion" -> suggestion)
+    val lines         = summary +: entries.map((name, value) => s"  $name: $value")
     RenderSafety.displayLines(lines, redactions).mkString("\n")

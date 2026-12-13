@@ -4,6 +4,7 @@ import binstaller.config.Diagnostics
 import binstaller.config.ToolName
 
 import java.nio.file.Path
+import java.util.Objects
 import scala.util.control.NonFatal
 import upickle.default.*
 
@@ -24,7 +25,7 @@ object LockFileError:
 
   /** Render a lock-file failure into a concise scrubbed and redacted user-facing line. */
   def render(error: LockFileError, redactions: SensitiveValueRedactions): String =
-    val raw = error match
+    val raw = Objects.requireNonNull(error, "error must not be null") match
       case LockFileError.Missing(path) =>
         s"lock file $path is missing; run `binstaller lock --config <file>` first or omit --locked"
       case LockFileError.ReadFailed(path, message)   => s"lock read failed for $path: $message"
@@ -106,35 +107,48 @@ object LockFileChecksum:
     LockFileChecksum(algorithm, value, LockedChecksumSource.Inspected)
 
   /** Convert resolved checksum provenance into lock-file metadata. */
-  def fromResolved(checksum: ResolvedChecksum): LockFileChecksum = LockFileChecksum(
-    checksum.algorithm.value,
-    checksum.value.value,
-    checksum.source match
+  def fromResolved(checksum: ResolvedChecksum): LockFileChecksum =
+    val validChecksum  = Objects.requireNonNull(checksum, "checksum must not be null")
+    val validAlgorithm =
+      Objects.requireNonNull(validChecksum.algorithm, "checksum.algorithm must not be null")
+    val validValue  = Objects.requireNonNull(validChecksum.value, "checksum.value must not be null")
+    val validSource =
+      Objects.requireNonNull(validChecksum.source, "checksum.source must not be null")
+    val lockedSource = validSource match
       case ResolvedChecksumSource.Configured => LockedChecksumSource.Configured
       case ResolvedChecksumSource.Discovered(url, file, provenance) =>
-        LockedChecksumSource.Discovered(url, file, provenance.withoutRedirectQueries)
+        val validProvenance =
+          Objects.requireNonNull(provenance, "checksum.source.provenance must not be null")
+        LockedChecksumSource.Discovered(url, file, validProvenance.withoutRedirectQueries)
       // A lock-pinned digest stands in for a manifest that declares none, which is the case
       // `lock` records as inspected.
       case ResolvedChecksumSource.Locked(_) => LockedChecksumSource.Inspected
-  )
+    LockFileChecksum(validAlgorithm.value, validValue.value, lockedSource)
 
   /** Summarize checksum states across lock-file tools. */
   def summary(tools: Vector[LockFileTool]): String =
+    val validTools = Objects.requireNonNull(tools, "tools must not be null")
     var configured = 0
     var discovered = 0
     var inspected  = 0
     var missing    = 0
-    tools.foreach: tool =>
-      tool.checksum match
-        case None           => missing += 1
-        case Some(checksum) => checksum.source match
-            case LockedChecksumSource.Configured    => configured += 1
-            case _: LockedChecksumSource.Discovered => discovered += 1
-            case LockedChecksumSource.Inspected     => inspected += 1
+    validTools.foreach: tool =>
+      checksumSourceOf(tool) match
+        case None                                     => missing += 1
+        case Some(LockedChecksumSource.Configured)    => configured += 1
+        case Some(_: LockedChecksumSource.Discovered) => discovered += 1
+        case Some(LockedChecksumSource.Inspected)     => inspected += 1
     // `missing` is always 0 for a lock `binstaller lock` wrote, which records an inspected digest
     // when the manifest pins none. Still counted because the persisted field is optional, so a
     // lock file edited by hand can lack it.
     s"configured $configured, discovered $discovered, inspected $inspected, missing $missing"
+
+  private def checksumSourceOf(tool: LockFileTool): Option[LockedChecksumSource] =
+    val validTool     = Objects.requireNonNull(tool, "tools must not contain null entries")
+    val validChecksum = Objects.requireNonNull(validTool.checksum, "tool.checksum must not be null")
+    validChecksum.map: checksum =>
+      val nonNull = Objects.requireNonNull(checksum, "tool.checksum must not contain null")
+      Objects.requireNonNull(nonNull.source, "checksum.source must not be null")
 
 /** Lock-file JSON codecs and constructors. */
 object LockFile:
@@ -187,20 +201,37 @@ object LockFileStore:
 private[core] object LockFileStoreOps:
 
   def load(lockFileStore: LockFileStore, normalized: Path): Either[LockFileError, LockFile] =
-    try lockFileStore.load(normalized)
-    catch
-      case NonFatal(error) =>
-        Left(LockFileError.ReadFailed(normalized, Diagnostics.describe(error)))
+    val raw =
+      try lockFileStore.load(normalized)
+      catch
+        case NonFatal(error) =>
+          Left(LockFileError.ReadFailed(normalized, Diagnostics.describe(error)))
+    raw match
+      case null => Left(LockFileError.ReadFailed(normalized, "lock file store returned null"))
+      case Right(null) =>
+        Left(LockFileError.ReadFailed(normalized, "lock file store returned null lock file"))
+      case Left(null) =>
+        Left(LockFileError.ReadFailed(normalized, "lock file store returned null error"))
+      case other => other
 
   def save(
       lockFileStore: LockFileStore,
       normalized: Path,
       lockFile: LockFile
   ): Either[LockFileError, Unit] =
-    try lockFileStore.save(normalized, lockFile)
-    catch
-      case NonFatal(error) =>
-        Left(LockFileError.WriteFailed(normalized, Diagnostics.describe(error)))
+    val raw: Either[LockFileError, Any] =
+      try lockFileStore.save(normalized, lockFile)
+      catch
+        case NonFatal(error) =>
+          Left(LockFileError.WriteFailed(normalized, Diagnostics.describe(error)))
+    raw match
+      case null => Left(LockFileError.WriteFailed(normalized, "lock file store returned null"))
+      case Right(null) =>
+        Left(LockFileError.WriteFailed(normalized, "lock file store returned null result"))
+      case Left(null) =>
+        Left(LockFileError.WriteFailed(normalized, "lock file store returned null error"))
+      case Right(_)      => Right(())
+      case Left(failure) => Left(failure)
 
 private[core] object NioLockFileStore extends LockFileStore:
 
@@ -220,8 +251,8 @@ private[core] object NioLockFileStore extends LockFileStore:
     if path == null then Left(LockFileError.WriteFailed(null, "lock path must not be null"))
     else
       val normalized = path.toAbsolutePath.normalize()
-      if !LockFileBuilder.namesFilePath(path, normalized) then
-        Left(LockFileError.WriteFailed(normalized, "path must name a file"))
+      if !PersistedJson.namesFilePath(path, normalized) then
+        Left(LockFileError.WriteFailed(normalized, PersistedJson.pathMustNameFileMessage))
       else if lockFile == null then
         Left(LockFileError.WriteFailed(normalized, "lock file must not be null"))
       else

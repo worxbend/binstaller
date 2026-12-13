@@ -132,7 +132,7 @@ private[core] final class ToolArtifactPreparer(
       // previously working install.
       InstallStageSupport
         .withPhase(tool, InstallerPhase.VerifyingChecksum, options.eventContext)(
-          verifyChecksum(tool, artifact.sha256)
+          verifyChecksum(tool, artifact.sha256, options.redactions)
         )
         .flatMap(_ => onVerified(artifact))
     finally artifact.discard()
@@ -209,7 +209,14 @@ private[core] final class ToolArtifactPreparer(
       ApplyEventAdapter.downloadProgressObserver(tool, options.eventContext, options.redactions)
     options.tracker.onDownloadStarted(tool.name)
     val result =
-      try downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver)
+      try
+        downloadClient.downloadArtifactWithProvenance(tool.download.url, progressObserver) match
+          case null => Left(BinaryDownloadError(tool.download.url, "download client returned null"))
+          case Left(null) =>
+            Left(BinaryDownloadError(tool.download.url, "download client returned null error"))
+          case Right(null) =>
+            Left(BinaryDownloadError(tool.download.url, "download client returned null artifact"))
+          case other => other
       catch
         case NonFatal(error) =>
           Left(BinaryDownloadError(tool.download.url, Diagnostics.describe(error)))
@@ -232,7 +239,8 @@ private[core] final class ToolArtifactPreparer(
 
   private def verifyChecksum(
       tool: ResolvedTool,
-      actual: Sha256Digest
+      actual: Sha256Digest,
+      redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, Unit] = tool.download.checksum match
     case None           => Right(())
     case Some(checksum) => checksum.algorithm match
@@ -243,7 +251,7 @@ private[core] final class ToolArtifactPreparer(
               tool.name,
               checksum.value.value,
               actual.value,
-              ResolvedChecksum.sourceDescription(checksum),
+              ResolvedChecksum.sourceDescription(checksum, redactions),
               ResolvedChecksum.mismatchSuggestion(checksum)
             ))
 

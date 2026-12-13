@@ -17,7 +17,7 @@ object CliModule:
 
   /** Run the CLI with process stdout/stderr. */
   def run(args: Vector[String]): Int =
-    val validArgs = Objects.requireNonNull(args, "args must not be null")
+    val validArgs = requireValidArgs(args)
     run(
       validArgs,
       PrintWriter(System.out, true),
@@ -27,10 +27,16 @@ object CliModule:
 
   /** Run the CLI with injectable writers for tests or alternate launchers. */
   def run(args: Vector[String], out: PrintWriter, err: PrintWriter): Int =
-    val validArgs = Objects.requireNonNull(args, "args must not be null")
+    val validArgs = requireValidArgs(args)
     val validOut  = Objects.requireNonNull(out, "out must not be null")
     val validErr  = Objects.requireNonNull(err, "err must not be null")
     run(validArgs, validOut, validErr, CliOutputStyle.Plain)
+
+  private def requireValidArgs(args: Vector[String]): Vector[String] =
+    val validArgs = Objects.requireNonNull(args, "args must not be null")
+    if validArgs.exists(_ == null) then
+      throw new NullPointerException("args must not contain null elements")
+    validArgs
 
   private[cli] def run(
       args: Vector[String],

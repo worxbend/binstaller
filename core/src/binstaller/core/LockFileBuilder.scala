@@ -5,6 +5,7 @@ import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
 
+import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import scala.util.control.NonFatal
 
@@ -16,24 +17,20 @@ private[core] object LockFileBuilder:
     if path == null then Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
     else
       val normalized = path.toAbsolutePath.normalize()
-      if namesFilePath(path, normalized) then Right(normalized)
-      else Left(LockCommandError.InvalidPath(path.toString, "path must name a file"))
-
-  def namesFilePath(raw: Path, normalized: Path): Boolean = hasFileName(raw) &&
-    hasFileName(raw.normalize()) && hasFileName(normalized)
-
-  private def hasFileName(path: Path): Boolean = Option(path.getFileName).map(_.toString).exists:
-    name =>
-      name.nonEmpty && name != "." && name != ".."
+      if PersistedJson.namesFilePath(path, normalized) then Right(normalized)
+      else Left(LockCommandError.InvalidPath(path.toString, PersistedJson.pathMustNameFileMessage))
 
   def parseOutputPath(rawPath: String): Either[LockCommandError.InvalidPath, Path] =
-    LegacyPathParser
-      .parse(rawPath)
-      .left
-      .map(invalid =>
-        LockCommandError.InvalidPath(invalid.path, invalid.message): LockCommandError.InvalidPath
-      )
-      .flatMap(validateOutputPath)
+    if rawPath == null then Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
+    else if rawPath.isEmpty then
+      Left(LockCommandError.InvalidPath(rawPath, PersistedJson.pathMustNameFileMessage))
+    else
+      val parsed: Either[LockCommandError.InvalidPath, Path] =
+        try Right(Path.of(rawPath))
+        catch
+          case error: InvalidPathException =>
+            Left(LockCommandError.InvalidPath(rawPath, Diagnostics.describe(error)))
+      parsed.flatMap(validateOutputPath)
 
   def writeLock(
       prepared: PreparedPlan,
@@ -57,8 +54,16 @@ private[core] object LockFileBuilder:
       metadataClient: BinaryMetadataClient,
       url: String
   ): Either[BinaryMetadataError, BinaryMetadata] =
-    try metadataClient.metadata(url)
-    catch case NonFatal(error) => Left(BinaryMetadataError(url, Diagnostics.describe(error)))
+    val raw =
+      try metadataClient.metadata(url)
+      catch case NonFatal(error) => Left(BinaryMetadataError(url, Diagnostics.describe(error)))
+    raw match
+      case null        => Left(BinaryMetadataError(url, "binary metadata client returned null"))
+      case Right(null) =>
+        Left(BinaryMetadataError(url, "binary metadata client returned null metadata"))
+      case Left(null) =>
+        Left(BinaryMetadataError(url, "binary metadata client returned null error"))
+      case other => other
 
   def build(
       prepared: PreparedPlan,

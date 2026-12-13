@@ -1,5 +1,6 @@
 package binstaller.core
 
+import java.util.Objects
 import upickle.default.*
 
 /** One followed HTTP redirect from a response URL to the next request URL. */
@@ -12,7 +13,7 @@ final case class UrlProvenance(
     redirects: Vector[UrlRedirectHop]
 ):
   /** Whether the final URL differs from the request URL through a followed redirect. */
-  def redirected: Boolean = redirects.nonEmpty || initialUrl != finalUrl
+  def redirected: Boolean = (redirects != null && redirects.nonEmpty) || initialUrl != finalUrl
 
   /**
    * This provenance with the query string and fragment dropped from every redirect-side URL.
@@ -23,16 +24,39 @@ final case class UrlProvenance(
   def withoutRedirectQueries: UrlProvenance =
     if !redirected then this
     else
+      val sanitizedRedirects =
+        if redirects == null then null
+        else
+          redirects.zipWithIndex.map: (hop, index) =>
+            if hop == null then null
+            else
+              hop.copy(
+                from =
+                  if index == 0 && hop.from == initialUrl then hop.from
+                  else UrlProvenance.withoutQuery(hop.from),
+                to = UrlProvenance.withoutQuery(hop.to)
+              )
       copy(
         finalUrl = UrlProvenance.withoutQuery(finalUrl),
-        redirects = redirects.zipWithIndex.map: (hop, index) =>
-          hop.copy(
-            from =
-              if index == 0 && hop.from == initialUrl then hop.from
-              else UrlProvenance.withoutQuery(hop.from),
-            to = UrlProvenance.withoutQuery(hop.to)
-          )
+        redirects = sanitizedRedirects
       )
+
+  override def toString: String =
+    val sanitized                       = withoutRedirectQueries
+    def safeText(value: String): String =
+      if value == null then "null" else RenderSafety.terminalLine(value)
+    val safeRedirects =
+      if sanitized.redirects == null then "null"
+      else
+        sanitized.redirects
+          .map: hop =>
+            if hop == null then "null"
+            else
+              s"UrlRedirectHop(from=${safeText(hop.from)}, to=${safeText(hop.to)}, " +
+                s"statusCode=${hop.statusCode})"
+          .mkString("Vector(", ", ", ")")
+    s"UrlProvenance(initialUrl=${safeText(sanitized.initialUrl)}, " +
+      s"finalUrl=${safeText(sanitized.finalUrl)}, redirects=$safeRedirects)"
 
 /** URL provenance constructors and rendering helpers. */
 object UrlProvenance:
@@ -43,10 +67,10 @@ object UrlProvenance:
   def redirectSuffix(
       provenance: Option[UrlProvenance],
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): String = provenance.filter(_.redirected) match
+  ): String = requireProvenanceOption(provenance).filter(_.redirected) match
     case Some(value) =>
       val sanitized = value.withoutRedirectQueries
-      s" (${RenderSafety.display(redirectSummary(sanitized), redactions)})"
+      s" (${RenderSafety.terminalLine(redirectSummary(sanitized), redactions)})"
     case None => ""
 
   /** Render detailed provenance lines only when redirects occurred. */
@@ -56,24 +80,27 @@ object UrlProvenance:
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): Vector[String] =
     val lines = redirectDetailPairs(label, provenance).map((name, value) => s"$name: $value")
-    RenderSafety.displayLines(lines, redactions)
+    lines.map(RenderSafety.terminalLine(_, redactions))
 
   private[core] def redirectDetailPairs(
       label: String,
       provenance: Option[UrlProvenance]
-  ): Vector[(String, String)] = provenance.filter(_.redirected) match
-    case Some(value) =>
-      val sanitized = value.withoutRedirectQueries
-      Vector(
-        s"$label initial url" -> sanitized.initialUrl,
-        s"$label final url"   -> sanitized.finalUrl,
-        s"$label redirects"   -> redirectChain(sanitized)
-      )
-    case None => Vector.empty
+  ): Vector[(String, String)] =
+    val validLabel = Objects.requireNonNull(label, "label must not be null")
+    requireProvenanceOption(provenance).filter(_.redirected) match
+      case Some(value) =>
+        val sanitized = value.withoutRedirectQueries
+        Vector(
+          s"$validLabel initial url" -> sanitized.initialUrl,
+          s"$validLabel final url"   -> sanitized.finalUrl,
+          s"$validLabel redirects"   -> redirectChain(sanitized)
+        )
+      case None => Vector.empty
 
   /** Render the redirect chain without applying terminal safety; callers scrub at the boundary. */
   def redirectChainForDisplay(provenance: UrlProvenance): String =
-    redirectChain(provenance.withoutRedirectQueries)
+    val validProvenance = Objects.requireNonNull(provenance, "provenance must not be null")
+    redirectChain(validProvenance.withoutRedirectQueries)
 
   given ReadWriter[UrlRedirectHop] =
     PersistedJson.strictReadWriter(macroRW[UrlRedirectHop], "URL redirect hop"): hop =>
@@ -86,16 +113,28 @@ object UrlProvenance:
       PersistedJson.requireField(provenance.finalUrl, "finalUrl")
       PersistedJson.requireVectorElements(provenance.redirects, "redirects")
 
+  private def requireProvenanceOption(
+      provenance: Option[UrlProvenance]
+  ): Option[UrlProvenance] =
+    val valid = Objects.requireNonNull(provenance, "provenance must not be null")
+    valid match
+      case Some(value) =>
+        val _ = Objects.requireNonNull(value, "provenance must not contain null")
+        valid
+      case None => valid
+
   // Plain text cut, not URI parsing: lock files are hand-editable, so the value may not be a URI.
   private def withoutQuery(url: String): String =
-    url.takeWhile(character => character != '?' && character != '#')
+    if url == null then null
+    else url.takeWhile(character => character != '?' && character != '#')
 
   private def redirectSummary(provenance: UrlProvenance): String =
     s"final url: ${provenance.finalUrl}; redirects: ${redirectChain(provenance)}"
 
   private def redirectChain(provenance: UrlProvenance): String =
-    if provenance.redirects.isEmpty then s"${provenance.initialUrl} -> ${provenance.finalUrl}"
+    if provenance.redirects == null || provenance.redirects.isEmpty then
+      s"${provenance.initialUrl} -> ${provenance.finalUrl}"
     else
       provenance.redirects
-        .map(hop => s"${hop.statusCode} ${hop.from} -> ${hop.to}")
+        .map(hop => if hop == null then "null" else s"${hop.statusCode} ${hop.from} -> ${hop.to}")
         .mkString(", ")

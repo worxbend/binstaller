@@ -104,9 +104,21 @@ private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient)
   private def fetchText(url: String): Either[HttpTextError, HttpTextResponse] =
     textCache.getOrElseUpdate(
       url,
-      try httpTextClient.getTextWithProvenance(url)
-      catch case NonFatal(error) => Left(HttpTextError(url, Diagnostics.describe(error)))
+      normalizeTextResponse(
+        url,
+        try httpTextClient.getTextWithProvenance(url)
+        catch case NonFatal(error) => Left(HttpTextError(url, Diagnostics.describe(error)))
+      )
     )
+
+  private def normalizeTextResponse(
+      url: String,
+      raw: Either[HttpTextError, HttpTextResponse]
+  ): Either[HttpTextError, HttpTextResponse] = raw match
+    case null        => Left(HttpTextError(url, "HTTP text client returned null"))
+    case Right(null) => Left(HttpTextError(url, "HTTP text client returned null response"))
+    case Left(null)  => Left(HttpTextError(url, "HTTP text client returned null error"))
+    case other       => other
 
   private def nonEmptyDiscoveryFile(value: String, path: String): Vector[ValidationError] =
     if value.trim.nonEmpty then Vector.empty

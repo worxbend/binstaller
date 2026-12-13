@@ -35,7 +35,7 @@ object ApplyStateError:
 
   /** Render a state failure into a concise scrubbed and redacted user-facing line. */
   def render(error: ApplyStateError, redactions: SensitiveValueRedactions): String =
-    val raw = error match
+    val raw = Objects.requireNonNull(error, "error must not be null") match
       case ApplyStateError.InvalidPath(path, message)  => s"state path '$path' is invalid: $message"
       case ApplyStateError.ReadFailed(path, message)   => s"state read failed for $path: $message"
       case ApplyStateError.WriteFailed(path, message)  => s"state write failed for $path: $message"
@@ -151,24 +151,58 @@ private[core] object ApplyStateStoreOps:
       stateStore: ApplyStateStore,
       path: Path
   ): Either[ApplyStateError, Option[ApplyState]] =
-    try stateStore.load(path)
-    catch
-      case NonFatal(error) => Left(ApplyStateError.ReadFailed(path, Diagnostics.describe(error)))
+    val raw =
+      try stateStore.load(path)
+      catch
+        case NonFatal(error) => Left(ApplyStateError.ReadFailed(path, Diagnostics.describe(error)))
+    raw match
+      case null       => Left(ApplyStateError.ReadFailed(path, "apply state store returned null"))
+      case Left(null) =>
+        Left(ApplyStateError.ReadFailed(path, "apply state store returned null error"))
+      case Right(null) =>
+        Left(ApplyStateError.ReadFailed(path, "apply state store returned null state option"))
+      case Right(Some(null)) =>
+        Left(ApplyStateError.ReadFailed(path, "apply state store returned null state"))
+      case other => other
 
   def save(
       stateStore: ApplyStateStore,
       path: Path,
       state: ApplyState
   ): Either[ApplyStateError, Unit] =
-    try stateStore.save(path, state)
-    catch
-      case NonFatal(error) => Left(ApplyStateError.WriteFailed(path, Diagnostics.describe(error)))
+    val raw: Either[ApplyStateError, Any] =
+      try stateStore.save(path, state)
+      catch
+        case NonFatal(error) => Left(ApplyStateError.WriteFailed(path, Diagnostics.describe(error)))
+    raw match
+      case null       => Left(ApplyStateError.WriteFailed(path, "apply state store returned null"))
+      case Left(null) =>
+        Left(ApplyStateError.WriteFailed(path, "apply state store returned null error"))
+      case Right(null) =>
+        Left(ApplyStateError.WriteFailed(path, "apply state store returned null result"))
+      case Right(_)      => Right(())
+      case Left(failure) => Left(failure)
+
+private[core] final case class ResolvedStateFile(rawPath: String, resolvedPath: Path)
 
 private[core] object StatePathResolver:
 
   /** The state file a run uses: `--state` when given, else the profile's `stateFile`. */
   def selected(options: InstallerOptions, plan: ResolvedPlan): Option[String] =
     options.statePath.orElse(plan.policy.stateFile)
+
+  def resolveSelected(
+      options: InstallerOptions,
+      plan: ResolvedPlan,
+      stateStore: ApplyStateStore
+  ): Either[ApplyStateError.InvalidPath, Option[ResolvedStateFile]] = selected(options, plan) match
+    case None          => Right(None)
+    case Some(rawPath) =>
+      // State files are intentionally CWD-local filenames only; this prevents a profile or CLI
+      // option from writing outside the working directory or targeting an install path.
+      resolveInStore(rawPath, stateStore).map(resolvedPath =>
+        Some(ResolvedStateFile(rawPath, resolvedPath))
+      )
 
   def resolve(rawPath: String, cwd: Path): Either[ApplyStateError.InvalidPath, Path] =
     for

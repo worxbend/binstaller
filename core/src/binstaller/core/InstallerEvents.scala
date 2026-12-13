@@ -264,7 +264,7 @@ object TerminalToolResult:
   def renderedLine(
       result: TerminalToolResult,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): RenderedTerminalLine = result match
+  ): RenderedTerminalLine = Objects.requireNonNull(result, "result must not be null") match
     case completed: TerminalToolResult.Completed =>
       RenderedTerminalLine(line(completed, redactions), ToolResultStatus.Completed)
     case failed: TerminalToolResult.Failed =>
@@ -274,7 +274,7 @@ object TerminalToolResult:
   def line(
       result: TerminalToolResult,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): String = result match
+  ): String = Objects.requireNonNull(result, "result must not be null") match
     case TerminalToolResult.Completed(toolName, installDir, _) =>
       RenderSafety.display(s"installed $toolName to $installDir", redactions)
     case TerminalToolResult.Failed(toolName, message) =>

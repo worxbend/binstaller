@@ -1,5 +1,7 @@
 package binstaller.core
 
+import java.util.ArrayDeque
+
 private[core] object CommandFailureDetails:
 
   private val maxRenderedLines = 40
@@ -52,10 +54,21 @@ private[core] object CommandFailureDetails:
   private def renderOutputTail(label: String, text: String): Vector[String] =
     if text == null || text.isEmpty then Vector.empty
     else
-      val lines   = text.linesIterator.toVector.filterNot(_.isBlank)
-      val omitted =
-        if lines.length > maxRenderedLines then
-          Vector(s"  $label: ... omitted ${lines.length - maxRenderedLines} earlier line(s)")
-        else Vector.empty
-      omitted ++
-        lines.takeRight(maxRenderedLines).map(line => s"  $label: ${RenderSafety.display(line)}")
+      val tail          = ArrayDeque[String](maxRenderedLines)
+      var totalNonBlank = 0
+      text.linesIterator.foreach: line =>
+        if !line.isBlank then
+          totalNonBlank += 1
+          if tail.size() == maxRenderedLines then
+            val _ = tail.pollFirst()
+          tail.addLast(line)
+      if totalNonBlank == 0 then Vector.empty
+      else
+        val builder = Vector.newBuilder[String]
+        if totalNonBlank > maxRenderedLines then
+          val _ = builder +=
+            s"  $label: ... omitted ${totalNonBlank - maxRenderedLines} earlier line(s)"
+        val iter = tail.iterator()
+        while iter.hasNext do
+          val _ = builder += s"  $label: ${RenderSafety.display(iter.next())}"
+        builder.result()

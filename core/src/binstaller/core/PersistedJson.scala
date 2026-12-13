@@ -38,6 +38,18 @@ private[core] object PersistedJson:
   private val followLinkOptions: Array[LinkOption]   = Array.empty[LinkOption]
   private val noFollowLinkOptions: Array[LinkOption] = Array(LinkOption.NOFOLLOW_LINKS)
 
+  val pathMustNameFileMessage: String = "path must name a file"
+
+  def namesFilePath(raw: Path, normalized: Path): Boolean = raw != null && normalized != null &&
+    hasFileName(raw) && hasFileName(raw.normalize()) && hasFileName(normalized)
+
+  private def hasFileName(path: Path): Boolean = Option(path.getFileName).map(_.toString).exists:
+    name =>
+      name.nonEmpty && name != "." && name != ".."
+
+  private def isFilePath(path: Path): Boolean = path != null &&
+    namesFilePath(path, path.toAbsolutePath.normalize())
+
   private[core] def strictUtf8Decoder(): CharsetDecoder = StandardCharsets.UTF_8
     .newDecoder()
     .onMalformedInput(CodingErrorAction.REPORT)
@@ -83,7 +95,7 @@ private[core] object PersistedJson:
     else Right(Some(decoded))
 
   def writeJsonAtomically[A: Writer](path: Path, value: A): Either[String, Unit] =
-    if path == null || Option(path.getFileName).isEmpty then Left("path must name a file")
+    if !isFilePath(path) then Left(pathMustNameFileMessage)
     else
       val encoded =
         try Right(write(value, indent = 2))
@@ -95,7 +107,7 @@ private[core] object PersistedJson:
       contents: String,
       temporaryPath: (Path, Path) => Path = uniqueTemporaryPath
   ): Either[String, Unit] =
-    if path == null || Option(path.getFileName).isEmpty then Left("path must name a file")
+    if !isFilePath(path) then Left(pathMustNameFileMessage)
     else
       val parent    = SafePaths.parentOrCwd(path)
       val temp      = temporaryPath(parent, path)
@@ -130,18 +142,15 @@ private[core] object PersistedJson:
       if value == null then throw upickle.core.Abort(s"expected $label, found null")
       validate(value)
       value
-    val nonNullReader: Reader[A] = new Reader.Delegate[Any, A](validatedReader):
+    new ReadWriter.Delegate[A](validatedReader):
+      override def isJsonDictKey: Boolean   = base.isJsonDictKey
       override def visitNull(index: Int): A =
         throw upickle.core.Abort(s"expected $label, found null")
-    val validatedWriter: Writer[A] = new Writer[A]:
-      override def write[V](out: upickle.core.Visitor[?, V], v: A): V =
+      override def write[V](out: upickle.core.Visitor[?, V], v: A): V = write0(out, v)
+      def write0[V](out: upickle.core.Visitor[?, V], v: A): V         =
         if v == null then throw upickle.core.Abort(s"expected $label, found null")
         validate(v)
         base.write0(out, v)
-      def write0[V](out: upickle.core.Visitor[?, V], v: A): V =
-        validate(v)
-        base.write0(out, v)
-    ReadWriter.join(using nonNullReader, validatedWriter)
 
   def requireField(value: AnyRef, fieldName: String): Unit =
     if value == null then throw upickle.core.Abort(s"field '$fieldName' must not be null")
@@ -149,9 +158,8 @@ private[core] object PersistedJson:
   def requireOptionField(value: Option[?], fieldName: String): Unit =
     requireField(value, fieldName)
     value match
-      case Some(inner) if inner.asInstanceOf[AnyRef] == null =>
-        throw upickle.core.Abort(s"field '$fieldName' must not contain null")
-      case _ => ()
+      case Some(null)     => throw upickle.core.Abort(s"field '$fieldName' must not contain null")
+      case Some(_) | None => ()
 
   def requireVectorElements[A <: AnyRef](values: Vector[A], fieldName: String): Unit =
     requireField(values, fieldName)

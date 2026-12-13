@@ -62,6 +62,7 @@ object SudoCredentialProvider:
 
   /** Non-interactive provider used until a caller injects a UI-specific credential boundary. */
   val unavailable: SudoCredentialProvider = request =>
+    val validRequest = Objects.requireNonNull(request, "request must not be null")
     Left(SudoCredentialError.Unavailable(
-      s"sudo credentials required for ${request.operation}, but no credential provider is available"
+      s"sudo credentials required for ${validRequest.operation}, but no credential provider is available"
     ))

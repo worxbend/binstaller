@@ -1677,3 +1677,215 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
               error.path == "spec.versions.kubectl.resolver.url" &&
                 error.message.contains("control characters"))
           case other => abort(s"expected control-character rejection, got $other")
+
+    test(
+      "PlanResolver rejects archive directory targets colliding with or nested under declared files while allowing ancestors, siblings, and '.'"
+    ):
+      val conflictYaml = """apiVersion: binstaller.io/v1alpha1
+                           |kind: BinaryDistributionProfile
+                           |metadata:
+                           |  name: archive-dir-file-conflicts
+                           |spec:
+                           |  policy:
+                           |    appsDir: /home/test/.apps
+                           |    allowMissingChecksums: true
+                           |  vars: {}
+                           |  versions:
+                           |    alpha: "1.0.0"
+                           |  plan:
+                           |    - name: alpha
+                           |      kind: binary-tool
+                           |      spec:
+                           |        versionRef: alpha
+                           |        installDir: /home/test/.apps/alpha
+                           |        download:
+                           |          url: https://example.invalid/alpha.tar.gz
+                           |          filename: alpha.tar.gz
+                           |          archive:
+                           |            type: tar.gz
+                           |            extract:
+                           |              files:
+                           |                - from: pkg/alpha
+                           |                  to: bin/alpha
+                           |                - from: pkg/readme
+                           |                  to: share/readme.txt
+                           |              directories:
+                           |                - from: pkg/d0
+                           |                  to: bin/alpha
+                           |                - from: pkg/d1
+                           |                  to: ./bin/alpha/sub
+                           |                - from: pkg/d2
+                           |                  to: share/readme.txt
+                           |                - from: pkg/d3
+                           |                  to: share/readme.txt/extra
+                           |                - from: pkg/d4
+                           |                  to: opt/tool
+                           |                - from: pkg/d5
+                           |                  to: opt/tool/nested
+                           |                - from: pkg/d6
+                           |                  to: bin
+                           |                - from: pkg/d7
+                           |                  to: .
+                           |        executables:
+                           |          - path: bin/alpha
+                           |          - path: opt/tool
+                           |""".stripMargin
+      val errors = resolveErrors(conflictYaml)
+      assert(errors == Vector(
+        ValidationError(
+          "spec.plan[0].spec.download.archive.extract.directories[0].to",
+          "archive target 'bin/alpha' must not collide with declared file 'bin/alpha'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.archive.extract.directories[1].to",
+          "archive target './bin/alpha/sub' must not be nested under declared file 'bin/alpha'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.archive.extract.directories[2].to",
+          "archive target 'share/readme.txt' must not collide with declared file 'share/readme.txt'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.archive.extract.directories[3].to",
+          "archive target 'share/readme.txt/extra' must not be nested under declared file 'share/readme.txt'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.archive.extract.directories[4].to",
+          "archive target 'opt/tool' must not collide with declared file 'opt/tool'"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.archive.extract.directories[5].to",
+          "archive target 'opt/tool/nested' must not be nested under declared file 'opt/tool'"
+        )
+      ))
+
+      val validYaml = """apiVersion: binstaller.io/v1alpha1
+                        |kind: BinaryDistributionProfile
+                        |metadata:
+                        |  name: archive-dir-valid-layout
+                        |spec:
+                        |  policy:
+                        |    appsDir: /home/test/.apps
+                        |    allowMissingChecksums: true
+                        |  vars: {}
+                        |  versions:
+                        |    alpha: "1.0.0"
+                        |  plan:
+                        |    - name: alpha
+                        |      kind: binary-tool
+                        |      spec:
+                        |        versionRef: alpha
+                        |        installDir: /home/test/.apps/alpha
+                        |        download:
+                        |          url: https://example.invalid/alpha.tar.gz
+                        |          filename: alpha.tar.gz
+                        |          archive:
+                        |            type: tar.gz
+                        |            extract:
+                        |              files:
+                        |                - from: pkg/alpha
+                        |                  to: bin/alpha
+                        |              directories:
+                        |                - from: pkg/root
+                        |                  to: .
+                        |                - from: pkg/bin-extra
+                        |                  to: bin
+                        |                - from: pkg/share
+                        |                  to: share
+                        |        executables:
+                        |          - path: bin/alpha
+                        |""".stripMargin
+      val plan = resolve(validYaml)
+      assert(plan.tools.size == 1)
+      assert(
+        plan.tools.head.download.archive.map(_.directories.map(_.to)) ==
+          Some(Vector(".", "bin", "share"))
+      )
+
+    test(
+      "RemoteArtifactResolver converts null, Left(null), and Right(null) HttpTextClient returns into typed errors and memoizes them"
+    ):
+      val versionUrl  = "https://example.invalid/null-version.txt"
+      val checksumUrl = "https://example.invalid/NULL-SHA256SUMS"
+      val yaml        = s"""apiVersion: binstaller.io/v1alpha1
+                           |kind: BinaryDistributionProfile
+                           |metadata:
+                           |  name: null-http-returns
+                           |spec:
+                           |  policy:
+                           |    appsDir: /home/test/.apps
+                           |  vars: {}
+                           |  versions:
+                           |    v:
+                           |      resolver:
+                           |        type: http-text
+                           |        url: $versionUrl
+                           |  plan:
+                           |    - name: alpha
+                           |      kind: binary-tool
+                           |      spec:
+                           |        versionRef: v
+                           |        installDir: /home/test/.apps/alpha
+                           |        download:
+                           |          url: https://example.invalid/alpha-$${version}
+                           |          filename: alpha.bin
+                           |          checksum:
+                           |            algorithm: sha256
+                           |            discover:
+                           |              type: sha256sum
+                           |              url: $checksumUrl
+                           |        executables:
+                           |          - path: bin/alpha
+                           |    - name: beta
+                           |      kind: binary-tool
+                           |      spec:
+                           |        versionRef: v
+                           |        installDir: /home/test/.apps/beta
+                           |        download:
+                           |          url: https://example.invalid/beta-$${version}
+                           |          filename: beta.bin
+                           |          checksum:
+                           |            algorithm: sha256
+                           |            discover:
+                           |              type: sha256sum
+                           |              url: $checksumUrl
+                           |        executables:
+                           |          - path: bin/beta
+                           |""".stripMargin
+      val profile = ConfigModule.loadString(yaml) match
+        case Right(p) => p
+        case Left(e)  => abort(s"unexpected config error: $e")
+
+      val cases: Vector[(Either[HttpTextError, HttpTextResponse], String)] = Vector(
+        (null, "HTTP text client returned null"),
+        (Left(null), "HTTP text client returned null error"),
+        (Right(null), "HTTP text client returned null response")
+      )
+
+      cases.foreach: (returned, expectedMessage) =>
+        val calls  = scala.collection.mutable.HashMap.empty[String, Int]
+        val client = new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            val _ = calls.updateWith(url)(prev => Some(prev.getOrElse(0) + 1))
+            returned
+        val result = PlanResolver.resolve(
+          profile,
+          ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+          client
+        )
+        result match
+          case Left(ResolvePlanError.ValidationFailed(errors)) =>
+            assert(errors.exists(e =>
+              e.path == "spec.versions.v.resolver.url" &&
+                e.message == s"http-text resolver failed: $expectedMessage"
+            ))
+            assert(errors.exists(e =>
+              e.path == "spec.plan[0].spec.download.checksum.discover.url" &&
+                e.message == s"checksum discovery failed: $expectedMessage"
+            ))
+            assert(errors.exists(e =>
+              e.path == "spec.plan[1].spec.download.checksum.discover.url" &&
+                e.message == s"checksum discovery failed: $expectedMessage"
+            ))
+            assert(calls.get(versionUrl) == Some(1))
+            assert(calls.get(checksumUrl) == Some(1))
+          case other => abort(s"expected ValidationFailed for '$expectedMessage', got $other")

@@ -54,12 +54,14 @@ private[core] object ToolInstallLayoutValidator:
     val declaredFiles = DisjointPathTracker[String]()
     val archiveErrors = checkArchiveFileTargets(specPath, archiveOutcome, declaredFiles)
     val execErrors    = checkExecutableFileNesting(specPath, resolvedExecs, declaredFiles)
-    val dirErrors     = checkCreateDirectoriesAgainstFiles(
+    val archiveDirErrors =
+      checkArchiveDirectoryTargetsAgainstFiles(specPath, archiveOutcome, declaredFiles)
+    val dirErrors = checkCreateDirectoriesAgainstFiles(
       specPath,
       resolvedCreateDirs,
       declaredFiles
     )
-    sourceErrors ++ archiveErrors ++ execErrors ++ dirErrors
+    sourceErrors ++ archiveErrors ++ execErrors ++ archiveDirErrors ++ dirErrors
 
   private def duplicateArchiveSourceErrors(
       specPath: String,
@@ -128,6 +130,18 @@ private[core] object ToolInstallLayoutValidator:
         declaredFiles.record(entry.path, entry.raw)
     errors.result()
 
+  private def checkArchiveDirectoryTargetsAgainstFiles(
+      specPath: String,
+      archiveOutcome: Option[ResolvedArchiveOutcome],
+      declaredFiles: DisjointPathTracker[String]
+  ): Vector[ValidationError] =
+    val dirsBase = s"$specPath.download.archive.extract.directories"
+    val entries  = archiveOutcome.toVector.flatMap(_.directoryMappings).flatMap: mapping =>
+      if mapping.to.errors.isEmpty then
+        normalizedRelativeEntry(mapping.to.value, s"$dirsBase[${mapping.index}].to")
+      else None
+    checkDirectoriesAgainstFiles(entries, "archive target", declaredFiles)
+
   private def checkCreateDirectoriesAgainstFiles(
       specPath: String,
       resolvedCreateDirs: Vector[ResolvedValue[String]],
@@ -137,17 +151,23 @@ private[core] object ToolInstallLayoutValidator:
       if item.errors.isEmpty then
         normalizedRelativeEntry(item.value, s"$specPath.createDirectories[$index]")
       else None
-    entries.flatMap: entry =>
-      declaredFiles.exactOwner(entry.path) match
-        case Some(existing) => Vector(ValidationError(
+    checkDirectoriesAgainstFiles(entries, "create directory path", declaredFiles)
+
+  private def checkDirectoriesAgainstFiles(
+      entries: Vector[ValidatedRelativeEntry],
+      subjectLabel: String,
+      declaredFiles: DisjointPathTracker[String]
+  ): Vector[ValidationError] = entries.flatMap: entry =>
+    declaredFiles.exactOwner(entry.path) match
+      case Some(existing) => Vector(ValidationError(
+          entry.errorPath,
+          s"$subjectLabel '${entry.raw}' must not collide with declared file '$existing'"
+        ))
+      case None => declaredFiles.enclosingOwner(entry.path).toVector.map: existing =>
+          ValidationError(
             entry.errorPath,
-            s"create directory path '${entry.raw}' must not collide with declared file '$existing'"
-          ))
-        case None => declaredFiles.enclosingOwner(entry.path).toVector.map: existing =>
-            ValidationError(
-              entry.errorPath,
-              s"create directory path '${entry.raw}' must not be nested under declared file '$existing'"
-            )
+            s"$subjectLabel '${entry.raw}' must not be nested under declared file '$existing'"
+          )
 
   private def normalizedRelativeEntry(
       raw: String,

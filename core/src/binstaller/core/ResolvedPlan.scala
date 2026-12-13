@@ -165,15 +165,45 @@ object ResolvedPolicy:
       appsDir: String,
       stateFile: Option[String],
       policy: InstallPolicy
-  ): ResolvedPolicy = ResolvedPolicy(
-    appsDir,
-    stateFile,
-    policy.allowSudoSymlinks,
-    policy.continueOnError,
-    policy.mode,
-    ManifestPolicy.allowance(policy.mode, policy.allowDynamicLatestUrls),
-    ManifestPolicy.allowance(policy.mode, policy.allowMissingChecksums)
-  )
+  ): ResolvedPolicy =
+    val validPolicy = Objects.requireNonNull(policy, "policy must not be null")
+    val validMode   = Objects.requireNonNull(validPolicy.mode, "policy.mode must not be null")
+    val validAllowSudoSymlinks = Objects.requireNonNull(
+      validPolicy.allowSudoSymlinks,
+      "policy.allowSudoSymlinks must not be null"
+    )
+    val validContinueOnError = Objects.requireNonNull(
+      validPolicy.continueOnError,
+      "policy.continueOnError must not be null"
+    )
+    val validDynamicLatestUrls = requirePolicyOverrideOption(
+      validPolicy.allowDynamicLatestUrls,
+      "policy.allowDynamicLatestUrls"
+    )
+    val validMissingChecksums = requirePolicyOverrideOption(
+      validPolicy.allowMissingChecksums,
+      "policy.allowMissingChecksums"
+    )
+    ResolvedPolicy(
+      appsDir,
+      stateFile,
+      validAllowSudoSymlinks,
+      validContinueOnError,
+      validMode,
+      ManifestPolicy.allowance(validMode, validDynamicLatestUrls),
+      ManifestPolicy.allowance(validMode, validMissingChecksums)
+    )
+
+  private def requirePolicyOverrideOption(
+      value: Option[PolicyOverride],
+      fieldName: String
+  ): Option[PolicyOverride] =
+    val valid = Objects.requireNonNull(value, s"$fieldName must not be null")
+    valid match
+      case Some(overrideValue) =>
+        val _ = Objects.requireNonNull(overrideValue, s"$fieldName must not contain null")
+        valid
+      case None => valid
 
   /**
    * The most restrictive policy: strict mode, nothing allowed, no sudo, no continue-on-error.
@@ -226,9 +256,10 @@ enum ResolvedVersion:
 object ResolvedVersion:
 
   /** Render a resolved version for CLI display. */
-  def render(version: ResolvedVersion): String = version match
-    case ResolvedVersion.Concrete(value, _)  => value
-    case ResolvedVersion.DynamicLatestUrl(_) => "dynamic latest-url"
+  def render(version: ResolvedVersion): String =
+    Objects.requireNonNull(version, "version must not be null") match
+      case ResolvedVersion.Concrete(value, _)  => value
+      case ResolvedVersion.DynamicLatestUrl(_) => "dynamic latest-url"
 
 /** Resolved download fields after interpolation and URL validation. */
 final case class ResolvedDownload(
@@ -324,13 +355,20 @@ object ResolvePlanError:
   def renderLines(
       error: ResolvePlanError,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): Vector[String] = error match
+  ): Vector[String] = Objects.requireNonNull(error, "error must not be null") match
     case ResolvePlanError.ConfigLoadFailed(loadError) =>
       renderConfigLoadError(loadError, redactions)
     case ResolvePlanError.ValidationFailed(errors) =>
-      errors.map(error => RenderSafety.display(s"${error.path}: ${error.message}", redactions))
+      val validErrors = Objects.requireNonNull(errors, "errors must not be null")
+      validErrors.map: validationError =>
+        val validError =
+          Objects.requireNonNull(validationError, "errors must not contain null entries")
+        RenderSafety.display(s"${validError.path}: ${validError.message}", redactions)
     case ResolvePlanError.SelectionFailed(messages) =>
-      messages.map(message => RenderSafety.display(s"selection: $message", redactions))
+      val validMessages = Objects.requireNonNull(messages, "messages must not be null")
+      validMessages.map: message =>
+        val validMessage = Objects.requireNonNull(message, "messages must not contain null entries")
+        RenderSafety.display(s"selection: $validMessage", redactions)
 
   private def renderConfigLoadError(
       error: ConfigLoadError,

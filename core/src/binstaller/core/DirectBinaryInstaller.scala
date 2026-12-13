@@ -20,7 +20,6 @@ final class DirectBinaryInstaller(
 
   private val preparer    = ToolArtifactPreparer(downloadClient, fileSystem)
   private val finalizer   = ToolInstallFinalizer(fileSystem, commandExecutor, sudoCredentials)
-  private val pipeline    = ToolInstallPipeline(preparer, finalizer)
   private val coordinator = ToolApplyCoordinator(preparer, finalizer, fileSystem)
 
   /**
@@ -62,12 +61,24 @@ final class DirectBinaryInstaller(
     if tool.symlinks.exists(_.privilege == SymlinkPrivilege.Sudo) then
       Left(ToolInstallError.SudoSymlinkNotAllowed(tool.name))
     else
-      pipeline.installSynchronously(
-        policy,
-        tool,
-        InstallerEventContext.start(InstallerEventObserver.none),
-        SensitiveValueRedactions.empty
+      val eventContext = InstallerEventContext.start(InstallerEventObserver.none)
+      val options      = ToolPrepareOptions(
+        appsDir = policy.appsDir,
+        verboseOutput = VerboseOutput.Disabled,
+        redactions = SensitiveValueRedactions.empty,
+        eventContext = eventContext,
+        forceInstalled = ForceInstalled.Enabled,
+        tracker = ToolPreparationTracker.noop
       )
+      preparer.downloadAndStage(tool, options).flatMap:
+        case (staged, provenance) => finalizer.completePreparedTool(
+            policy,
+            tool,
+            staged,
+            provenance,
+            eventContext,
+            SensitiveValueRedactions.empty
+          )
 
 /** Constructors and managed-resource scopes for [[DirectBinaryInstaller]]. */
 object DirectBinaryInstaller:

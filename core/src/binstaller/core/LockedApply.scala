@@ -5,6 +5,7 @@ import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
 
 import java.nio.file.Path
+import java.util.Objects
 
 /** Whether plan or apply should require a compatible lock file. */
 enum LockedApplyMode:
@@ -73,7 +74,7 @@ object LockedApplyError:
   def renderLines(
       error: LockedApplyError,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
-  ): Vector[String] = error match
+  ): Vector[String] = Objects.requireNonNull(error, "error must not be null") match
     case LockedApplyError.LockFile(lockError) => Vector(LockFileError.render(lockError, redactions))
     case LockedApplyError.Incompatible(path, message) =>
       Vector(RenderSafety.display(s"locked apply refused by $path: $message", redactions))

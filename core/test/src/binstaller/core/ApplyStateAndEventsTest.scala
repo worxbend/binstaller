@@ -2504,3 +2504,271 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 2, Some(path), _, _) =>
           path == stateFile
         case _ => false)
+
+    test("PersistedJson.strictReadWriter write0 rejects null with Abort instead of NPE"):
+      import ApplyState.given
+      import LockFile.given
+
+      def assertNullAborts[A <: AnyRef](label: String)(using
+          rw: upickle.default.ReadWriter[A]
+      ): Unit =
+        val renderer0 = ujson.StringRenderer()
+        val abort0    = assertThrows[upickle.core.Abort]:
+          val _ = rw.write0(renderer0, null.asInstanceOf[A])
+        assert(abort0.getMessage.contains(s"expected $label, found null"))
+
+        val renderer = ujson.StringRenderer()
+        val abort1   = assertThrows[upickle.core.Abort]:
+          val _ = rw.write(renderer, null.asInstanceOf[A])
+        assert(abort1.getMessage.contains(s"expected $label, found null"))
+
+      assertNullAborts[ApplyState]("apply state")
+      assertNullAborts[ApplyStateTool]("apply state tool")
+      assertNullAborts[ApplyStateToolStatus]("apply state tool status")
+      assertNullAborts[LockFile]("lock file")
+      assertNullAborts[LockFileTool]("lock tool")
+      assertNullAborts[LockFileChecksum]("lock checksum")
+      assertNullAborts[LockedChecksumSource]("checksum source")
+
+    test(
+      "NioApplyStateStore.save and PersistedJson.writeAtomically reject non-file paths without creating temp files"
+    ):
+      val tempRoot   = tempDirectory("core-state-nonfile-paths")
+      val subDir     = Files.createDirectory(tempRoot.resolve("sub"))
+      val store      = ApplyStateStore.nio(tempRoot)
+      val validState = ApplyState.empty("profile", "fp")
+
+      def listEntries(dir: Path): java.util.Set[Path] =
+        scala.util.Using.resource(Files.list(dir))(_.collect(java.util.stream.Collectors.toSet()))
+
+      val cwd          = Path.of("").toAbsolutePath.normalize()
+      val cwdParent    = Option(cwd.getParent)
+      val beforeCwd    = listEntries(cwd)
+      val beforeParent = cwdParent.map(listEntries)
+
+      val nonFilePaths = Vector(
+        Path.of("."),
+        Path.of(".."),
+        Path.of("sub/."),
+        Path.of(""),
+        Path.of("/"),
+        subDir.resolve("."),
+        subDir.resolve("..")
+      )
+
+      var tempPathInvocations = 0
+      nonFilePaths.foreach: badPath =>
+        store.save(badPath, validState) match
+          case Left(ApplyStateError.WriteFailed(path, message)) =>
+            assert(path == badPath)
+            assert(message == "path must name a file")
+          case other =>
+            abort(s"expected WriteFailed for NioApplyStateStore.save '$badPath', got $other")
+
+        val jsonResult = PersistedJson.writeJsonAtomically(badPath, validState)
+        assert(jsonResult == Left("path must name a file"))
+
+        val atomicResult = PersistedJson.writeAtomically(
+          badPath,
+          "{}",
+          (parent, target) =>
+            tempPathInvocations += 1
+            parent.resolve(s".unexpected-${target.getFileName}")
+        )
+        assert(atomicResult == Left("path must name a file"))
+
+      assert(PersistedJson.writeAtomically(null, "{}") == Left("path must name a file"))
+      assert(PersistedJson.writeJsonAtomically(null, validState) == Left("path must name a file"))
+      assert(tempPathInvocations == 0)
+      assert(listEntries(cwd) == beforeCwd)
+      cwdParent.foreach(p => assert(beforeParent.contains(listEntries(p))))
+      assert(listEntries(subDir).isEmpty)
+      assert(listEntries(tempRoot) == java.util.Set.of(subDir))
+
+    test(
+      "ApplyStateStoreOps normalizes null, Left(null), Right(null), and Right(Some(null)) returns into typed errors"
+    ):
+      val tempRoot  = tempDirectory("core-state-store-null-returns")
+      val statePath = tempRoot.resolve("nulls.state.json")
+      val state     = ApplyState.empty("profile", "fp")
+
+      val loadCases: Vector[(String, Either[ApplyStateError, Option[ApplyState]], String)] = Vector(
+        ("null", null, "apply state store returned null"),
+        ("left-null", Left(null), "apply state store returned null error"),
+        ("right-null", Right(null), "apply state store returned null state option"),
+        (
+          "right-some-null",
+          Right(Some(null.asInstanceOf[ApplyState])),
+          "apply state store returned null state"
+        )
+      )
+
+      loadCases.foreach: (label, returned, expectedMessage) =>
+        val store = new ApplyStateStore:
+          def cwd: Path                                                          = tempRoot
+          def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = returned
+          def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = Right(())
+        ApplyStateStoreOps.load(store, statePath) match
+          case Left(ApplyStateError.ReadFailed(path, message)) =>
+            assert(path == statePath)
+            assert(message == expectedMessage)
+          case other => abort(s"expected ReadFailed for load case '$label', got $other")
+
+      val saveCases: Vector[(String, Either[ApplyStateError, Unit], String)] = Vector(
+        ("null", null, "apply state store returned null"),
+        ("left-null", Left(null), "apply state store returned null error"),
+        (
+          "right-null",
+          Right(null).asInstanceOf[Either[ApplyStateError, Unit]],
+          "apply state store returned null result"
+        )
+      )
+
+      saveCases.foreach: (label, returned, expectedMessage) =>
+        val store = new ApplyStateStore:
+          def cwd: Path                                                          = tempRoot
+          def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = Right(None)
+          def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = returned
+        ApplyStateStoreOps.save(store, statePath, state) match
+          case Left(ApplyStateError.WriteFailed(path, message)) =>
+            assert(path == statePath)
+            assert(message == expectedMessage)
+          case other => abort(s"expected WriteFailed for save case '$label', got $other")
+
+    test("StatePathResolver.resolveSelected handles absent, valid, and invalid state paths"):
+      val tempRoot = tempDirectory("core-state-resolve-selected")
+      val config   = writeConfig(tempRoot, twoToolYaml(tempRoot, "from-profile.state.json"))
+      val profile  = binstaller.config.ConfigModule.load(config) match
+        case Right(value) => value
+        case Left(error)  => abort(s"unexpected load failure: $error")
+      val plan = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64")),
+        FakeHttpTextClient("")
+      ) match
+        case Right(value) => value
+        case Left(error)  => abort(s"unexpected plan failure: $error")
+      val store = ApplyStateStore.nio(tempRoot)
+
+      val statelessPlan = plan.copy(policy = plan.policy.copy(stateFile = None))
+      assert(StatePathResolver.resolveSelected(applyOptions(config), statelessPlan, store) ==
+        Right(None))
+
+      val fromProfile = StatePathResolver.resolveSelected(applyOptions(config), plan, store)
+      assert(fromProfile == Right(Some(ResolvedStateFile(
+        "from-profile.state.json",
+        tempRoot.resolve("from-profile.state.json").toAbsolutePath.normalize()
+      ))))
+
+      val overridden = StatePathResolver.resolveSelected(
+        applyOptions(config).copy(statePath = Some("override.state.json")),
+        plan,
+        store
+      )
+      assert(overridden == Right(Some(ResolvedStateFile(
+        "override.state.json",
+        tempRoot.resolve("override.state.json").toAbsolutePath.normalize()
+      ))))
+
+      val invalid = StatePathResolver.resolveSelected(
+        applyOptions(config).copy(statePath = Some("../escape.state.json")),
+        plan,
+        store
+      )
+      assert(invalid.left.exists(_.isInstanceOf[ApplyStateError.InvalidPath]))
+
+    test(
+      "PreparationResources.emitCancelledDownloads isolates interrupt flags, NonFatal observers, and InterruptedException"
+    ):
+      val tempRoot = tempDirectory("core-prep-cancelled-downloads")
+      val policy   = ResolvedPolicy.restricted(tempRoot.toString)
+      val alpha    = directTool(tempRoot.resolve("alpha"))
+      val beta     = directTool(tempRoot.resolve("beta")).copy(
+        name = toolName("beta"),
+        download = alpha.download.copy(url = "https://example.invalid/beta", filename = "beta"),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val gamma = directTool(tempRoot.resolve("gamma")).copy(
+        name = toolName("gamma"),
+        download = alpha.download.copy(url = "https://example.invalid/gamma", filename = "gamma"),
+        executables = Vector(ResolvedExecutable("bin/gamma", None))
+      )
+      val manifestTools = Vector(alpha, beta, gamma)
+
+      def runContext(
+          observer: InstallerEventObserver,
+          onObserverFailure: Throwable => Unit = _ => ()
+      ): ApplyRunContext = ApplyRunContext(
+        policy = policy,
+        redactions = SensitiveValueRedactions.empty,
+        eventContext = InstallerEventContext(observer, 0L, () => 0L, onObserverFailure)
+      )
+
+      // (a) Pre-interrupted thread clears interrupt flag during emission, emits only tracked
+      // active tools in manifest order, and restores the interrupt flag in finally.
+      val preIntResources = PreparationResources()
+      preIntResources.onDownloadStarted(gamma.name)
+      preIntResources.onDownloadStarted(beta.name)
+      preIntResources.onDownloadStarted(alpha.name)
+      preIntResources.onDownloadFinished(beta.name)
+      val preIntObserved = Vector.newBuilder[(binstaller.config.ToolName, Boolean)]
+      val preIntObserver = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit                                 = ()
+        override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+          val _ = preIntObserved += (name -> Thread.currentThread().isInterrupted)
+      val preIntContext = runContext(preIntObserver)
+      try
+        Thread.currentThread().interrupt()
+        preIntResources.emitCancelledDownloads(manifestTools, preIntContext)
+        assert(Thread.currentThread().isInterrupted)
+      finally
+        val _ = Thread.interrupted()
+      assert(!Thread.currentThread().isInterrupted)
+      assert(preIntObserved.result() == Vector(alpha.name -> false, gamma.name -> false))
+
+      // Re-invoking after drain emits nothing further.
+      preIntResources.emitCancelledDownloads(manifestTools, preIntContext)
+      assert(preIntObserved.result() == Vector(alpha.name -> false, gamma.name -> false))
+
+      // (b) NonFatal exception from an observer (and even from onObserverFailure) on alpha is
+      // isolated so beta still receives onDownloadCancelled.
+      Vector(false, true).foreach: throwInFailureHandler =>
+        val nonFatalResources = PreparationResources()
+        nonFatalResources.onDownloadStarted(alpha.name)
+        nonFatalResources.onDownloadStarted(beta.name)
+        val delivered = Vector.newBuilder[binstaller.config.ToolName]
+        val observer  = new InstallerEventObserver:
+          def onEvent(event: InstallerEvent): Unit                                 = ()
+          override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+            val _ = delivered += name
+            if name == alpha.name then throw new IllegalStateException("alpha observer boom")
+        val failureHandler: Throwable => Unit =
+          if throwInFailureHandler then _ => throw new RuntimeException("failure sink boom")
+          else _ => ()
+        nonFatalResources.emitCancelledDownloads(
+          Vector(alpha, beta),
+          runContext(observer, failureHandler)
+        )
+        assert(delivered.result() == Vector(alpha.name, beta.name))
+        assert(!Thread.currentThread().isInterrupted)
+
+      // (c) InterruptedException from emitDownloadCancelled stops emission immediately for
+      // remaining tools and restores the thread interrupt flag in finally.
+      val interruptResources = PreparationResources()
+      interruptResources.onDownloadStarted(alpha.name)
+      interruptResources.onDownloadStarted(beta.name)
+      interruptResources.onDownloadStarted(gamma.name)
+      val interruptedObserved = Vector.newBuilder[binstaller.config.ToolName]
+      val interruptObserver   = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit                                 = ()
+        override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+          val _ = interruptedObserved += name
+          if name == alpha.name then throw new InterruptedException("observer interrupted")
+      try
+        assert(!Thread.currentThread().isInterrupted)
+        interruptResources.emitCancelledDownloads(manifestTools, runContext(interruptObserver))
+        assert(Thread.currentThread().isInterrupted)
+      finally
+        val _ = Thread.interrupted()
+      assert(!Thread.currentThread().isInterrupted)
+      assert(interruptedObserved.result() == Vector(alpha.name))

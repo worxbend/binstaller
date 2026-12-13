@@ -16,6 +16,7 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.util.Objects
 import scala.collection.mutable
 import scala.util.Failure
 import scala.util.Success
@@ -129,27 +130,43 @@ private[core] object NioInstalledMetadataStore:
     name =>
       Try(Files.exists(installDir.resolve(name), LinkOption.NOFOLLOW_LINKS)).getOrElse(false)
 
-  private final class ChecksumLimitExceededException extends RuntimeException
-
-  private final class BoundedInputStream(underlying: InputStream, maxBytes: Long)
+  private[core] final class BoundedInputStream(underlying: InputStream, maxBytes: Long)
       extends InputStream:
-    private var readSoFar = 0L
+    private var readSoFar: Long   = 0L
+    private var exceeded: Boolean = false
+
+    def isExceeded: Boolean = exceeded
 
     override def read(): Int =
-      val value = underlying.read()
-      if value != -1 then charge(1L)
-      value
+      if exceeded then -1
+      else
+        val value = underlying.read()
+        if value == -1 then -1
+        else if readSoFar >= maxBytes then
+          exceeded = true
+          -1
+        else
+          readSoFar += 1L
+          value
 
     override def read(buffer: Array[Byte], offset: Int, length: Int): Int =
-      val count = underlying.read(buffer, offset, length)
-      if count > 0 then charge(count.toLong)
-      count
+      val _ = Objects.checkFromIndexSize(offset, length, buffer.length)
+      if length == 0 then 0
+      else if exceeded then -1
+      else
+        val remaining = maxBytes - readSoFar
+        val maxRead   = if remaining >= length.toLong then length else (remaining + 1L).toInt
+        val count     = underlying.read(buffer, offset, maxRead)
+        if count > 0 then
+          if readSoFar + count.toLong > maxBytes then
+            exceeded = true
+            -1
+          else
+            readSoFar += count.toLong
+            count
+        else count
 
     override def close(): Unit = underlying.close()
-
-    private def charge(bytes: Long): Unit =
-      readSoFar += bytes
-      if readSoFar > maxBytes then throw ChecksumLimitExceededException()
 
   private def rejectExistingMetadataTarget(path: Path, fileName: String): Either[String, Unit] =
     if Files.isSymbolicLink(path) then
@@ -160,19 +177,26 @@ private[core] object NioInstalledMetadataStore:
 
   // Stream `.binstaller-checksum` line-by-line through a byte-bounded UTF-8 reader so peak heap
   // stays O(line) even for 16 MiB / 65,536-entry toolchains.
-  private def readChecksumFileStreaming(
+  private[core] def readChecksumFileStreaming(
       path: Path,
       maxBytes: Long
   ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
     if !isRegularFileWithinLimit(path, maxBytes) then None
     else
       Using.Manager: use =>
-        val raw     = use(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
-        val bounded = use(BoundedInputStream(raw, maxBytes))
-        val reader  =
-          use(BufferedReader(InputStreamReader(bounded, PersistedJson.strictUtf8Decoder())))
-        InstalledMetadata.parseChecksumLines(reader)
+        val raw = use(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
+        parseBoundedChecksumStream(raw, maxBytes)
       .toOption.flatten
+
+  private[core] def parseBoundedChecksumStream(
+      input: InputStream,
+      maxBytes: Long
+  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] = Using.Manager: use =>
+    val bounded = use(BoundedInputStream(input, maxBytes))
+    val reader  = use(BufferedReader(InputStreamReader(bounded, PersistedJson.strictUtf8Decoder())))
+    val parsed  = InstalledMetadata.parseChecksumLines(reader)
+    if bounded.isExceeded then None else parsed
+  .toOption.flatten
 
   // Single `lstat` probe rejecting symlinks, non-regular files, and pre-existing oversized files
   // before opening/hashing them; callers still enforce streaming byte caps as TOCTOU guards.

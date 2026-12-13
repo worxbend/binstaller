@@ -2688,3 +2688,145 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       )
       nonMergingInputs.foreach: existingOpt =>
         assert(LockFileMerge.merge(written, existingOpt, plan) == MergedLockFile(written, 0))
+
+    test("LockFileBuilder.parseOutputPath preserves null, empty, and invalid-path errors"):
+      assert(
+        LockFileBuilder.parseOutputPath(null) ==
+          Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
+      )
+      assert(
+        LockFileBuilder.parseOutputPath("") ==
+          Left(LockCommandError.InvalidPath("", "path must name a file"))
+      )
+      LockFileBuilder.parseOutputPath("bad\u0000lock") match
+        case Left(LockCommandError.InvalidPath(path, message)) =>
+          assert(path == "bad\u0000lock")
+          assert(message.nonEmpty)
+        case other => abort(s"expected InvalidPath for NUL path, got $other")
+      Vector(".", "..", "sub/.", "/").foreach: nonFile =>
+        assert(
+          LockFileBuilder.parseOutputPath(nonFile) ==
+            Left(LockCommandError.InvalidPath(nonFile, "path must name a file"))
+        )
+      val validRel = "dir/../binstaller.lock.json"
+      assert(
+        LockFileBuilder.parseOutputPath(validRel) ==
+          Right(Path.of(validRel).toAbsolutePath.normalize())
+      )
+
+    test(
+      "injected BinaryMetadataClient and LockFileStore null Either returns map to typed Left errors"
+    ):
+      val tempRoot  = tempDirectory("core-lock-null-either")
+      val config    = writeConfig(tempRoot, lockYaml(tempRoot))
+      val lockPath  = tempRoot.resolve("null-either.lock.json")
+      val sampleUrl = "https://example.invalid/alpha-1.0.0"
+
+      // 1) BinaryMetadataClient returning null, Left(null), or Right(null)
+      val metadataNullCases = Vector(
+        "null"      -> (() => null.asInstanceOf[Either[BinaryMetadataError, BinaryMetadata]]),
+        "left-null" ->
+          (() =>
+            Left(null.asInstanceOf[BinaryMetadataError]): Either[
+              BinaryMetadataError,
+              BinaryMetadata
+            ]
+          ),
+        "right-null" ->
+          (() =>
+            Right(null.asInstanceOf[BinaryMetadata]): Either[BinaryMetadataError, BinaryMetadata]
+          )
+      )
+      metadataNullCases.foreach: (label, produce) =>
+        val client: BinaryMetadataClient = _ => produce()
+        LockFileBuilder.inspectMetadata(client, sampleUrl) match
+          case Left(BinaryMetadataError(url, message, None)) =>
+            assert(url == sampleUrl)
+            assert(message.contains("null"))
+          case other => abort(s"expected BinaryMetadataError for metadata $label, got $other")
+
+        val service = testResolvingService(
+          LockHttpTextClient("2.0.0", betaVersionProvenance),
+          DirectBinaryInstaller(
+            FakeBinaryDownloadClient.failure("lock must not download"),
+            InstallFileSystem.nio
+          ),
+          ApplyStateStore.nio(tempRoot),
+          client,
+          LockFileStore.nio
+        )
+        service.lock(LockRequest(ProfileInput.File(config), lockPath)) match
+          case Left(LockCommandError.InspectionFailed(tool, message)) =>
+            assert(tool == toolName("alpha"))
+            assert(message.contains("null"))
+          case other => abort(s"expected InspectionFailed for metadata $label, got $other")
+
+      // 2) LockFileStore.load returning null, Left(null), or Right(null)
+      val loadNullCases = Vector(
+        "null"      -> (() => null.asInstanceOf[Either[LockFileError, LockFile]]),
+        "left-null" ->
+          (() => Left(null.asInstanceOf[LockFileError]): Either[LockFileError, LockFile]),
+        "right-null" -> (() => Right(null.asInstanceOf[LockFile]): Either[LockFileError, LockFile])
+      )
+      val normalizedLockPath = lockPath.toAbsolutePath.normalize()
+      loadNullCases.foreach: (label, produce) =>
+        val store = new LockFileStore:
+          def load(path: Path): Either[LockFileError, LockFile]                 = produce()
+          def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] = Right(())
+        LockFileStoreOps.load(store, normalizedLockPath) match
+          case Left(LockFileError.ReadFailed(path, message)) =>
+            assert(path == normalizedLockPath)
+            assert(message.contains("null"))
+          case other => abort(s"expected ReadFailed for store.load $label, got $other")
+
+        val service = testResolvingService(
+          LockHttpTextClient("2.0.0", betaVersionProvenance),
+          DirectBinaryInstaller(
+            FakeBinaryDownloadClient.failure("plan must not download"),
+            InstallFileSystem.nio
+          ),
+          ApplyStateStore.nio(tempRoot),
+          lockMetadataClient(Some(33L)),
+          store
+        )
+        val planResult = service.plan(applyOptions(config).copy(
+          lockPath = lockPath.toString,
+          lockedApply = LockedApplyMode.Enabled
+        ))
+        assert(planResult.status == InstallerRunStatus.Failed)
+        assert(planResult.lines.exists(line =>
+          line.contains("lock read failed") && line.contains("null")
+        ))
+
+      // 3) LockFileStore.save returning null, Left(null), or Right(null)
+      val sampleLock    = LockFile(LockFile.schemaVersion, "profile", "fp", Vector.empty)
+      val saveNullCases = Vector(
+        "null"       -> (() => null.asInstanceOf[Either[LockFileError, Unit]]),
+        "left-null"  -> (() => Left(null.asInstanceOf[LockFileError]): Either[LockFileError, Unit]),
+        "right-null" -> (() => Right(null).asInstanceOf[Either[LockFileError, Unit]])
+      )
+      saveNullCases.foreach: (label, produce) =>
+        val store = new LockFileStore:
+          def load(path: Path): Either[LockFileError, LockFile] = Left(LockFileError.Missing(path))
+          def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] = produce()
+        LockFileStoreOps.save(store, normalizedLockPath, sampleLock) match
+          case Left(LockFileError.WriteFailed(path, message)) =>
+            assert(path == normalizedLockPath)
+            assert(message.contains("null"))
+          case other => abort(s"expected WriteFailed for store.save $label, got $other")
+
+        val service = testResolvingService(
+          LockHttpTextClient("2.0.0", betaVersionProvenance),
+          DirectBinaryInstaller(
+            FakeBinaryDownloadClient.failure("lock must not download"),
+            InstallFileSystem.nio
+          ),
+          ApplyStateStore.nio(tempRoot),
+          lockMetadataClient(Some(33L)),
+          store
+        )
+        service.lock(LockRequest(ProfileInput.File(config), lockPath)) match
+          case Left(LockCommandError.SaveFailed(LockFileError.WriteFailed(path, message))) =>
+            assert(path == normalizedLockPath)
+            assert(message.contains("null"))
+          case other => abort(s"expected SaveFailed for store.save $label, got $other")

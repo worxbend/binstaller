@@ -1802,7 +1802,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       )
       assert(staged match
         case Left(InstallFileSystemError.StagingFailed(message)) =>
-          message.contains("existing directory")
+          message.contains("executable target path is an existing directory")
         case other => abort(s"expected StagingFailed for directory target, got $other"))
       assert(!hasStagedInstall(tempRoot, "alpha"))
 
@@ -1818,7 +1818,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       )
       assert(installResult match
         case Left(ToolInstallError.StagingFailed(_, message)) =>
-          message.contains("existing directory")
+          message.contains("executable target path is an existing directory")
         case other => abort(s"expected StagingFailed on installTool, got $other"))
       assert(Files.readString(existingFile) == "existing-binary")
       assert(!hasStagedInstall(tempRoot, "alpha"))
@@ -2125,3 +2125,100 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(corruptAsides.size == 1)
       assert(Files.readString(corruptAsides.head.resolve("bin/alpha")) == "partial-corrupt")
       assert(warnings.result().isEmpty)
+
+    test(
+      "null-returning BinaryDownloadClient maps to DownloadFailed and emits onDownloadFailed without NPE"
+    ):
+      val tempRoot   = tempDirectory("core-null-download-client")
+      val installDir = tempRoot.resolve("apps/alpha")
+      val tool       = directTool(installDir)
+      val policy     = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+      val cases: Vector[(String, () => Either[BinaryDownloadError, BinaryDownloadArtifact])] =
+        Vector(
+          ("null", () => null.asInstanceOf[Either[BinaryDownloadError, BinaryDownloadArtifact]]),
+          ("left-null", () => Left(null.asInstanceOf[BinaryDownloadError])),
+          ("right-null", () => Right(null.asInstanceOf[BinaryDownloadArtifact]))
+        )
+
+      cases.foreach: (label, reply) =>
+        val client = new BinaryDownloadClient:
+          def downloadArtifactWithProvenance(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadArtifact] = reply()
+        val installer = DirectBinaryInstaller(client, InstallFileSystem.nio)
+
+        val syncResult = installer.installTool(tool)
+        assert(syncResult match
+          case Left(ToolInstallError.DownloadFailed(toolId, url, msg, None)) =>
+            toolId == tool.name && url == tool.download.url && msg.contains("null")
+          case other => abort(s"expected DownloadFailed for $label, got $other"))
+
+        val failedCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val observer    = new InstallerEventObserver:
+          def onEvent(event: InstallerEvent): Unit = ()
+          override def onDownloadFailed(
+              toolName: binstaller.config.ToolName,
+              url: String,
+              reason: String
+          ): Unit =
+            val _ = failedCalls.incrementAndGet()
+        val plan   = ResolvedPlan(policy, Vector(tool))
+        val parRes = installer.installPlanWithContext(
+          plan,
+          ApplyRunContext(
+            policy = policy,
+            redactions = plan.redactions,
+            eventContext = InstallerEventContext.start(observer),
+            applyParallelism = parallelism(2)
+          )
+        )
+        assert(parRes.status == InstallerRunStatus.Failed)
+        assert(failedCalls.get() == 1)
+        assert(parRes.lines.exists(line => line.contains("download:") && line.contains("null")))
+        assert(!parRes.lines.exists(_.contains("staging:")))
+
+    test("CommandFailureDetails streams output tail with 40-line cap and omitted notice"):
+      val spec = CommandSpec(Vector("cmd"), Path.of("/tmp"), CommandEnvironment.baseline)
+
+      // 1) Empty and blank-only streams produce no output lines.
+      val blankRendered = CommandFailureDetails.render(
+        CommandExecutionError(spec, "failed", Some(1), CommandOutput(" \n\t\n", ""))
+      )
+      assert(!blankRendered.linesIterator.exists(_.startsWith("  stdout: ")))
+      assert(!blankRendered.linesIterator.exists(_.startsWith("  stderr: ")))
+
+      // 2) Exactly 40 non-blank lines (with blank lines interspersed): no omission notice.
+      val exactForty = (1 to 40).map(i => s"line-$i").mkString("\n   \n")
+      val exactLines = CommandFailureDetails
+        .render(CommandExecutionError(spec, "failed", Some(1), CommandOutput(exactForty, "")))
+        .linesIterator
+        .filter(_.startsWith("  stdout: "))
+        .toVector
+      assert(exactLines.size == 40)
+      assert(exactLines.head == "  stdout: line-1")
+      assert(exactLines.last == "  stdout: line-40")
+
+      // 3) 41 non-blank lines: omits 1 earlier line and keeps lines 2..41.
+      val fortyOne      = (1 to 41).map(i => s"line-$i").mkString("\n")
+      val fortyOneLines = CommandFailureDetails
+        .render(CommandExecutionError(spec, "failed", Some(1), CommandOutput(fortyOne, "")))
+        .linesIterator
+        .filter(_.startsWith("  stdout: "))
+        .toVector
+      assert(fortyOneLines.size == 41)
+      assert(fortyOneLines.head == "  stdout: ... omitted 1 earlier line(s)")
+      assert(fortyOneLines(1) == "  stdout: line-2")
+      assert(fortyOneLines.last == "  stdout: line-41")
+
+      // 4) 65 non-blank lines with blank lines interspersed on stderr: omits 25 and keeps 26..65.
+      val sixtyFive      = (1 to 65).map(i => s"err-$i").mkString("\n\n")
+      val sixtyFiveLines = CommandFailureDetails
+        .render(CommandExecutionError(spec, "failed", Some(1), CommandOutput("", sixtyFive)))
+        .linesIterator
+        .filter(_.startsWith("  stderr: "))
+        .toVector
+      assert(sixtyFiveLines.size == 41)
+      assert(sixtyFiveLines.head == "  stderr: ... omitted 25 earlier line(s)")
+      assert(sixtyFiveLines(1) == "  stderr: err-26")
+      assert(sixtyFiveLines.last == "  stderr: err-65")

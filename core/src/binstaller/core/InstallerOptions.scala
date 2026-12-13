@@ -1,5 +1,7 @@
 package binstaller.core
 
+import java.util.Objects
+
 /** Whether apply should ignore a saved execution state file. */
 enum ResetState:
   case Enabled, Disabled
@@ -86,8 +88,9 @@ object ApplyParallelismError:
    * Deliberately without a flag name: `core` does not know how a command line spells this, and
    * embedding "--parallelism" here would be wrong for every caller that is not the CLI.
    */
-  def render(error: ApplyParallelismError): String = error match
-    case ApplyParallelismError.NotPositive(value) => s"must be at least 1, got $value"
+  def render(error: ApplyParallelismError): String =
+    Objects.requireNonNull(error, "error must not be null") match
+      case ApplyParallelismError.NotPositive(value) => s"must be at least 1, got $value"
 
 /**
  * Rendered command lines plus the outcome of the run.

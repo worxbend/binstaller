@@ -8,6 +8,7 @@ import binstaller.config.BinaryDistributionProfile
 import binstaller.config.BinaryToolSpec
 import binstaller.config.ChecksumAlgorithm
 import binstaller.config.ChecksumSpec
+import binstaller.config.ConfigLoadError
 import binstaller.config.ConfigModule
 import binstaller.config.DownloadSpec
 import binstaller.config.ExecutableMode
@@ -1829,6 +1830,400 @@ object BinaryInstallerApiTest extends TestSuite:
       assertNpeMessage("fileChecksum.sha256 must not be null")(
         InstalledMetadata.renderChecksumFile(digest, withNullShaEntry)
       )
+
+    test(
+      "UrlProvenance toString/sanitization, ApplyPreflightError redaction overload, and core public null guards"
+    ):
+      def assertNpeMessage(expectedMessage: String)(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains(expectedMessage)))
+
+      val alpha = ToolName.fromString("alpha").toOption.get
+
+      // 1) UrlProvenance.toString strips signed redirect queries, scrubs controls/newlines, and tolerates null fields.
+      val signedFinal =
+        "https://cdn.example.invalid/bin\u001b[31m\nforged?X-Amz-Signature=top-sig&X-Amz-Security-Token=tok-99#frag"
+      val initialWithControl = "https://example.invalid/release/tool\u202e\nforged?channel=stable"
+      val redirectedProv     = UrlProvenance(
+        initialUrl = initialWithControl,
+        finalUrl = signedFinal,
+        redirects = Vector(
+          UrlRedirectHop(initialWithControl, signedFinal, 302)
+        )
+      )
+      val renderedProv = redirectedProv.toString
+      assert(!renderedProv.contains("X-Amz-Signature"))
+      assert(!renderedProv.contains("top-sig"))
+      assert(!renderedProv.contains("tok-99"))
+      assert(!renderedProv.contains("#frag"))
+      assert(!renderedProv.contains("\u001b"))
+      assert(!renderedProv.contains("\u202e"))
+      assert(!renderedProv.contains("\n"))
+      assert(renderedProv.contains("channel=stable"))
+      assert(renderedProv.contains("https://cdn.example.invalid/bin"))
+
+      // Enclosing models inherit UrlProvenance.toString sanitization automatically.
+      val enclosingVersion = ResolvedVersion.Concrete("1.0.0", Some(redirectedProv)).toString
+      assert(!enclosingVersion.contains("top-sig"))
+      assert(!enclosingVersion.contains("\n"))
+      assert(!enclosingVersion.contains("\u001b"))
+
+      // Malformed null fields/hops never throw in redirected, withoutRedirectQueries, or toString.
+      val allNullProv = UrlProvenance(null, null, null)
+      val nullHopProv = UrlProvenance("https://example.invalid/a", null, Vector(null))
+      val nullUrlsHop = UrlProvenance(
+        "https://example.invalid/a",
+        "https://cdn.example.invalid/b?sig=secret",
+        Vector(UrlRedirectHop(null, null, 302))
+      )
+      assert(!allNullProv.redirected)
+      assert(allNullProv.withoutRedirectQueries == allNullProv)
+      assert(allNullProv.toString ==
+        "UrlProvenance(initialUrl=null, finalUrl=null, redirects=null)")
+      assert(nullHopProv.redirected)
+      assert(nullHopProv.withoutRedirectQueries == nullHopProv)
+      assert(nullHopProv.toString.contains("redirects=Vector(null)"))
+      assert(nullUrlsHop.withoutRedirectQueries.finalUrl == "https://cdn.example.invalid/b")
+      assert(!nullUrlsHop.toString.contains("sig=secret"))
+
+      // 2) redirectSuffix and redirectDetailLines scrub embedded newlines into single-line output.
+      val suffix = UrlProvenance.redirectSuffix(Some(redirectedProv))
+      assert(suffix.nonEmpty)
+      assert(!suffix.contains("\n"))
+      assert(!suffix.contains("\u001b"))
+      assert(!suffix.contains("top-sig"))
+      val detailLines = UrlProvenance.redirectDetailLines("download\nforged", Some(redirectedProv))
+      assert(detailLines.size == 3)
+      detailLines.foreach: line =>
+        assert(!line.contains("\n"))
+        assert(!line.contains("\u001b"))
+        assert(!line.contains("\u202e"))
+        assert(!line.contains("top-sig"))
+
+      // 3) ApplyPreflightError.render 1-arg binary compatibility and 2-arg redaction overload.
+      val preflightErr    = ApplyPreflightError.SudoSymlinkNotAllowed(alpha)
+      val oneArgPreflight = ApplyPreflightError.render(preflightErr)
+      assert(oneArgPreflight ==
+        "failed alpha: sudo symlinks are not allowed by policy.allowSudoSymlinks")
+      val redactions      = SensitiveValueRedactions(Vector("alpha"))
+      val twoArgPreflight = ApplyPreflightError.render(preflightErr, redactions)
+      assert(
+        twoArgPreflight ==
+          "failed <redacted>: sudo symlinks are not allowed by policy.allowSudoSymlinks"
+      )
+      assert(ApplyPreflightError.render(preflightErr, null) == oneArgPreflight)
+
+      // 4) Descriptive NullPointerException messages across all hardened core public renderers and helpers.
+      val someNullProv: Option[UrlProvenance] = Some(null)
+      assertNpeMessage("provenance must not be null")(UrlProvenance.redirectSuffix(null))
+      assertNpeMessage("provenance must not contain null")(
+        UrlProvenance.redirectSuffix(someNullProv)
+      )
+      assertNpeMessage("label must not be null")(UrlProvenance.redirectDetailLines(null, None))
+      assertNpeMessage("provenance must not be null")(
+        UrlProvenance.redirectDetailLines("download", null)
+      )
+      assertNpeMessage("provenance must not contain null")(
+        UrlProvenance.redirectDetailLines("download", someNullProv)
+      )
+      assertNpeMessage("provenance must not be null")(UrlProvenance.redirectChainForDisplay(null))
+
+      assertNpeMessage("error must not be null")(LockCommandError.renderLines(null))
+      assertNpeMessage("error must not be null")(ApplyPreflightError.render(null))
+      assertNpeMessage("error must not be null")(ApplyPreflightError.render(null, redactions))
+      val nullToolPreflight = ApplyPreflightError.SudoSymlinkNotAllowed(null)
+      assertNpeMessage("toolName must not be null")(ApplyPreflightError.render(nullToolPreflight))
+      assertNpeMessage("toolName must not be null")(
+        ApplyPreflightError.render(nullToolPreflight, redactions)
+      )
+
+      assertNpeMessage("error must not be null")(ToolInstallError.render(null))
+      val nullProvDownload =
+        ToolInstallError.DownloadFailed(alpha, "https://example.invalid/a", "failed", null)
+      val someNullProvDownload =
+        ToolInstallError.DownloadFailed(alpha, "https://example.invalid/a", "failed", someNullProv)
+      val nullToolStaging = ToolInstallError.StagingFailed(null, "failed")
+      assertNpeMessage("provenance must not be null")(ToolInstallError.render(nullProvDownload))
+      assertNpeMessage("provenance must not contain null")(
+        ToolInstallError.render(someNullProvDownload)
+      )
+      assertNpeMessage("toolName must not be null")(ToolInstallError.render(nullToolStaging))
+
+      assertNpeMessage("error must not be null")(LockedApplyError.renderLines(null))
+
+      val basePolicy = InstallPolicy(
+        mode = PolicyMode.Strict,
+        continueOnError = PolicyOverride.Disabled,
+        appsDir = "/tmp/apps",
+        allowSudoSymlinks = PolicyOverride.Disabled,
+        allowDynamicLatestUrls = None,
+        allowMissingChecksums = None,
+        stateFile = None
+      )
+      val someNullOverride: Option[PolicyOverride] = Some(null)
+      val nullModePolicy                           = basePolicy.copy(mode = null)
+      val nullSudoPolicy                           = basePolicy.copy(allowSudoSymlinks = null)
+      val nullContinuePolicy                       = basePolicy.copy(continueOnError = null)
+      val nullDynamicPolicy                        = basePolicy.copy(allowDynamicLatestUrls = null)
+      val someNullDynamicPolicy         = basePolicy.copy(allowDynamicLatestUrls = someNullOverride)
+      val nullMissingChecksumPolicy     = basePolicy.copy(allowMissingChecksums = null)
+      val someNullMissingChecksumPolicy = basePolicy.copy(allowMissingChecksums = someNullOverride)
+
+      assertNpeMessage("policy must not be null")(ResolvedPolicy.fromManifest(
+        "/tmp/apps",
+        None,
+        null
+      ))
+      assertNpeMessage("policy.mode must not be null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, nullModePolicy)
+      )
+      assertNpeMessage("policy.allowSudoSymlinks must not be null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, nullSudoPolicy)
+      )
+      assertNpeMessage("policy.continueOnError must not be null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, nullContinuePolicy)
+      )
+      assertNpeMessage("policy.allowDynamicLatestUrls must not be null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, nullDynamicPolicy)
+      )
+      assertNpeMessage("policy.allowDynamicLatestUrls must not contain null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, someNullDynamicPolicy)
+      )
+      assertNpeMessage("policy.allowMissingChecksums must not be null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, nullMissingChecksumPolicy)
+      )
+      assertNpeMessage("policy.allowMissingChecksums must not contain null")(
+        ResolvedPolicy.fromManifest("/tmp/apps", None, someNullMissingChecksumPolicy)
+      )
+
+      assertNpeMessage("version must not be null")(ResolvedVersion.render(null))
+
+      val nullValidationList = ResolvePlanError.ValidationFailed(null)
+      val nullValidationElem =
+        ResolvePlanError.ValidationFailed(Vector[binstaller.config.ValidationError](null))
+      val nullSelectionList = ResolvePlanError.SelectionFailed(null)
+      val nullSelectionElem = ResolvePlanError.SelectionFailed(Vector[String](null))
+      assertNpeMessage("error must not be null")(ResolvePlanError.renderLines(null))
+      assertNpeMessage("errors must not be null")(ResolvePlanError.renderLines(nullValidationList))
+      assertNpeMessage("errors must not contain null entries")(
+        ResolvePlanError.renderLines(nullValidationElem)
+      )
+      assertNpeMessage("messages must not be null")(ResolvePlanError.renderLines(nullSelectionList))
+      assertNpeMessage("messages must not contain null entries")(
+        ResolvePlanError.renderLines(nullSelectionElem)
+      )
+
+      assertNpeMessage("error must not be null")(ApplyParallelismError.render(null))
+      assertNpeMessage("result must not be null")(TerminalToolResult.renderedLine(null))
+      assertNpeMessage("result must not be null")(TerminalToolResult.line(null))
+      assertNpeMessage("request must not be null")(
+        SudoCredentialProvider.unavailable.requestSudoPassword(null)
+      )
+
+      assertNpeMessage("error must not be null")(LockFileError.render(null))
+      assertNpeMessage("error must not be null")(LockFileError.render(null, redactions))
+      assertNpeMessage("error must not be null")(ApplyStateError.render(null))
+      assertNpeMessage("error must not be null")(ApplyStateError.render(null, redactions))
+
+      val digestValue = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val nullAlgoChecksum  = ResolvedChecksum(null, digestValue, ResolvedChecksumSource.Configured)
+      val nullValueChecksum =
+        ResolvedChecksum(ChecksumAlgorithm.Sha256, null, ResolvedChecksumSource.Configured)
+      val nullSourceChecksum = ResolvedChecksum(ChecksumAlgorithm.Sha256, digestValue, null)
+      val nullProvDiscovered = ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digestValue,
+        ResolvedChecksumSource.Discovered("https://example.invalid/SHA256SUMS", "alpha", null)
+      )
+      assertNpeMessage("checksum must not be null")(LockFileChecksum.fromResolved(null))
+      assertNpeMessage("checksum.algorithm must not be null")(
+        LockFileChecksum.fromResolved(nullAlgoChecksum)
+      )
+      assertNpeMessage("checksum.value must not be null")(
+        LockFileChecksum.fromResolved(nullValueChecksum)
+      )
+      assertNpeMessage("checksum.source must not be null")(
+        LockFileChecksum.fromResolved(nullSourceChecksum)
+      )
+      assertNpeMessage("checksum.source.provenance must not be null")(
+        LockFileChecksum.fromResolved(nullProvDiscovered)
+      )
+
+      val baseLockTool = LockFileTool(
+        name = alpha,
+        resolvedVersion = Some("1.0.0"),
+        versionProvenance = None,
+        downloadProvenance = UrlProvenance.direct("https://example.invalid/alpha"),
+        sizeBytes = Some(10L),
+        checksum = None,
+        dynamicSource = false
+      )
+      val nullElementTools   = Vector[LockFileTool](null)
+      val nullOptCheckTools  = Vector(baseLockTool.copy(checksum = null))
+      val someNullCheckTools =
+        Vector(baseLockTool.copy(checksum = Some(null.asInstanceOf[LockFileChecksum])))
+      val nullCheckSourceTools =
+        Vector(baseLockTool.copy(checksum = Some(LockFileChecksum("sha256", checksum, null))))
+      assertNpeMessage("tools must not be null")(LockFileChecksum.summary(null))
+      assertNpeMessage("tools must not contain null entries")(
+        LockFileChecksum.summary(nullElementTools)
+      )
+      assertNpeMessage("tool.checksum must not be null")(
+        LockFileChecksum.summary(nullOptCheckTools)
+      )
+      assertNpeMessage("tool.checksum must not contain null")(
+        LockFileChecksum.summary(someNullCheckTools)
+      )
+      assertNpeMessage("checksum.source must not be null")(
+        LockFileChecksum.summary(nullCheckSourceTools)
+      )
+
+      val validSummaryTools = Vector(
+        baseLockTool.copy(checksum = Some(LockFileChecksum("sha256", checksum))),
+        baseLockTool.copy(checksum =
+          Some(LockFileChecksum(
+            "sha256",
+            checksum,
+            LockedChecksumSource.Discovered(
+              "https://example.invalid/SHA256SUMS",
+              "alpha",
+              UrlProvenance.direct("https://example.invalid/SHA256SUMS")
+            )
+          ))
+        ),
+        baseLockTool.copy(checksum = Some(LockFileChecksum.inspected("sha256", checksum))),
+        baseLockTool
+      )
+      assert(
+        LockFileChecksum.summary(validSummaryTools) ==
+          "configured 1, discovered 1, inspected 1, missing 1"
+      )
+
+    test(
+      "injected ProfileSource and ApplyStateStore null returns convert into typed errors without throwing"
+    ):
+      val profileNullCases: Vector[
+        (Either[ConfigLoadError, BinaryDistributionProfile], String)
+      ] = Vector(
+        (null, "profile source returned null"),
+        (Left(null), "profile source returned null error"),
+        (Right(null), "profile source returned null profile")
+      )
+
+      profileNullCases.foreach: (returned, expectedMessage) =>
+        val brokenSource = new ProfileSource:
+          override def load(
+              configPath: String
+          ): Either[ConfigLoadError, BinaryDistributionProfile] = returned
+          def load(
+              input: ProfileInput
+          ): Either[ConfigLoadError, BinaryDistributionProfile] = returned
+        val service = installer(ThrowingHttpTextClient(), profileSource = brokenSource)
+
+        val yamlPlan = service.plan(PlanRequest(ProfileInput.Yaml(profileYaml)))
+        assert(yamlPlan ==
+          Left(ResolvePlanError.ConfigLoadFailed(ConfigLoadError.ParseFailed(expectedMessage))))
+
+        val filePath = Path.of("custom-profile.yaml")
+        val filePlan = service.plan(PlanRequest(ProfileInput.File(filePath)))
+        assert(filePlan == Left(ResolvePlanError.ConfigLoadFailed(
+          ConfigLoadError.ReadFailed(filePath, expectedMessage)
+        )))
+
+        val nullFilePlan = service.plan(PlanRequest(ProfileInput.File(null)))
+        assert(nullFilePlan ==
+          Left(ResolvePlanError.ConfigLoadFailed(ConfigLoadError.ParseFailed(expectedMessage))))
+
+        val legacyFilePlan = service.plan(legacyOptions())
+        assert(legacyFilePlan.status == InstallerRunStatus.Failed)
+        assert(legacyFilePlan.lines.exists(line =>
+          line.contains("config read failed") && line.contains(expectedMessage)
+        ))
+
+        val legacyInvalidPathPlan = service.plan(legacyOptions().copy(configPath = "bad\u0000path"))
+        assert(legacyInvalidPathPlan.status == InstallerRunStatus.Failed)
+        assert(legacyInvalidPathPlan.lines.exists(line =>
+          line.contains("config parse failed") && line.contains(expectedMessage)
+        ))
+
+        val legacyNullPathPlan = service.plan(legacyOptions().copy(configPath = null))
+        assert(legacyNullPathPlan.status == InstallerRunStatus.Failed)
+        assert(legacyNullPathPlan.lines.exists(line =>
+          line.contains("config parse failed") && line.contains(expectedMessage)
+        ))
+
+      val stateLoadNullCases: Vector[(Either[ApplyStateError, Option[ApplyState]], String)] =
+        Vector(
+          (null, "apply state store returned null"),
+          (Left(null), "apply state store returned null error"),
+          (Right(null), "apply state store returned null state option"),
+          (
+            Right(Some(null.asInstanceOf[ApplyState])),
+            "apply state store returned null state"
+          )
+        )
+
+      stateLoadNullCases.foreach: (returned, expectedMessage) =>
+        val brokenStateStore = new ApplyStateStore:
+          val cwd: Path = Path.of(".").toAbsolutePath.normalize()
+          def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = returned
+          def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = Right(())
+        val service = installer(ThrowingHttpTextClient(), stateStore = brokenStateStore)
+        val result  = service.apply(legacyOptions(statePath = Some("broken.state.json")))
+        assert(result.status == InstallerRunStatus.Failed)
+        assert(result.lines.exists(line =>
+          line.contains("state read failed") && line.contains(expectedMessage)
+        ))
+
+      val stateSaveNullCases: Vector[(Either[ApplyStateError, Unit], String)] = Vector(
+        (null, "apply state store returned null"),
+        (Left(null), "apply state store returned null error"),
+        (
+          Right(null).asInstanceOf[Either[ApplyStateError, Unit]],
+          "apply state store returned null result"
+        )
+      )
+
+      stateSaveNullCases.foreach: (returned, expectedMessage) =>
+        val brokenStateStore = new ApplyStateStore:
+          val cwd: Path = Path.of(".").toAbsolutePath.normalize()
+          def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = Right(None)
+          def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] = returned
+        val service = BinaryInstallerService.resolving(
+          ThrowingHttpTextClient(),
+          DirectBinaryInstaller(
+            NoDownloadClient(),
+            new DelegatingInstallFileSystem(InstallFileSystem.nio):
+              override def isSymbolicLink(path: Path): Boolean                    = false
+              override def isRegularFile(path: Path): Boolean                     = true
+              override def readInstalledVersion(installDir: Path): Option[String] =
+                if installDir.toString.endsWith("/alpha") then Some("1.0.0") else Some("2.0.0")
+              override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+                val digest     = Sha256Digest.fromString(checksum).toOption.get
+                val (ver, bin) =
+                  if installDir.toString.endsWith("/alpha") then ("1.0.0", "bin/alpha")
+                  else ("2.0.0", "bin/beta")
+                Some(InstalledMetadata(ver, digest, Vector(InstalledFileChecksum(bin, digest))))
+              override def verifyInstalledChecksums(
+                  installDir: Path,
+                  meta: InstalledMetadata
+              ): Boolean = true
+          ),
+          brokenStateStore,
+          CountingMetadataClient(),
+          RecordingLockFileStore(),
+          resolutionOptions = testResolutionOptions,
+          profileSource = ProfileSource.yamlText(profileYaml)
+        )
+        val result = service.apply(
+          legacyOptions(statePath = Some("broken.state.json")).copy(resetState = ResetState.Enabled)
+        )
+        assert(result.status == InstallerRunStatus.Failed)
+        assert(result.lines.exists(line =>
+          line.contains("state write failed") && line.contains(expectedMessage)
+        ))
 
   private def installer(
       httpTextClient: HttpTextClient,

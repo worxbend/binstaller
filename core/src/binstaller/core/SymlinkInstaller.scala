@@ -62,7 +62,12 @@ private[core] object SymlinkInstaller:
 
     private def createLocalLink(path: Path, target: Path): Either[ToolInstallError, Unit] =
       val result =
-        try fileSystem.createLocalSymlink(installRoot, path, target)
+        try
+          fileSystem.createLocalSymlink(installRoot, path, target) match
+            case null       => Left("filesystem returned null")
+            case Left(null) => Left("filesystem returned null error")
+            case Right(_)   => Right(())
+            case left       => left
         catch case NonFatal(error) => Left(Diagnostics.describe(error))
       result.left.map(symlinkFailed(path, target, _))
 

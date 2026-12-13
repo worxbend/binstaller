@@ -1895,3 +1895,189 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
           msg.contains("spawn error with null exitCode")
         case _ => false)
       assert(nullExitCreds.requests.isEmpty)
+
+    test(
+      "UrlProvenance.toString, redirect helpers, and ApplyPreflightError redaction block token/newline leaks and null inputs"
+    ):
+      def assertNpeMessage(expectedMessage: String)(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains(expectedMessage)))
+
+      val signedHop   = "https://cdn.example.invalid/step1\nforged?X-Amz-Signature=mid-sig"
+      val signedFinal =
+        "https://objects.example.invalid/bin\u001b[31m\nforged?X-Amz-Signature=top-sig&X-Amz-Security-Token=tok-99"
+      val prov = UrlProvenance(
+        initialUrl = "https://example.invalid/release/tool?channel=stable",
+        finalUrl = signedFinal,
+        redirects = Vector(
+          UrlRedirectHop("https://example.invalid/release/tool?channel=stable", signedHop, 302),
+          UrlRedirectHop(signedHop, signedFinal, 307)
+        )
+      )
+
+      val renderedProv = prov.toString
+      assert(!renderedProv.contains("mid-sig"))
+      assert(!renderedProv.contains("top-sig"))
+      assert(!renderedProv.contains("tok-99"))
+      assert(!renderedProv.contains("\n"))
+      assert(!renderedProv.contains("\u001b"))
+      assert(renderedProv.contains("channel=stable"))
+      assert(renderedProv.contains("https://objects.example.invalid/bin"))
+
+      val suffix = UrlProvenance.redirectSuffix(Some(prov))
+      assert(!suffix.contains("\n"))
+      assert(!suffix.contains("\u001b"))
+      assert(!suffix.contains("top-sig"))
+      assert(!suffix.contains("mid-sig"))
+
+      val detailLines = UrlProvenance.redirectDetailLines("download", Some(prov))
+      assert(detailLines.size == 3)
+      detailLines.foreach: line =>
+        assert(!line.contains("\n"))
+        assert(!line.contains("\u001b"))
+        assert(!line.contains("top-sig"))
+        assert(!line.contains("mid-sig"))
+
+      // Package-private redirectDetailPairs enforces label, provenance, and Some(null) guards.
+      val someNullProv: Option[UrlProvenance] = Some(null)
+      assertNpeMessage("label must not be null")(UrlProvenance.redirectDetailPairs(null, None))
+      assertNpeMessage("provenance must not be null")(
+        UrlProvenance.redirectDetailPairs("download", null)
+      )
+      assertNpeMessage("provenance must not contain null")(
+        UrlProvenance.redirectDetailPairs("download", someNullProv)
+      )
+
+      // Malformed null fields/hops stay safe in redirectChainForDisplay and toString.
+      val nullRedirectsProv =
+        UrlProvenance("https://example.invalid/a", "https://cdn.example.invalid/b?sig=1", null)
+      assert(
+        UrlProvenance.redirectChainForDisplay(nullRedirectsProv) ==
+          "https://example.invalid/a -> https://cdn.example.invalid/b"
+      )
+      assert(!nullRedirectsProv.toString.contains("sig=1"))
+
+      // ApplyPreflightError.render and ToolInstallError.renderSudoSymlinkNotAllowed redact sensitive values.
+      val secretTool = toolName("secret-tool")
+      val redactions = SensitiveValueRedactions(Vector("secret-tool"))
+      val preflight  = ApplyPreflightError.SudoSymlinkNotAllowed(secretTool)
+      val redacted   = ApplyPreflightError.render(preflight, redactions)
+      val directCall = ToolInstallError.renderSudoSymlinkNotAllowed(secretTool, redactions)
+      assert(!redacted.contains("secret-tool"))
+      assert(redacted ==
+        "failed <redacted>: sudo symlinks are not allowed by policy.allowSudoSymlinks")
+      assert(directCall == redacted)
+      assertNpeMessage("toolName must not be null")(
+        ToolInstallError.renderSudoSymlinkNotAllowed(null, redactions)
+      )
+
+    test("LocalSymlinkPort returning null or Left(null) maps to typed SymlinkFailed"):
+      val tempRoot   = tempDirectory("core-local-symlink-null-port")
+      val installDir = tempRoot.resolve("alpha")
+      val tool       = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink("bin/a", "bin/alpha", SymlinkPrivilege.User))
+      )
+      val policy = ResolvedPolicy.restricted(tempRoot.toString)
+      val cases: Vector[(String, () => Either[String, Unit])] = Vector(
+        ("null", () => null.asInstanceOf[Either[String, Unit]]),
+        ("left-null", () => Left(null.asInstanceOf[String]))
+      )
+
+      cases.foreach: (label, reply) =>
+        val fs = new StubInstallFileSystem:
+          override def createLocalSymlink(
+              root: Path,
+              linkPath: Path,
+              target: Path
+          ): Either[String, Unit] = reply()
+        val result = SymlinkInstaller.create(
+          policy,
+          tool,
+          RecordingCommandExecutor(),
+          SudoCredentialProvider.unavailable,
+          fs
+        )
+        assert(result match
+          case Left(ToolInstallError.SymlinkFailed(toolId, _, _, msg)) => toolId == tool.name &&
+            msg.contains("null")
+          case other => abort(s"expected SymlinkFailed for $label, got $other"))
+
+    test(
+      "ChecksumMismatch.source and apply preflight errors redact sensitive values including control characters"
+    ):
+      val tempRoot    = tempDirectory("core-checksum-preflight-redact")
+      val appsDir     = tempRoot.resolve("apps")
+      val tabSecret   = "tok\tsecret-123"
+      val toolSecret  = "secret-sudo-tool"
+      val redactions  = SensitiveValueRedactions(Vector(tabSecret, toolSecret))
+      val checksumUrl = s"https://example.invalid/$tabSecret/SHA256SUMS"
+      val checksum    = ResolvedChecksum(
+        binstaller.config.ChecksumAlgorithm.Sha256,
+        digest("0" * 64),
+        ResolvedChecksumSource.Discovered(
+          checksumUrl,
+          s"$tabSecret-file",
+          UrlProvenance.direct(checksumUrl)
+        )
+      )
+      val mismatchTool = directTool(appsDir.resolve("alpha"), checksum = Some(checksum))
+      val client = FakeBinaryDownloadClient.success("payload".getBytes(StandardCharsets.UTF_8))
+
+      // 1) ToolArtifactPreparer threads redactions into ChecksumMismatch.source before control scrubbing.
+      val preparer = ToolArtifactPreparer(client, InstallFileSystem.nio)
+      val prepRes  = preparer.downloadAndStage(
+        mismatchTool,
+        ToolPrepareOptions(
+          appsDir = appsDir.toString,
+          verboseOutput = VerboseOutput.Disabled,
+          redactions = redactions,
+          eventContext = InstallerEventContext.start(InstallerEventObserver.none),
+          forceInstalled = ForceInstalled.Enabled
+        )
+      )
+      prepRes match
+        case Left(mismatch: ToolInstallError.ChecksumMismatch) =>
+          assert(!mismatch.source.contains(tabSecret))
+          assert(!mismatch.source.contains("secret-123"))
+          assert(mismatch.source.contains("<redacted>"))
+        case other => abort(s"expected ChecksumMismatch, got $other")
+
+      // 2) Full plan apply also redacts the checksum mismatch source in rendered lines.
+      val installer    = DirectBinaryInstaller(client, InstallFileSystem.nio)
+      val mismatchPlan = ResolvedPlan(
+        ResolvedPolicy.restricted(appsDir.toString),
+        Vector(mismatchTool),
+        redactions
+      )
+      val mismatchRun    = installer.installPlan(mismatchPlan)
+      val mismatchOutput = mismatchRun.lines.mkString("\n")
+      assert(mismatchRun.status == InstallerRunStatus.Failed)
+      assert(!mismatchOutput.contains("secret-123"))
+      assert(mismatchOutput.contains("<redacted>"))
+
+      // 3) Sudo-symlink preflight failure applies context.redactions in ToolApplyCoordinator.
+      val secretSudoTool = sudoSymlinkTool(appsDir.resolve("secret-sudo-tool"))
+        .copy(name = toolName(toolSecret))
+      val preflightPlan = ResolvedPlan(
+        ResolvedPolicy.restricted(appsDir.toString),
+        Vector(secretSudoTool),
+        redactions
+      )
+      val preflightRes = installer.installPlan(preflightPlan)
+      assert(preflightRes.status == InstallerRunStatus.Failed)
+      assert(preflightRes.lines == Vector(
+        "failed <redacted>: sudo symlinks are not allowed by policy.allowSudoSymlinks"
+      ))
+      assert(!preflightRes.lines.mkString("\n").contains(toolSecret))
+
+      // 4) Unredacted preflight output remains byte-identical when no sensitive values match.
+      val plainPreflight = installer.installPlan(ResolvedPlan(
+        ResolvedPolicy.restricted(appsDir.toString),
+        Vector(sudoSymlinkTool(appsDir.resolve("plain"))),
+        SensitiveValueRedactions.empty
+      ))
+      assert(plainPreflight.status == InstallerRunStatus.Failed)
+      assert(plainPreflight.lines == Vector(
+        "failed alpha: sudo symlinks are not allowed by policy.allowSudoSymlinks"
+      ))

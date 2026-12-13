@@ -12,8 +12,9 @@ import scala.util.Try
 
 private[core] object BoundedBinaryBodyReader:
 
-  private[core] val progressCoalesceMinBytes: Long = 256L * 1024L
-  private[core] val progressCoalesceMinNanos: Long = Duration.ofMillis(50).toNanos
+  private[core] val progressCoalesceMinBytes: Long      = 256L * 1024L
+  private[core] val progressCoalesceMinNanos: Long      = Duration.ofMillis(50).toNanos
+  private[core] val nullProgressObserverMessage: String = "progressObserver must not be null"
 
   private[core] final case class StreamSpec(
       url: String,
@@ -62,7 +63,9 @@ private[core] object BoundedBinaryBodyReader:
       progressObserver: BinaryDownloadProgressObserver,
       onFailure: Throwable => BinaryDownloadError
   ): Either[BinaryDownloadError, Unit] =
-    if progressObserver eq BinaryDownloadProgressObserver.none then Right(())
+    if progressObserver == null then
+      Left(onFailure(new NullPointerException(nullProgressObserverMessage)))
+    else if progressObserver eq BinaryDownloadProgressObserver.none then Right(())
     else
       Try(
         progressObserver.onProgress(
@@ -107,15 +110,18 @@ private[core] object BoundedBinaryBodyReader:
         case Failure(error)  => Left(BinaryDownloadError(spec.url, Diagnostics.describe(error)))
 
   private def validateWritePreconditions(spec: StreamSpec): Either[BinaryDownloadError, Unit] =
-    BinaryDownloadLimits.invalidLimitsMessage(spec.limits) match
-      case Some(message) => Left(BinaryDownloadError(spec.url, message))
-      case None          => spec.totalBytes match
-          case Some(length) if length > spec.limits.maxBytes =>
-            Left(BinaryDownloadError(
-              spec.url,
-              BinaryDownloadLimits.maxSizeMessage(length, spec.limits.maxBytes)
-            ))
-          case _ => Right(())
+    if spec.progressObserver == null then
+      Left(BinaryDownloadError(spec.url, nullProgressObserverMessage))
+    else
+      BinaryDownloadLimits.invalidLimitsMessage(spec.limits) match
+        case Some(message) => Left(BinaryDownloadError(spec.url, message))
+        case None          => spec.totalBytes match
+            case Some(length) if length > spec.limits.maxBytes =>
+              Left(BinaryDownloadError(
+                spec.url,
+                BinaryDownloadLimits.maxSizeMessage(length, spec.limits.maxBytes)
+              ))
+            case _ => Right(())
 
   private def streamAndDigest(
       input: InputStream,

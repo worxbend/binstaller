@@ -121,8 +121,10 @@ private[core] final class ToolApplyCoordinator(
 
   def executePlan(plan: ResolvedPlan, context: ApplyRunContext): InstallerResult =
     ToolApplyCoordinator.preflight(plan) match
-      case Some(error) =>
-        InstallerResult(Vector(ApplyPreflightError.render(error)), InstallerRunStatus.Failed)
+      case Some(error) => InstallerResult(
+          Vector(ApplyPreflightError.render(error, context.redactions)),
+          InstallerRunStatus.Failed
+        )
       case None =>
         val (preSkipped, toInstall) = partitionPreDownloadSkips(plan.tools, context)
         val observed                = installTools(toInstall, context)

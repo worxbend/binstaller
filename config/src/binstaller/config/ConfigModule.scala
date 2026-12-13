@@ -1,6 +1,7 @@
 package binstaller.config
 
 import java.nio.file.Path
+import java.util.Objects
 import scala.util.Try
 
 /** Public entrypoint for loading binstaller YAML profiles into typed manifest models. */
@@ -35,12 +36,15 @@ enum ConfigLoadError:
 object ConfigLoadError:
 
   /** Render a config load failure into concise user-facing lines. */
-  def renderLines(error: ConfigLoadError): Vector[String] = error match
-    case ConfigLoadError.ValidationFailed(errors) =>
-      errors.map(error => s"${error.path}: ${error.message}")
-    case ConfigLoadError.ReadFailed(path, message) =>
-      Vector(s"config read failed for $path: $message")
-    case ConfigLoadError.ParseFailed(message) => Vector(s"config parse failed: $message")
+  def renderLines(error: ConfigLoadError): Vector[String] =
+    Objects.requireNonNull(error, "error must not be null") match
+      case ConfigLoadError.ValidationFailed(errors) =>
+        Objects.requireNonNull(errors, "errors must not be null").map: entry =>
+          val validEntry = Objects.requireNonNull(entry, "validation error must not be null")
+          s"${validEntry.path}: ${validEntry.message}"
+      case ConfigLoadError.ReadFailed(path, message) =>
+        Vector(s"config read failed for $path: $message")
+      case ConfigLoadError.ParseFailed(message) => Vector(s"config parse failed: $message")
 
 /** A manifest validation error with a YAML-like path suitable for CLI display. */
 final case class ValidationError(path: String, message: String)

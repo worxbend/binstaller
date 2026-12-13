@@ -1809,6 +1809,162 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
           None
         )))
 
+    test(
+      "JdkBinaryDownloadClient fails fast on null progressObserver without client allocation, hostGuard, HTTP sends, or temp files"
+    ):
+      val url         = "https://example.invalid/null-observer"
+      val allocations = AtomicInteger(0)
+      val hostChecks  = AtomicInteger(0)
+      val tempCreates = AtomicInteger(0)
+      val files       = DownloadArtifactFiles(
+        tempDirectory("core-http-null-observer"),
+        _ => { val _ = tempCreates.incrementAndGet() },
+        () => Instant.now()
+      )
+      val neverClient: () => java.net.http.HttpClient = () =>
+        val _ = allocations.incrementAndGet()
+        throw new java.lang.AssertionError("HttpClient must not be allocated on null observer")
+      val neverHostGuard: String => Either[String, Unit] = _ =>
+        val _ = hostChecks.incrementAndGet()
+        throw new java.lang.AssertionError("hostGuard must not be called on null observer")
+
+      val lazyDl = JdkBinaryDownloadClient.lazyClient(
+        neverClient,
+        hostGuard = neverHostGuard,
+        artifactFiles = files
+      )
+      assert(
+        lazyDl.downloadArtifactWithProvenance(url, null) ==
+          Left(BinaryDownloadError(url, "progressObserver must not be null", None))
+      )
+      assert(allocations.get() == 0)
+      assert(hostChecks.get() == 0)
+      assert(tempCreates.get() == 0)
+
+      val body   = CloseTrackingInputStream("payload".getBytes(StandardCharsets.UTF_8))
+      val http   = StaticHttpClient(FakeHttpResponse[InputStream](url, 200, body))
+      val direct = JdkBinaryDownloadClient(
+        http,
+        hostGuard = neverHostGuard,
+        artifactFiles = files
+      )
+      assert(
+        direct.downloadArtifactWithProvenance(url, null) ==
+          Left(BinaryDownloadError(url, "progressObserver must not be null", None))
+      )
+      assert(
+        direct.downloadWithProvenance(url, null) ==
+          Left(BinaryDownloadError(url, "progressObserver must not be null", None))
+      )
+      assert(http.requestCount == 0)
+      assert(hostChecks.get() == 0)
+      assert(tempCreates.get() == 0)
+      assert(!body.isClosed)
+
+    test(
+      "BoundedBinaryBodyReader rejects null progressObserver across write, writeUnfinished, and notifyFinished"
+    ):
+      val url       = "https://example.invalid/reader-null-observer"
+      val readCalls = AtomicInteger(0)
+      val input     = new InputStream:
+        override def read(): Int =
+          val _ = readCalls.incrementAndGet()
+          'a'.toInt
+        override def read(b: Array[Byte], off: Int, len: Int): Int =
+          val _ = readCalls.incrementAndGet()
+          -1
+      val output = ByteArrayOutputStream()
+      val limits = BinaryDownloadLimits(1024L, Duration.ofSeconds(5))
+
+      val writeResult = BoundedBinaryBodyReader.write(url, input, output, None, limits, null)
+      assert(
+        writeResult == Left(BinaryDownloadError(url, "progressObserver must not be null", None))
+      )
+
+      val spec             = BoundedBinaryBodyReader.StreamSpec(url, None, limits, null)
+      val unfinishedResult = BoundedBinaryBodyReader.writeUnfinished(input, output, spec)
+      assert(
+        unfinishedResult ==
+          Left(BinaryDownloadError(url, "progressObserver must not be null", None))
+      )
+      assert(readCalls.get() == 0)
+      assert(output.size() == 0)
+
+      var captured: Option[Throwable] = None
+      val finishedResult              = BoundedBinaryBodyReader.notifyFinished(
+        progressUrl = url,
+        downloadedBytes = 5L,
+        totalBytes = Some(5L),
+        progressObserver = null,
+        onFailure = error =>
+          captured = Some(error)
+          BinaryDownloadError(url, binstaller.config.Diagnostics.describe(error))
+      )
+      assert(
+        finishedResult == Left(BinaryDownloadError(url, "progressObserver must not be null", None))
+      )
+      assert(captured.exists: error =>
+        error.isInstanceOf[NullPointerException] &&
+          error.getMessage == "progressObserver must not be null")
+
+    test(
+      "RuntimeHttpBody.readWithDeadline enforces non-positive timeouts, close isolation, and fatal Error cleanup"
+    ):
+      val payload = "payload".getBytes(StandardCharsets.UTF_8)
+
+      // (a) Null, zero, and negative timeouts close body without invoking read and return timeoutFailure.
+      Vector(null, Duration.ZERO, Duration.ofMillis(-5)).foreach: badTimeout =>
+        val body      = CloseTrackingInputStream(payload)
+        val readCalls = AtomicInteger(0)
+        val res       = RuntimeHttpBody.readWithDeadline(body, badTimeout, "timed-out"): _ =>
+          val _ = readCalls.incrementAndGet()
+          Right("unexpected")
+        assert(res == Left("timed-out"))
+        assert(body.isClosed)
+        assert(readCalls.get() == 0)
+
+      // (b) Left(err) preserves the primary Left when body.close() throws, whereas Right(_)
+      // propagates the close IOException.
+      val leftBody = ThrowingCloseInputStream(payload, "close-after-left")
+      val leftRes  = RuntimeHttpBody.readWithDeadline(leftBody, Duration.ofSeconds(5), "timed-out"):
+        _ => Left("primary-left")
+      assert(leftRes == Left("primary-left"))
+      assert(leftBody.isClosed)
+
+      val rightBody    = ThrowingCloseInputStream(payload, "close-after-right")
+      val rightTimeout = Duration.ofSeconds(5)
+      val rightReader: InputStream => Either[String, String] = _ => Right("ok")
+      val closeErr                                           = assertThrows[java.io.IOException]:
+        val _ = RuntimeHttpBody.readWithDeadline(rightBody, rightTimeout, "timed-out")(rightReader)
+      assert(closeErr.getMessage == "close-after-right")
+      assert(rightBody.isClosed)
+
+      // (c) NonFatal reader exception is preserved even when body.close() also throws.
+      val nonFatalBody    = ThrowingCloseInputStream(payload, "secondary-close-boom")
+      val nonFatalTimeout = Duration.ofSeconds(5)
+      val nonFatalReader: InputStream => Either[String, String] =
+        _ => throw new IllegalStateException("primary-read-boom")
+      val primaryErr = assertThrows[IllegalStateException]:
+        val _ = RuntimeHttpBody.readWithDeadline(nonFatalBody, nonFatalTimeout, "timed-out")(
+          nonFatalReader
+        )
+      assert(primaryErr.getMessage == "primary-read-boom")
+      assert(nonFatalBody.isClosed)
+
+      // (d) Fatal Error completes the deadline race promptly via finally, closes body, and rethrows
+      // without waiting for the 30s timeout.
+      val fatalError                                         = new LinkageError("fatal-read-error")
+      val fatalBody                                          = CloseTrackingInputStream(payload)
+      val fatalTimeout                                       = Duration.ofSeconds(30)
+      val fatalReader: InputStream => Either[String, String] = _ => throw fatalError
+      val startedAt                                          = System.nanoTime()
+      val thrown                                             = assertThrows[LinkageError]:
+        val _ = RuntimeHttpBody.readWithDeadline(fatalBody, fatalTimeout, "timed-out")(fatalReader)
+      val elapsed = System.nanoTime() - startedAt
+      assert(thrown eq fatalError)
+      assert(fatalBody.isClosed)
+      assert(elapsed < Duration.ofSeconds(5).toNanos)
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()
@@ -1857,3 +2013,13 @@ private final class CloseTrackingInputStream(bytes: Array[Byte])
   override def close(): Unit =
     closed.set(true)
     super.close()
+
+private final class ThrowingCloseInputStream(bytes: Array[Byte], closeMessage: String)
+    extends ByteArrayInputStream(bytes):
+  private val closed = AtomicBoolean(false)
+
+  def isClosed: Boolean = closed.get()
+
+  override def close(): Unit =
+    closed.set(true)
+    throw new java.io.IOException(closeMessage)

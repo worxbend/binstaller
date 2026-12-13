@@ -38,14 +38,17 @@ private[core] final class JdkBinaryDownloadClient private (
       url: String,
       progressObserver: BinaryDownloadProgressObserver
   ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
-    BinaryDownloadLimits.invalidLimitsMessage(limits) match
-      case Some(message) => Left(BinaryDownloadError(url, message, None))
-      case None          => RuntimeHttpClient.withSuccessfulStream(
-          clientProvider,
-          url,
-          hostGuard,
-          (message, provenance) => BinaryDownloadError(url, message, provenance)
-        )(result => readBodyToFile(result.provenance, result.response, progressObserver))
+    if progressObserver == null then
+      Left(BinaryDownloadError(url, BoundedBinaryBodyReader.nullProgressObserverMessage, None))
+    else
+      BinaryDownloadLimits.invalidLimitsMessage(limits) match
+        case Some(message) => Left(BinaryDownloadError(url, message, None))
+        case None          => RuntimeHttpClient.withSuccessfulStream(
+            clientProvider,
+            url,
+            hostGuard,
+            (message, provenance) => BinaryDownloadError(url, message, provenance)
+          )(result => readBodyToFile(result.provenance, result.response, progressObserver))
 
   private def downloadError(provenance: UrlProvenance)(message: String): BinaryDownloadError =
     BinaryDownloadError(provenance.initialUrl, message, Some(provenance))

@@ -50,33 +50,3 @@ private[core] object InstallStageSupport:
   )(call: => Either[ToolInstallError, A]): Either[ToolInstallError, A] =
     try call
     catch case NonFatal(error) => Left(onFailure(Diagnostics.describe(error)))
-
-/**
- * Composes [[ToolArtifactPreparer]] and [[ToolInstallFinalizer]] for synchronous single-tool
- * installs.
- */
-private[core] final class ToolInstallPipeline(
-    preparer: ToolArtifactPreparer,
-    finalizer: ToolInstallFinalizer
-):
-
-  // The synchronous path is exactly the parallel prepare + finalize pipeline run inline: prepare
-  // downloads/verifies/stages (and discards the artifact + staging on its own failure), then
-  // completePreparedTool replaces/verifies/links. Composing them keeps the two paths in lockstep.
-  def installSynchronously(
-      policy: ResolvedPolicy,
-      tool: ResolvedTool,
-      eventContext: InstallerEventContext,
-      redactions: SensitiveValueRedactions
-  ): Either[ToolInstallError, TerminalToolResult.Completed] =
-    val options = ToolPrepareOptions(
-      appsDir = policy.appsDir,
-      verboseOutput = VerboseOutput.Disabled,
-      redactions = redactions,
-      eventContext = eventContext,
-      forceInstalled = ForceInstalled.Enabled,
-      tracker = ToolPreparationTracker.noop
-    )
-    preparer.downloadAndStage(tool, options).flatMap:
-      case (staged, provenance) =>
-        finalizer.completePreparedTool(policy, tool, staged, provenance, eventContext, redactions)

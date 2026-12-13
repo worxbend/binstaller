@@ -158,8 +158,10 @@ private[core] object InstalledToolProbe:
             case Left(error) => error
           .toLeft(())
 
-    def artifactsAndLinksPresent: Boolean = verifyExecutables.isRight &&
+    def artifactsAndLinksPresent: Boolean = installRootPresent &&
+      verifyExecutables.isRight &&
       executableModesMatch &&
+      declaredArchiveTargetsPresent &&
       createDirectoriesPresent &&
       symlinksMatch
 
@@ -167,6 +169,33 @@ private[core] object InstalledToolProbe:
 
     def hasIntermediateSymlink(appsDir: Option[Path]): Boolean = appsDir.exists: root =>
       SafePaths.hasIntermediateSymlinkUnder(root, normalizedRoot, fileSystem.isSymbolicLink)
+
+    // For `executables: []` tools, require a non-symlink directory at `installDir`; keep
+    // executable-bearing tools on their existing probe path for `InstallPathProbe` test doubles.
+    private def installRootPresent: Boolean =
+      if tool.executables.nonEmpty then true
+      else !fileSystem.isSymbolicLink(normalizedRoot) && fileSystem.isDirectory(normalizedRoot)
+
+    private def declaredArchiveTargetsPresent: Boolean = tool.download.archive.forall: archive =>
+      (archive.files.isEmpty && archive.directories.isEmpty) ||
+        (!fileSystem.isSymbolicLink(normalizedRoot) &&
+          archive.files.forall(entry => regularFilePresent(entry.to)) &&
+          archive.directories.forall(entry => archiveDirectoryPresent(entry.to)))
+
+    private def regularFilePresent(relative: String): Boolean =
+      SafePaths.resolveInsideNormalized(normalizedRoot, relative).exists: path =>
+        !SafePaths.hasSymlinkSegmentWith(normalizedRoot, path, fileSystem.isSymbolicLink) &&
+          fileSystem.isRegularFile(path)
+
+    private def archiveDirectoryPresent(relative: String): Boolean =
+      RelativeInstallPath.fromString(relative, allowCurrentDirectory = true).toOption.exists:
+        validated =>
+          val target =
+            if validated.path.toString.isEmpty then Right(normalizedRoot)
+            else SafePaths.resolveInsideNormalized(normalizedRoot, relative)
+          target.exists: path =>
+            !SafePaths.hasSymlinkSegmentWith(normalizedRoot, path, fileSystem.isSymbolicLink) &&
+              fileSystem.isDirectory(path)
 
     private def executableModesMatch: Boolean = tool.executables.forall: executable =>
       SafePaths.resolveInsideNormalized(normalizedRoot, executable.path).exists: resolved =>
@@ -229,7 +258,8 @@ private[core] object InstalledToolProbe:
     def verifyMetadata(verification: MetadataVerification): Boolean =
       if fileSystem.isSymbolicLink(normalizedRoot) then false
       else if !fileSystem.hasInstalledMetadata(normalizedRoot) then
-        verification == MetadataVerification.IfPresent
+        verification == MetadataVerification.IfPresent &&
+        fileSystem.isDirectory(normalizedRoot)
       else
         val expectedVersion = ResolvedVersion.render(tool.version)
         matchesVersion(expectedVersion) &&

@@ -2309,3 +2309,285 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(postSymlinkResult.lines.exists(_.contains(
         "install directory parent traverses a symbolic link inside appsDir"
       )))
+
+    test(
+      "stateful resume rejects deleted, regular-file, dangling-symlink, or damaged archive bundles with executables: []"
+    ):
+      val tempRoot   = tempDirectory("meta-empty-execs-archive-resume")
+      val appsDir    = tempRoot.resolve("apps")
+      val installDir = appsDir.resolve("bundle")
+      val archive    = tarGzArchive(Vector(
+        "pkg/README.txt"    -> "bundle-readme",
+        "pkg/share/data.db" -> "bundle-data"
+      ))
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: archive-bundle-resume
+                    |spec:
+                    |  policy:
+                    |    appsDir: "$appsDir"
+                    |    stateFile: "bundle.state.json"
+                    |    allowMissingChecksums: true
+                    |  vars: {}
+                    |  versions:
+                    |    bundle: "1.0.0"
+                    |  plan:
+                    |    - name: bundle
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: bundle
+                    |        installDir: "$installDir"
+                    |        download:
+                    |          url: https://example.invalid/bundle-1.0.0.tar.gz
+                    |          filename: bundle-1.0.0.tar.gz
+                    |          archive:
+                    |            type: tar.gz
+                    |            extract:
+                    |              files:
+                    |                - from: pkg/README.txt
+                    |                  to: docs/README.txt
+                    |              directories:
+                    |                - from: pkg/share
+                    |                  to: share
+                    |        executables: []
+                    |""".stripMargin
+      val config    = writeConfig(tempRoot, yaml)
+      val tool      = onlyTool(resolve(yaml))
+      val downloads = CountingDownloadClient(_ => Right(archive))
+      val service   = statefulService(tempRoot, downloads)
+
+      // Initial install succeeds and subsequent clean stateful resume skips without downloading.
+      val initial = service.apply(applyOptions(config))
+      assert(initial.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      val cleanResume = service.apply(applyOptions(config))
+      assert(cleanResume.status == InstallerRunStatus.Succeeded)
+      assert(cleanResume.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      // 1) Deleted installDir must not false-skip (including IfPresent probe and e2e resume).
+      val _ = SafePaths.deleteRecursively(installDir)
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      val afterDelete = service.apply(applyOptions(config))
+      assert(afterDelete.status == InstallerRunStatus.Succeeded)
+      assert(afterDelete.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.isRegularFile(installDir.resolve("docs/README.txt"), LinkOption.NOFOLLOW_LINKS))
+
+      // 2) Regular file at installDir must fail closed and reinstall cleanly.
+      val _ = SafePaths.deleteRecursively(installDir)
+      Files.writeString(installDir, "not-a-directory")
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      val afterRegularFile = service.apply(applyOptions(config))
+      assert(afterRegularFile.status == InstallerRunStatus.Succeeded)
+      assert(afterRegularFile.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(Files.isDirectory(installDir, LinkOption.NOFOLLOW_LINKS))
+
+      // 3) Dangling symlink at installDir must fail closed and reinstall cleanly.
+      val _             = SafePaths.deleteRecursively(installDir)
+      val missingTarget = tempRoot.resolve("missing-bundle-target")
+      Files.createSymbolicLink(installDir, missingTarget)
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      // Even a custom InstallPathProbe whose isDirectory follows links must fail closed on symlinks.
+      val realExternalDir = Files.createDirectory(tempRoot.resolve("external-bundle"))
+      Files.delete(installDir)
+      Files.createSymbolicLink(installDir, realExternalDir)
+      val linkFollowingDirFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def isDirectory(path: Path): Boolean = Files.isDirectory(path)
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, linkFollowingDirFs))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        linkFollowingDirFs,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      Files.delete(installDir)
+      Files.createSymbolicLink(installDir, missingTarget)
+      val afterDanglingSymlink = service.apply(applyOptions(config))
+      assert(afterDanglingSymlink.status == InstallerRunStatus.Succeeded)
+      assert(afterDanglingSymlink.skippedTools == 0)
+      assert(downloads.downloadCount == 4)
+      assert(!Files.isSymbolicLink(installDir))
+      assert(Files.isDirectory(installDir, LinkOption.NOFOLLOW_LINKS))
+
+      // 4) Legacy no-metadata install missing declared archive.files target must not false-skip.
+      Files.delete(installDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(installDir.resolve(InstalledMetadata.checksumFileName))
+      assert(InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      Files.delete(installDir.resolve("docs/README.txt"))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      val afterMissingArchiveFile = service.apply(applyOptions(config))
+      assert(afterMissingArchiveFile.status == InstallerRunStatus.Succeeded)
+      assert(afterMissingArchiveFile.skippedTools == 0)
+      assert(downloads.downloadCount == 5)
+      assert(Files.isRegularFile(installDir.resolve("docs/README.txt"), LinkOption.NOFOLLOW_LINKS))
+
+      // 5) Legacy no-metadata install missing declared archive.directories target must not false-skip.
+      Files.delete(installDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(installDir.resolve(InstalledMetadata.checksumFileName))
+      val _ = SafePaths.deleteRecursively(installDir.resolve("share"))
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+      val afterMissingArchiveDir = service.apply(applyOptions(config))
+      assert(afterMissingArchiveDir.status == InstallerRunStatus.Succeeded)
+      assert(afterMissingArchiveDir.skippedTools == 0)
+      assert(downloads.downloadCount == 6)
+      assert(Files.isDirectory(installDir.resolve("share"), LinkOption.NOFOLLOW_LINKS))
+
+      // 6) Root-mapped archive.directories (`to: "."`) succeeds when installDir is a directory
+      //    and fails closed when installDir is deleted or replaced by a file.
+      val dotArchive = ResolvedArchive(
+        binstaller.config.ArchiveSpec(
+          ArchiveType.TarGz,
+          binstaller.config.ArchiveExtract(
+            Vector.empty,
+            Vector(binstaller.config.ExtractMapping("pkg", "."))
+          )
+        ),
+        Vector.empty,
+        Vector(ResolvedExtractMapping("pkg", "."))
+      )
+      val dotTool = tool.copy(download = tool.download.copy(archive = Some(dotArchive)))
+      assert(InstalledToolProbe.isStatefulInstallPresent(
+        dotTool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.Required,
+        Some(appsDir)
+      ))
+      val _ = SafePaths.deleteRecursively(installDir)
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        dotTool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.IfPresent,
+        Some(appsDir)
+      ))
+
+    test(
+      "NioInstalledMetadataStore streaming checksum cap accepts exact limit, rejects limit+1 without over-read, and rejects mid-UTF-8 truncation"
+    ):
+      val tempRoot     = tempDirectory("meta-stream-cap")
+      val artifact     = Sha256Digest.trusted("a" * 64)
+      val entrySha     = Sha256Digest.trusted("b" * 64)
+      val validContent = InstalledMetadata.renderChecksumFile(
+        artifact,
+        Vector(InstalledFileChecksum("bin/alpha", entrySha))
+      )
+      val validBytes = validContent.getBytes(StandardCharsets.UTF_8)
+      val exactLimit = validBytes.length.toLong
+
+      // 1) File streaming: exact limit succeeds, limit+1 returns None.
+      val checksumPath = tempRoot.resolve(InstalledMetadata.checksumFileName)
+      Files.write(checksumPath, validBytes)
+      assert(
+        NioInstalledMetadataStore.readChecksumFileStreaming(checksumPath, exactLimit) ==
+          Some(artifact -> Vector(InstalledFileChecksum("bin/alpha", entrySha)))
+      )
+      assert(
+        NioInstalledMetadataStore.readChecksumFileStreaming(checksumPath, exactLimit - 1L).isEmpty
+      )
+
+      // 2) Stream-level TOCTOU cap (bypassing pre-open lstat): exact limit succeeds,
+      //    valid payload + 1 extra trailing byte returns None and never reads past maxBytes + 1.
+      final class CountingBytesInputStream(bytes: Array[Byte]) extends java.io.InputStream:
+        private var pos = 0
+        var bytesRead   = 0L
+
+        override def read(): Int =
+          if pos >= bytes.length then -1
+          else
+            val next = bytes(pos) & 0xff
+            pos += 1
+            bytesRead += 1L
+            next
+
+        override def read(buf: Array[Byte], off: Int, len: Int): Int =
+          if len == 0 then 0
+          else if pos >= bytes.length then -1
+          else
+            val count = math.min(len, bytes.length - pos)
+            System.arraycopy(bytes, pos, buf, off, count)
+            pos += count
+            bytesRead += count.toLong
+            count
+
+      val exactStream = CountingBytesInputStream(validBytes)
+      assert(
+        NioInstalledMetadataStore.parseBoundedChecksumStream(exactStream, exactLimit) ==
+          Some(artifact -> Vector(InstalledFileChecksum("bin/alpha", entrySha)))
+      )
+      assert(exactStream.bytesRead == exactLimit)
+
+      // Append a huge trailing comment well past maxBytes to prove reads stop at maxBytes + 1.
+      val oversizedBytes =
+        validBytes ++ ("#" + ("x" * 16_384) + "\n").getBytes(StandardCharsets.UTF_8)
+      val oversizedStream = CountingBytesInputStream(oversizedBytes)
+      assert(
+        NioInstalledMetadataStore.parseBoundedChecksumStream(oversizedStream, exactLimit).isEmpty
+      )
+      assert(oversizedStream.bytesRead == exactLimit + 1L)
+
+      // 3) Mid-UTF-8 multi-byte sequence truncated right at maxBytes returns None.
+      val utf8Header = s"# artifact-sha256: ${"a" * 64}\n${"b" * 64}  bin/".getBytes(
+        StandardCharsets.UTF_8
+      )
+      val multiByte = "é".getBytes(StandardCharsets.UTF_8) // 2 bytes: 0xC3 0xA9
+      assert(multiByte.length == 2)
+      val truncatedUtf8 = utf8Header ++ Array(multiByte(0))
+      assert(
+        NioInstalledMetadataStore
+          .parseBoundedChecksumStream(
+            java.io.ByteArrayInputStream(truncatedUtf8),
+            truncatedUtf8.length.toLong
+          )
+          .isEmpty
+      )
+
+      // 4) Direct BoundedInputStream contract: single-byte read(), zero-length read, exact EOF,
+      //    and limit+1 returning -1 without further reads.
+      val singleUnderlying = CountingBytesInputStream("abcde".getBytes(StandardCharsets.UTF_8))
+      val singleBounded    = NioInstalledMetadataStore.BoundedInputStream(singleUnderlying, 3L)
+      assert(singleBounded.read(Array.ofDim[Byte](4), 0, 0) == 0)
+      assert(singleBounded.read() == 'a'.toInt)
+      assert(singleBounded.read() == 'b'.toInt)
+      assert(singleBounded.read() == 'c'.toInt)
+      assert(!singleBounded.isExceeded)
+      assert(singleBounded.read() == -1)
+      assert(singleBounded.isExceeded)
+      assert(singleUnderlying.bytesRead == 4L)
+      assert(singleBounded.read() == -1)
+      assert(singleBounded.read(Array.ofDim[Byte](4), 0, 4) == -1)
+      assert(singleUnderlying.bytesRead == 4L)

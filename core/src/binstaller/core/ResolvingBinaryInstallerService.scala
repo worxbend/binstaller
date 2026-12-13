@@ -11,8 +11,6 @@ import scala.util.control.NonFatal
 
 private[core] final case class InstallerRunStatistics(installed: Int, failed: Int, skipped: Int)
 
-private[core] final case class ResolvedStateFile(rawPath: String, resolvedPath: Path)
-
 private[core] object InstallerRunStatistics:
 
   def fromResult(result: InstallerResult): InstallerRunStatistics =
@@ -180,27 +178,45 @@ private[core] final class ResolvingBinaryInstallerService(
 
   private def loadProfile(
       configPath: String
-  ): Either[ConfigLoadError, BinaryDistributionProfile] =
-    try profileSource.load(configPath)
-    catch
-      case NonFatal(error) => Left(
-          Option(configPath)
-            .flatMap(raw => Try(Path.of(raw)).toOption)
-            .fold(ConfigLoadError.ParseFailed(Diagnostics.describe(error)))(path =>
-              ConfigLoadError.ReadFailed(path, Diagnostics.describe(error))
-            )
-        )
+  ): Either[ConfigLoadError, BinaryDistributionProfile] = loadProfileBoundary(
+    profileSource.load(configPath),
+    profileLoadError(configPath, _)
+  )
 
   private def loadProfile(
       profileInput: ProfileInput
+  ): Either[ConfigLoadError, BinaryDistributionProfile] = loadProfileBoundary(
+    profileSource.load(profileInput),
+    profileLoadError(profileInput, _)
+  )
+
+  private def loadProfileBoundary(
+      load: => Either[ConfigLoadError, BinaryDistributionProfile],
+      failure: String => ConfigLoadError
   ): Either[ConfigLoadError, BinaryDistributionProfile] =
-    try profileSource.load(profileInput)
-    catch
-      case NonFatal(error) => Left(profileInput match
-          case ProfileInput.File(path) if path != null =>
-            ConfigLoadError.ReadFailed(path, Diagnostics.describe(error))
-          case ProfileInput.File(_) | ProfileInput.Yaml(_) | null =>
-            ConfigLoadError.ParseFailed(Diagnostics.describe(error)))
+    val raw =
+      try load
+      catch case NonFatal(error) => Left(failure(Diagnostics.describe(error)))
+    raw match
+      case null        => Left(failure("profile source returned null"))
+      case Left(null)  => Left(failure("profile source returned null error"))
+      case Right(null) => Left(failure("profile source returned null profile"))
+      case other       => other
+
+  private def profileLoadError(
+      configPath: String,
+      message: String
+  ): ConfigLoadError = Option(configPath)
+    .flatMap(raw => Try(Path.of(raw)).toOption)
+    .fold(ConfigLoadError.ParseFailed(message))(path =>
+      ConfigLoadError.ReadFailed(path, message)
+    )
+
+  private def profileLoadError(profileInput: ProfileInput, message: String): ConfigLoadError =
+    profileInput match
+      case ProfileInput.File(path) if path != null => ConfigLoadError.ReadFailed(path, message)
+      case ProfileInput.File(_) | ProfileInput.Yaml(_) | null =>
+        ConfigLoadError.ParseFailed(message)
 
   private def prepare(
       loadedProfile: Either[ConfigLoadError, BinaryDistributionProfile],
@@ -231,10 +247,7 @@ private[core] final class ResolvingBinaryInstallerService(
       options: InstallerOptions,
       plan: ResolvedPlan
   ): Either[ApplyStateError.InvalidPath, Option[ResolvedStateFile]] =
-    StatePathResolver.selected(options, plan).fold(Right(None)): rawPath =>
-      StatePathResolver
-        .resolveInStore(rawPath, stateStore)
-        .map(resolvedPath => Some(ResolvedStateFile(rawPath, resolvedPath)))
+    StatePathResolver.resolveSelected(options, plan, stateStore)
 
   private def renderStateError(error: ApplyStateError): InstallerResult = InstallerResult(
     Vector(ApplyStateError.render(error, resolutionOptions.redactions)),
