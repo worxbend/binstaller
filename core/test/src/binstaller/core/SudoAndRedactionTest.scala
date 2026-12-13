@@ -667,6 +667,18 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         trustedSudo.toString
       ))
       assert(resolved == trustedSudo.toString)
+      assert(
+        TrustedExecutables.resolve(
+          Vector(tempRoot.resolve("missing/tool").toString, trustedDir.toString),
+          "fallback-tool"
+        ) == "fallback-tool"
+      )
+      assert(
+        TrustedExecutables.resolve(
+          Vector(tempRoot.resolve("missing/tool").toString, trustedSudo.toString),
+          "fallback-tool"
+        ) == trustedSudo.toString
+      )
 
       val executor = ProcessCommandExecutor(
         java.time.Duration.ofSeconds(5),

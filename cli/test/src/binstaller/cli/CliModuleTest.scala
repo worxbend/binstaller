@@ -2263,6 +2263,102 @@ object CliModuleTest extends TestSuite:
       assert(timedOut.left.exists(_.contains("timed out")))
 
     test(
+      "terminal sudo preserves primary errors over close failures, propagates InterruptedException, and restores tty echo while interrupted"
+    ):
+      val closedInput  = java.util.concurrent.atomic.AtomicBoolean(false)
+      val closedOutput = java.util.concurrent.atomic.AtomicBoolean(false)
+
+      def failingCloseInput(): java.io.InputStream = new java.io.InputStream:
+        override def read(): Int   = -1
+        override def close(): Unit =
+          closedInput.set(true)
+          throw IOException("secondary input close failure")
+
+      def failingCloseOutput(): java.io.OutputStream = new java.io.OutputStream:
+        override def write(b: Int): Unit = ()
+        override def close(): Unit       =
+          closedOutput.set(true)
+          throw IOException("secondary output close failure")
+
+      // 1) Primary IOException is not masked by secondary close IOExceptions.
+      val primaryIo = TerminalSudoCredentialProvider.withDevTtyStreams(
+        openInput = () => failingCloseInput(),
+        openOutput = () => failingCloseOutput()
+      )((_, _) => throw IOException("primary tty read failure"))
+      assert(closedInput.get())
+      assert(closedOutput.get())
+      assert(primaryIo match
+        case Left(SudoCredentialError.Unavailable(msg)) =>
+          msg.contains("primary tty read failure") && !msg.contains("secondary")
+        case _ => false)
+
+      // 2) InterruptedException propagates cleanly out of withDevTtyStreams while closing streams.
+      closedInput.set(false)
+      closedOutput.set(false)
+      val _ = assertThrows[InterruptedException]:
+        val _ = TerminalSudoCredentialProvider.withDevTtyStreams(
+          openInput = () => failingCloseInput(),
+          openOutput = () => failingCloseOutput()
+        )((_, _) => throw InterruptedException("tty canceled"))
+      assert(closedInput.get())
+      assert(closedOutput.get())
+
+      // 3) InterruptedException propagates cleanly out of readPasswordFromConsole.
+      val _ = assertThrows[InterruptedException]:
+        val _ = TerminalSudoCredentialProvider.readPasswordFromConsole(
+          "sudo symlink",
+          PrintWriter(StringWriter(), true),
+          _ => throw InterruptedException("console canceled")
+        )
+
+      // 4) runBoundedProcess fails fast on an already-interrupted thread without spawning, while
+      //    readPasswordWithEchoToggle clears and restores the interrupt flag so echo-on succeeds.
+      val tempRoot   = tempDirectory("cli-tty-echo-interrupt")
+      val markerFile = tempRoot.resolve("should-not-spawn")
+      Thread.currentThread().interrupt()
+      try
+        val skipped = TerminalSudoCredentialProvider.runBoundedProcess(
+          argv = Vector("/bin/sh", "-c", s"touch '${markerFile.toAbsolutePath}'"),
+          inputFile = None,
+          timeoutMillis = 5_000L
+        )
+        assert(skipped.left.exists(_.contains("interrupted")))
+        assert(Thread.currentThread().isInterrupted)
+        assert(!Files.exists(markerFile))
+      finally
+        val _ = Thread.interrupted()
+
+      val echoRestored      = java.util.concurrent.atomic.AtomicBoolean(false)
+      val interruptingInput = new java.io.InputStream:
+        override def read(): Int =
+          Thread.currentThread().interrupt()
+          throw InterruptedException("read interrupted")
+
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = TerminalSudoCredentialProvider.readPasswordWithEchoToggle(
+            "sudo symlink",
+            interruptingInput,
+            ByteArrayOutputStream(),
+            enabled =>
+              if !enabled then Right(())
+              else
+                assert(!Thread.currentThread().isInterrupted)
+                val res = TerminalSudoCredentialProvider.runBoundedProcess(
+                  argv = Vector("/bin/sh", "-c", "exit 0"),
+                  inputFile = None,
+                  timeoutMillis = 5_000L
+                )
+                assert(res == Right(()))
+                echoRestored.set(true)
+                res
+          )
+        assert(echoRestored.get())
+        assert(Thread.currentThread().isInterrupted)
+      finally
+        val _ = Thread.interrupted()
+
+    test(
       "fail-fast cancellation under sudo barrier retires cancelled ANSI progress rows before sudo prompt"
     ):
       val tempRoot = tempDirectory("cli-sudo-barrier-cancel-retire")

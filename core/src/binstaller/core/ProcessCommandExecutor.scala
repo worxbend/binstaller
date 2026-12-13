@@ -66,7 +66,7 @@ private[core] object CommandFailureDetails:
     omitted ++
       lines.takeRight(maxRenderedLines).map(line => s"  $label: ${RenderSafety.display(line)}")
 
-private[core] object CommandEnvironment:
+private[binstaller] object CommandEnvironment:
   val trustedSystemPath: String = "/usr/bin:/bin:/usr/sbin:/sbin"
 
   def baselineFor(env: Map[String, String]): Map[String, String] =
@@ -76,14 +76,17 @@ private[core] object CommandEnvironment:
 
   val sudoBaseline: Map[String, String] = Map("PATH" -> trustedSystemPath)
 
-private[core] object TrustedExecutables:
+private[binstaller] object TrustedExecutables:
   val trustedSudoPaths: Vector[String] = Vector("/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo")
 
-  def resolveSudo(candidates: Vector[String] = trustedSudoPaths): String = candidates
+  def resolve(candidates: Vector[String], fallback: String): String = candidates
     .find: candidate =>
       val path = Path.of(candidate)
       Files.isRegularFile(path) && Files.isExecutable(path)
-    .getOrElse("sudo")
+    .getOrElse(fallback)
+
+  def resolveSudo(candidates: Vector[String] = trustedSudoPaths): String =
+    resolve(candidates, "sudo")
 
 private[core] final class ProcessCommandExecutor(
     timeout: Duration,

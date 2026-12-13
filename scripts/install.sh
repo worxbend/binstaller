@@ -80,12 +80,65 @@ require_min_glibc() {
   return 0
 }
 
-nl='
-'
-case "${INSTALL_DIR}" in
-  *"${nl}"*) die "BINSTALLER_INSTALL_DIR must not contain newlines" ;;
-  *) ;;
-esac
+verify_sha256() {
+  archive_file="$1"
+  checksum_file="$2"
+
+  line_count=0
+  checksum_line=""
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line_count=$((line_count + 1))
+    if [ "${line_count}" -gt 1 ]; then
+      die "checksum file must contain exactly one entry"
+    fi
+    checksum_line="${line}"
+  done < "${checksum_file}"
+
+  if [ "${line_count}" -ne 1 ]; then
+    die "checksum file is empty"
+  fi
+
+  expected_hash="${checksum_line%% *}"
+  remainder="${checksum_line#"${expected_hash}"}"
+  if [ "${remainder}" != "  ${archive_file}" ] && [ "${remainder}" != " *${archive_file}" ]; then
+    die "checksum file does not match expected archive ${archive_file}"
+  fi
+
+  case "${expected_hash}" in
+    *[!0-9A-Fa-f]* | "")
+      die "checksum file contains an invalid SHA-256 digest"
+      ;;
+    *) ;;
+  esac
+  if [ "${#expected_hash}" -ne 64 ]; then
+    die "checksum file contains an invalid SHA-256 digest"
+  fi
+
+  expected_hash="$(printf '%s' "${expected_hash}" | tr 'ABCDEF' 'abcdef')"
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_line="$(sha256sum -- "${archive_file}")" || die "checksum verification failed"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_line="$(shasum -a 256 -- "${archive_file}")" || die "checksum verification failed"
+  else
+    die "neither sha256sum nor shasum is available to verify the download"
+  fi
+
+  actual_hash="${actual_line%% *}"
+  actual_hash="$(printf '%s' "${actual_hash}" | tr 'ABCDEF' 'abcdef')"
+  case "${actual_hash}" in
+    *[!0-9a-f]* | "")
+      die "checksum verification failed"
+      ;;
+    *) ;;
+  esac
+  if [ "${#actual_hash}" -ne 64 ]; then
+    die "checksum verification failed"
+  fi
+  if [ "${actual_hash}" != "${expected_hash}" ]; then
+    die "checksum verification failed"
+  fi
+}
 
 # The download is unpacked from a temporary working directory that is deleted on exit, so a
 # relative install directory has to be anchored to the caller's directory first.
@@ -94,11 +147,19 @@ case "${INSTALL_DIR}" in
   *) INSTALL_DIR="$(pwd)/${INSTALL_DIR}" ;;
 esac
 
+nl='
+'
+case "${INSTALL_DIR}" in
+  *"${nl}"*) die "BINSTALLER_INSTALL_DIR must not contain newlines" ;;
+  *) ;;
+esac
+
 require curl
 require tar
 require uname
 require mktemp
 require sed
+require tr
 
 os="$(uname -s)"
 case "${os}" in
@@ -197,13 +258,7 @@ fi
 cd -- "${tmp_dir}"
 
 info "verifying checksum"
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum -c --strict "${archive}.sha256" || die "checksum verification failed"
-elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 -c "${archive}.sha256" || die "checksum verification failed"
-else
-  die "neither sha256sum nor shasum is available to verify the download"
-fi
+verify_sha256 "${archive}" "${archive}.sha256"
 
 if command -v cosign >/dev/null 2>&1; then
   info "verifying keyless release signature"
@@ -220,8 +275,14 @@ fi
 
 tar -xzf "${archive}"
 
-binary_path="binstaller-${VERSION}-${target}/binstaller"
-[ -f "${binary_path}" ] || die "extracted archive is missing the binstaller binary"
+extract_dir="binstaller-${VERSION}-${target}"
+binary_path="${extract_dir}/binstaller"
+if [ -L "${extract_dir}" ] || [ ! -d "${extract_dir}" ]; then
+  die "extracted archive has an invalid package directory"
+fi
+if [ -L "${binary_path}" ] || [ ! -f "${binary_path}" ]; then
+  die "extracted archive is missing a regular binstaller binary"
+fi
 
 mkdir -p -- "${INSTALL_DIR}"
 install_tmp="$(mktemp "${INSTALL_DIR}/.binstaller.XXXXXX")"
