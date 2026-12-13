@@ -701,3 +701,104 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
       val urlErrors = errors.filter(_.path == "spec.plan[0].spec.download.url")
       assert(urlErrors.count(_.message.contains("no concrete version is available")) == 1)
       assert(!urlErrors.exists(_.message.toLowerCase(java.util.Locale.ROOT).contains("url")))
+
+    test("failed interpolation on stateFile or Pinned version omits secondary validation errors"):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: interp-gating
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    stateFile: "${MISSING_DIR}/run.state.json"
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "${MISSING_VER}/1.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/alpha-${version}
+                   |          filename: alpha
+                   |        executables:
+                   |          - path: bin/alpha
+                   |""".stripMargin
+      val errors          = resolveErrors(yaml)
+      val stateFileErrors = errors.filter(_.path == "spec.policy.stateFile")
+      val versionErrors   = errors.filter(_.path == "spec.versions.alpha")
+      assert(stateFileErrors.size == 1)
+      assert(stateFileErrors.head.message.contains("MISSING_DIR"))
+      assert(versionErrors.size == 1)
+      assert(versionErrors.head.message.contains("MISSING_VER"))
+
+    test("HostPlatform aliases match when selectors and render normalized host in errors"):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: host-aliases
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |  plan:
+                   |    - name: linux-tool
+                   |      kind: binary-tool
+                   |      when:
+                   |        os:
+                   |          family: linux
+                   |        architecture: x86_64
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/linux-tool
+                   |        download:
+                   |          url: https://example.invalid/linux-tool
+                   |          filename: linux-tool
+                   |        executables:
+                   |          - path: bin/linux-tool
+                   |    - name: mac-tool
+                   |      kind: binary-tool
+                   |      when:
+                   |        os:
+                   |          family: darwin
+                   |        architecture: arm64
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/mac-tool
+                   |        download:
+                   |          url: https://example.invalid/mac-tool
+                   |          filename: mac-tool
+                   |        executables:
+                   |          - path: bin/mac-tool
+                   |""".stripMargin
+      val profile = ConfigModule.loadString(yaml) match
+        case Right(value) => value
+        case Left(error)  => abort(s"unexpected config error: $error")
+
+      val linuxPlan = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64")),
+        FakeHttpTextClient("")
+      )
+      assert(linuxPlan.map(_.tools.map(_.name.value)) == Right(Vector("linux-tool")))
+
+      val macPlan = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("macos", "aarch64")),
+        FakeHttpTextClient("")
+      )
+      assert(macPlan.map(_.tools.map(_.name.value)) == Right(Vector("mac-tool")))
+
+      val excluded = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64")),
+        FakeHttpTextClient(""),
+        ToolSelection(Vector("mac-tool"), Vector.empty)
+      )
+      assert(excluded == Left(ResolvePlanError.SelectionFailed(Vector(
+        "tool 'mac-tool' is excluded for this host (linux/amd64) by its when selector"
+      ))))

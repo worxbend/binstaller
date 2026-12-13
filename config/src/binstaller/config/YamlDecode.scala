@@ -1,5 +1,7 @@
 package binstaller.config
 
+import scala.collection.immutable.VectorMap
+
 private[config] enum YamlValue:
   case Mapping(entries: Map[String, YamlValue])
   case Sequence(items: Vector[YamlValue])
@@ -51,7 +53,7 @@ private[config] object YamlDecode:
         case (childKey, _)                     => childKey ->
             DecodeResult.invalid("", s"$path.$childKey", "value must be a string")
       DecodeResult(
-        decoded.map((childKey, result) => childKey -> result.value).toMap,
+        VectorMap.from(decoded.map((childKey, result) => childKey -> result.value)),
         child.errors ++ decoded.flatMap((_, result) => result.errors)
       )
 

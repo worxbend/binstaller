@@ -74,17 +74,25 @@ private[core] final class JdkHttpTextClient(
           Some(result.provenance)
         ))
       case _ =>
-        val initialCapacity = declaredLength
-          .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
-          .getOrElse(defaultInitialBufBytes)
-        Try(RuntimeHttpBody.readWithDeadline(
-          result.response.body(),
-          bodyTimeout,
-          s"text response body timed out after ${bodyTimeout.toSeconds}s"
-        )(readBounded(_, maxResponseBytes, initialCapacity))).toEither
-          .left.map(Diagnostics.describe).flatten
-          .map(text => HttpTextResponse(text, result.provenance))
-          .left.map(message => HttpTextError(url, message, Some(result.provenance)))
+        if bodyTimeout == null then
+          RuntimeHttpBody.closeAfterFailure(result.response.body())
+          Left(HttpTextError(
+            url,
+            "text response body timeout must not be null",
+            Some(result.provenance)
+          ))
+        else
+          val initialCapacity = declaredLength
+            .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
+            .getOrElse(defaultInitialBufBytes)
+          Try(RuntimeHttpBody.readWithDeadline(
+            result.response.body(),
+            bodyTimeout,
+            s"text response body timed out after ${bodyTimeout.toSeconds}s"
+          )(readBounded(_, maxResponseBytes, initialCapacity))).toEither
+            .left.map(Diagnostics.describe).flatten
+            .map(text => HttpTextResponse(text, result.provenance))
+            .left.map(message => HttpTextError(url, message, Some(result.provenance)))
 
   private def readBounded(
       input: InputStream,

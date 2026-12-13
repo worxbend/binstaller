@@ -166,7 +166,7 @@ private[core] final class ToolInstallPipeline(
       stageAndPrepare(tool, artifact, eventContext, _ => ()).map(_ -> artifact.provenance)
     .flatMap:
       case (staged, provenance) =>
-        try completePreparedTool(policy, tool, staged, provenance, eventContext)
+        try completePreparedTool(policy, tool, staged, provenance, eventContext, redactions)
         finally discardOwnedStage(staged)
 
   def prepareTool(
@@ -206,7 +206,8 @@ private[core] final class ToolInstallPipeline(
       tool: ResolvedTool,
       stagedInstall: StagedInstall,
       download: UrlProvenance,
-      eventContext: InstallerEventContext
+      eventContext: InstallerEventContext,
+      redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): Either[ToolInstallError, TerminalToolResult.Completed] =
     for
       _ <-
@@ -215,7 +216,14 @@ private[core] final class ToolInstallPipeline(
         verifyExecutablesUnder(tool, Path.of(tool.installDir))
       )
       _ <- withPhase(tool, InstallerPhase.CreatingSymlinks, eventContext)(
-        SymlinkInstaller.create(policy, tool, commandExecutor, sudoCredentials, fileSystem)
+        SymlinkInstaller.create(
+          policy,
+          tool,
+          commandExecutor,
+          sudoCredentials,
+          fileSystem,
+          redactions
+        )
       )
     yield TerminalToolResult.Completed(tool.name, tool.installDir, Some(download))
 

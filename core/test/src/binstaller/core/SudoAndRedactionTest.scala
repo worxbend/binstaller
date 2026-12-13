@@ -431,3 +431,100 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         case _                                            => false)
       assert(credentials.requests.isEmpty)
       assert(executor.commands.size == 1)
+
+    test(
+      "RenderSafety scrubs Unicode bidi overrides and line separators, and SensitiveValueRedactions has no copy bypass"
+    ):
+      val bidi      = "safe\u202eevil\u2066iso\u061cal\u200elr\u2028sep\u2029par"
+      val displayed = RenderSafety.display(bidi)
+      assert(!displayed.contains('\u202e'))
+      assert(!displayed.contains('\u2066'))
+      assert(!displayed.contains('\u061c'))
+      assert(!displayed.contains('\u200e'))
+      assert(!displayed.contains('\u2028'))
+      assert(!displayed.contains('\u2029'))
+      assert(displayed == "safe?evil?iso?al?lr?sep?par")
+      assert(RenderSafety.terminalLine(bidi) == displayed)
+
+      val redactions = SensitiveValueRedactions(Vector("tok", "token-secret", ""))
+      assert(redactions.values == Vector("token-secret", "tok"))
+      assert(redactions.redact("prefix token-secret suffix") == "prefix <redacted> suffix")
+      assert(!redactions.isInstanceOf[Product])
+
+    test(
+      "Sudo prompt redacts sensitive values and ToolInstallError.render avoids double failed prefix"
+    ):
+      val tempRoot   = tempDirectory("core-sudo-prompt-redact")
+      val secret     = "super-secret-dir-token"
+      val installDir = Files.createDirectories(tempRoot.resolve(s"apps-$secret/alpha"))
+      val executor   = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+      val credentials = RecordingSudoCredentialProvider(Left(SudoCredentialError.Canceled))
+      val tool        = sudoSymlinkTool(installDir)
+      val redactions  = SensitiveValueRedactions(Vector(secret))
+
+      val result = SymlinkInstaller.create(
+        ResolvedPolicy.restricted(installDir.toString)
+          .copy(allowSudoSymlinks = PolicyOverride.Enabled),
+        tool,
+        executor,
+        credentials,
+        redactions = redactions
+      )
+      assert(result.isLeft)
+      assert(credentials.requests.size == 1)
+      assert(!credentials.requests.head.operation.contains(secret))
+      assert(credentials.requests.head.operation.contains("<redacted>"))
+
+      val renderedError = ToolInstallError.render(
+        ToolInstallError.SudoSymlinkNotAllowed(tool.name),
+        redactions
+      )
+      val terminalLine = TerminalToolResult.line(
+        TerminalToolResult.Failed(tool.name, renderedError),
+        redactions
+      )
+      assert(!renderedError.startsWith("failed "))
+      assert(terminalLine ==
+        s"failed ${tool.name}: sudo symlinks are not allowed by policy.allowSudoSymlinks")
+
+    test("CommandSpec.toString redacts non-allowlisted env values"):
+      val secret = "my-secret-env-value"
+      val spec   = CommandSpec(
+        Vector("sudo", "-n", "true"),
+        Path.of("/tmp"),
+        Map("PATH" -> "/usr/bin", "MY_TOKEN" -> secret)
+      )
+      val err = CommandExecutionError(spec, "failed", Some(1))
+      assert(!spec.toString.contains(secret))
+      assert(spec.toString.contains("MY_TOKEN -> <redacted>"))
+      assert(spec.toString.contains("PATH -> /usr/bin"))
+      assert(!err.toString.contains(secret))
+
+    test(
+      "ProcessCommandExecutor fails fast on non-positive timeout and bounds reparented descendants holding pipes"
+    ):
+      val tempRoot = tempDirectory("core-cmd-timeout-descendant")
+      val zeroRes  = CommandExecutor.processWithTimeout(java.time.Duration.ZERO).run(
+        CommandSpec(Vector("sh", "-c", "exit 0"), tempRoot, CommandEnvironment.baseline)
+      )
+      assert(zeroRes.left.exists(_.message.contains("timed out")))
+
+      val negRes = CommandExecutor.processWithTimeout(java.time.Duration.ofMillis(-50)).run(
+        CommandSpec(Vector("sh", "-c", "exit 0"), tempRoot, CommandEnvironment.baseline)
+      )
+      assert(negRes.left.exists(_.message.contains("timed out")))
+
+      val startedAt = System.nanoTime()
+      val bgRes     = CommandExecutor.processWithTimeout(java.time.Duration.ofMillis(350)).run(
+        CommandSpec(
+          Vector("sh", "-c", "sleep 5 & echo done"),
+          tempRoot,
+          CommandEnvironment.baseline
+        )
+      )
+      val elapsedMs =
+        java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+      assert(bgRes == Right(()))
+      assert(elapsedMs < 2000L)

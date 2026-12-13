@@ -67,3 +67,15 @@ object SymlinkPathsTest extends TestSuite:
       assert(
         SymlinkPaths.linkPath(installDir, "/usr/local/bin/a\u001b", SymlinkPrivilege.Sudo).isLeft
       )
+
+    test("symlink target enforces path syntax and handles invalid characters without throwing"):
+      assert(SymlinkPaths.target(installDir, "").isLeft)
+      assert(SymlinkPaths.target(installDir, "   ").isLeft)
+      assert(SymlinkPaths.target(installDir, "bin/a\u0000b").isLeft)
+      assert(SymlinkPaths.target(installDir, "bin/a\u001b").isLeft)
+      assert(SymlinkPaths.target(installDir, "bin\\alpha").isLeft)
+      assert(SymlinkPaths.target(installDir, "a/../bin/alpha") ==
+        Left("must not contain traversal segments"))
+      assert(SymlinkPaths.target(installDir, ".") == Right(installDir))
+      assert(SymlinkPaths.planText("/apps/alpha", "bin/a\u0000b") == "/apps/alpha/bin/a\u0000b")
+      assert(SymlinkPaths.planText("/apps/alpha", "/abs\u0000/b") == "/abs\u0000/b")

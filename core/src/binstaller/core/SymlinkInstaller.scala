@@ -15,7 +15,8 @@ private[core] object SymlinkInstaller:
       tool: ResolvedTool,
       commandExecutor: CommandExecutor,
       sudoCredentials: SudoCredentialProvider,
-      fileSystem: InstallFileSystem = NioInstallFileSystem
+      fileSystem: InstallFileSystem = NioInstallFileSystem,
+      redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): Either[ToolInstallError, Unit] =
     // `.iterator` is load-bearing, not a style choice: creating a symlink can prompt for a sudo
     // password and shell out to `sudo ln`. A strict `.map` runs every remaining entry after the
@@ -26,7 +27,7 @@ private[core] object SymlinkInstaller:
         symlink.privilege match
           case SymlinkPrivilege.User => createLocalSymlink(tool, symlink, fileSystem)
           case SymlinkPrivilege.Sudo =>
-            createSudoSymlink(policy, tool, symlink, commandExecutor, sudoCredentials)
+            createSudoSymlink(policy, tool, symlink, commandExecutor, sudoCredentials, redactions)
       .collectFirst:
         case Left(error) => error
       .toLeft(())
@@ -65,7 +66,8 @@ private[core] object SymlinkInstaller:
       tool: ResolvedTool,
       symlink: ResolvedSymlink,
       commandExecutor: CommandExecutor,
-      sudoCredentials: SudoCredentialProvider
+      sudoCredentials: SudoCredentialProvider,
+      redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, Unit] = policy.allowSudoSymlinks match
     case PolicyOverride.Disabled => Left(ToolInstallError.SudoSymlinkNotAllowed(tool.name))
     case PolicyOverride.Enabled  =>
@@ -77,7 +79,7 @@ private[core] object SymlinkInstaller:
         // GNU and BSD `ln -sfn <target> <path>` create `<path>/<basename(target)>` when `<path>`
         // is an existing directory instead of failing; refuse before invoking sudo.
         _ <- rejectExistingDirectory(tool, path, target)
-        _ <- runSudoSymlink(tool, path, target, commandExecutor, sudoCredentials)
+        _ <- runSudoSymlink(tool, path, target, commandExecutor, sudoCredentials, redactions)
         _ <- verifySudoSymlinkIfVisible(tool, path, target)
       yield ()
 
@@ -103,7 +105,8 @@ private[core] object SymlinkInstaller:
       path: Path,
       target: Path,
       commandExecutor: CommandExecutor,
-      sudoCredentials: SudoCredentialProvider
+      sudoCredentials: SudoCredentialProvider,
+      redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, Unit] =
     val cwd = Path.of(tool.installDir).toAbsolutePath.normalize()
     commandExecutor.run(cachedCredentialCheck(cwd)) match
@@ -124,9 +127,9 @@ private[core] object SymlinkInstaller:
           path.toString,
           target.toString,
           // Defense-in-depth: path/target are already control-char-free (ResolvedPathValidator
-          // rejects them post-interpolation), but scrub at the terminal boundary too so this prompt
-          // can never be spoofed via escape sequences should an upstream check ever regress.
-          RenderSafety.terminalLine(s"create sudo symlink $path -> $target")
+          // rejects them post-interpolation), but scrub and redact at the terminal boundary too so
+          // this prompt can never leak sensitive variables or be spoofed via escape sequences.
+          RenderSafety.terminalLine(s"create sudo symlink $path -> $target", redactions)
         )
         sudoCredentials.requestSudoPassword(request) match
           case Right(password) =>

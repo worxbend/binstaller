@@ -880,3 +880,74 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(lockResult.status == InstallerRunStatus.Succeeded)
       assert(!lockResult.lines.mkString("\n").contains(secret))
       assert(lockResult.lines.exists(_.contains("<redacted>")))
+
+    test("VersionOrdering rejects empty prerelease segments and stays reflexive"):
+      assert(VersionOrdering.compare("1.0.0-a..1", "1.0.0-a..1") == VersionOrder.Unknown)
+      assert(VersionOrdering.compare("1.0.0-.a", "1.0.0-.a") == VersionOrder.Unknown)
+      assert(VersionOrdering.compare("1.0.0-alpha.", "1.0.0-alpha.") == VersionOrder.Unknown)
+      assert(VersionOrdering.compare("1.0.0--1", "1.0.0--1") == VersionOrder.Equal)
+      assert(VersionOrdering.compare("1.0.0-alpha.1", "1.0.0-alpha.1") == VersionOrder.Equal)
+      assert(VersionOrdering.compare("1.0.0-alpha", "1.0.0-alpha.1") == VersionOrder.Less)
+      assert(VersionOrdering.compare("1.0.0-alpha.1", "1.0.0-alpha") == VersionOrder.Greater)
+
+    test(
+      "UrlProvenance.withoutRedirectQueries preserves direct query URLs and LockFileBuilder strips signed redirect queries"
+    ):
+      val directWithQuery = UrlProvenance.direct("https://example.invalid/tool?channel=stable&v=1")
+      assert(directWithQuery.withoutRedirectQueries == directWithQuery)
+      assert(!directWithQuery.withoutRedirectQueries.redirected)
+
+      val signedRedirect = UrlProvenance(
+        initialUrl = "https://example.invalid/release?channel=stable",
+        finalUrl =
+          "https://objects.example.invalid/bin?X-Amz-Signature=secret-sig&X-Amz-Security-Token=tok",
+        redirects = Vector(
+          UrlRedirectHop(
+            "https://example.invalid/release?channel=stable",
+            "https://mid.example.invalid/hop?sig=mid-sig",
+            302
+          ),
+          UrlRedirectHop(
+            "https://mid.example.invalid/hop?sig=mid-sig",
+            "https://objects.example.invalid/bin?X-Amz-Signature=secret-sig&X-Amz-Security-Token=tok",
+            302
+          )
+        )
+      )
+      val stripped = signedRedirect.withoutRedirectQueries
+      assert(stripped.initialUrl == "https://example.invalid/release?channel=stable")
+      assert(stripped.finalUrl == "https://objects.example.invalid/bin")
+      assert(stripped.redirects == Vector(
+        UrlRedirectHop(
+          "https://example.invalid/release?channel=stable",
+          "https://mid.example.invalid/hop",
+          302
+        ),
+        UrlRedirectHop(
+          "https://mid.example.invalid/hop",
+          "https://objects.example.invalid/bin",
+          302
+        )
+      ))
+
+      val tempRoot       = tempDirectory("core-lock-strips-signed")
+      val config         = writeConfig(tempRoot, lockYaml(tempRoot))
+      val lockPath       = tempRoot.resolve("stripped.lock.json")
+      val delegate       = lockMetadataClient(Some(33L))
+      val signedMetadata = RecordingBinaryMetadataClient: url =>
+        delegate.metadata(url).map: metadata =>
+          if url == betaDownloadProvenance.initialUrl then
+            metadata.copy(provenance = signedBetaDownloadProvenance("ephemeral-token"))
+          else metadata
+      val service = BinaryInstallerService.resolving(
+        LockHttpTextClient("2.0.0", betaVersionProvenance),
+        DirectBinaryInstaller(FakeBinaryDownloadClient.failure("unused"), InstallFileSystem.nio),
+        ApplyStateStore.nio(tempRoot),
+        signedMetadata,
+        LockFileStore.nio
+      )
+      val lockRes = service.lock(applyOptions(config), LockOptions(lockPath.toString))
+      assert(lockRes.status == InstallerRunStatus.Succeeded)
+      val rawLock = Files.readString(lockPath)
+      assert(!rawLock.contains("ephemeral-token"))
+      assert(!rawLock.contains("X-Amz-Signature"))

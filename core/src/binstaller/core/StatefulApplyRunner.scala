@@ -58,8 +58,8 @@ private[core] object StatefulApplyRunner:
   ): Either[ApplyStateError, (Path, ApplyState)] =
     for
       // State files are intentionally CWD-local filenames only; this prevents a profile or CLI
-      // option from writing outside the working directory or targeting an install path. The check
-      // is lexical: a symlink at that filename is still followed when the file is read.
+      // option from writing outside the working directory or targeting an install path, and
+      // NioApplyStateStore.load enforces `followLinks = false` so symlinks are rejected on read.
       path  <- StatePathResolver.resolve(rawPath, stateStore.cwd)
       state <- resetState match
         case ResetState.Enabled => Right(
@@ -120,50 +120,23 @@ private[core] object StatefulApplyRunner:
           Some(safeStatePath),
           eventContext
         )
-      val pendingPlan  = plan.copy(tools = pendingTools)
-      var currentState = session.initialState
-      var stateDirty   = session.options.resetState == ResetState.Enabled
-      val recordVerifiedSkip: ResolvedTool => Unit = tool =>
-        val alreadyCompleted = currentState.tools.find(_.name == tool.name).exists: saved =>
-          saved.status == ApplyStateToolStatus.Completed &&
-            saved.installDir.contains(tool.installDir)
-        if !alreadyCompleted then
-          val existingDownload = currentState.tools.find(_.name == tool.name).flatMap(_.download)
-          currentState = updateState(
-            currentState,
-            TerminalToolResult.Completed(tool.name, tool.installDir, existingDownload)
-          )
-          stateDirty = true
-      val terminalObserver: TerminalToolResult => Either[String, Unit] = terminal =>
-        eventContext.emit(InstallerEvent.ToolPhaseChanged(
-          terminal.toolName,
-          InstallerPhase.SavingState,
-          _
-        ))
-        currentState = updateState(currentState, terminal)
-        stateDirty = false
-        session.stateStore.save(session.path, currentState).left.map(error =>
-          RenderSafety.display(ApplyStateError.render(error), plan.redactions)
-        )
-      val result = installer.installPlanWithObserver(
+      val pendingPlan = plan.copy(tools = pendingTools)
+      val tracker     = StatefulRunTracker(session, plan.redactions, eventContext)
+      val result      = installer.installPlanWithObserver(
         pendingPlan,
         session.options.verboseOutput,
-        terminalObserver,
+        tracker.onTerminal,
         eventContext,
         session.options.applyParallelism,
         session.options.forceInstalled,
         stateFilePath = Some(safeStatePath),
-        onVerifiedSkip = recordVerifiedSkip
+        onVerifiedSkip = tracker.recordVerifiedSkip
       )
 
       // Persist state when --reset-state was requested or when on-disk skips verified tools as
-      // already installed and no subsequent terminalObserver call saved the updated state.
-      val flushError =
-        if stateDirty && result.status == InstallerRunStatus.Succeeded then
-          session.stateStore.save(session.path, currentState).left.toOption.map: error =>
-            s"state write failed: ${RenderSafety.display(ApplyStateError.render(error), plan.redactions)}"
-        else None
-
+      // already installed (including after an earlier tool failed under continueOnError) unless a
+      // prior state-store save already failed.
+      val flushError  = tracker.flushIfDirty()
       val finalStatus = if flushError.isDefined then InstallerRunStatus.Failed else result.status
 
       result.copy(
@@ -175,6 +148,52 @@ private[core] object StatefulApplyRunner:
           skipped.map(_.transition) ++ result.versionTransitions
         )
       )
+
+  private final class StatefulRunTracker(
+      session: StatefulRunSession,
+      redactions: SensitiveValueRedactions,
+      eventContext: InstallerEventContext
+  ):
+    private var currentState      = session.initialState
+    private var stateDirty        = session.options.resetState == ResetState.Enabled
+    private var persistenceFailed = false
+
+    def recordVerifiedSkip(tool: ResolvedTool): Unit =
+      val existing         = currentState.tools.find(_.name == tool.name)
+      val alreadyCompleted = existing.exists: saved =>
+        saved.status == ApplyStateToolStatus.Completed &&
+          saved.installDir.contains(tool.installDir) &&
+          saved.download.exists(_.initialUrl == tool.download.url)
+      if !alreadyCompleted then
+        val download = existing
+          .flatMap(_.download)
+          .filter(_.initialUrl == tool.download.url)
+          .orElse(Some(UrlProvenance.direct(tool.download.url)))
+        currentState = updateState(
+          currentState,
+          TerminalToolResult.Completed(tool.name, tool.installDir, download)
+        )
+        stateDirty = true
+
+    def onTerminal(terminal: TerminalToolResult): Either[String, Unit] =
+      eventContext.emit(InstallerEvent.ToolPhaseChanged(
+        terminal.toolName,
+        InstallerPhase.SavingState,
+        _
+      ))
+      currentState = updateState(currentState, terminal)
+      stateDirty = false
+      session.stateStore.save(session.path, currentState) match
+        case Right(())   => Right(())
+        case Left(error) =>
+          persistenceFailed = true
+          Left(RenderSafety.display(ApplyStateError.render(error), redactions))
+
+    def flushIfDirty(): Option[String] =
+      if stateDirty && !persistenceFailed then
+        session.stateStore.save(session.path, currentState).left.toOption.map: error =>
+          s"state write failed: ${RenderSafety.display(ApplyStateError.render(error), redactions)}"
+      else None
 
   /**
    * Whether a tool recorded as completed is still actually installed.

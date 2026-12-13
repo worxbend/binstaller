@@ -13,6 +13,8 @@ import binstaller.config.ValidationError
 import binstaller.config.VersionResolverKind
 import binstaller.config.VersionSource
 
+import scala.collection.immutable.VectorMap
+
 /** Resolver for converting typed manifests into executable plans. */
 object PlanResolver:
 
@@ -73,7 +75,7 @@ private[core] object ResolvedValue:
   def sequenceMap[A](
       values: Vector[(String, ResolvedValue[A])]
   ): ResolvedValue[Map[String, A]] = ResolvedValue(
-    values.map((name, value) => name -> value.value).toMap,
+    VectorMap.from(values.map((name, value) => name -> value.value)),
     values.flatMap((_, value) => value.errors)
   )
 
@@ -163,12 +165,12 @@ private[core] final class ResolutionBuilder(
     val appsDir = acc.record(
       TemplateInterpolator.interpolate(profile.spec.policy.appsDir, "spec.policy.appsDir", vars)
     )
-    val stateFile = acc.record(profile.spec.policy.stateFile match
-      case Some(value) =>
-        TemplateInterpolator.interpolate(value, "spec.policy.stateFile", vars).map(Some(_))
-      case None => ResolvedValue.valid(None))
-    stateFile.foreach: value =>
-      acc.recordErrors(ResolvedPathValidator.stateFile(value, "spec.policy.stateFile"))
+    val stateFile = profile.spec.policy.stateFile.map: value =>
+      val interpolated = TemplateInterpolator.interpolate(value, "spec.policy.stateFile", vars)
+      val resolved     = acc.record(interpolated)
+      if interpolated.errors.isEmpty then
+        acc.recordErrors(ResolvedPathValidator.stateFile(resolved, "spec.policy.stateFile"))
+      resolved
     acc.result(ResolvedPolicy.fromManifest(appsDir, stateFile, profile.spec.policy))
 
   private def resolveVersions(
@@ -186,8 +188,9 @@ private[core] final class ResolutionBuilder(
     case VersionSource.Pinned(value) =>
       val path     = s"spec.versions.$name"
       val resolved = TemplateInterpolator.interpolate(value, path, vars)
-      val errors   = resolved.errors ++
-        PlanTemplates.concreteVersionErrors(resolved.value, path, name)
+      val errors   =
+        if resolved.errors.nonEmpty then resolved.errors
+        else PlanTemplates.concreteVersionErrors(resolved.value, path, name)
       ResolvedValue(ResolvedVersion.Concrete(resolved.value, None), errors)
     case VersionSource.Dynamic(DynamicVersionKind.LatestUrl, note) =>
       ResolvedValue.valid(ResolvedVersion.DynamicLatestUrl(note))

@@ -6,11 +6,9 @@ import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.Using
-import scala.util.control.NonFatal
 
 /**
  * Allocates the temporary files that hold downloaded artifacts.
@@ -31,13 +29,14 @@ private[core] final class DownloadArtifactFiles(
     sweepStale()
     val artifact =
       Files.createTempFile(directory, DownloadArtifactFiles.prefix, DownloadArtifactFiles.suffix)
+    var registered = false
     try
       deleteAtExit(artifact)
+      registered = true
       artifact
-    catch
-      case NonFatal(error) =>
+    finally
+      if !registered then
         val _ = Try(Files.deleteIfExists(artifact))
-        throw error
 
   // Best effort: a sweep that cannot list or delete must not fail the download it precedes.
   private def sweepStale(): Unit =
@@ -61,24 +60,41 @@ private[core] object DownloadArtifactFiles:
   // several binstaller processes can download at once.
   private val staleAfter: Duration = Duration.ofHours(1)
 
-  private val registeredForExit = ConcurrentHashMap.newKeySet[Path]()
-  private val hookInstalled     = AtomicBoolean(false)
+  private[core] final class ExitDeletionRegistry(registerHook: Thread => Unit):
+    private val registeredForExit       = ConcurrentHashMap.newKeySet[Path]()
+    private val hookLock                = new Object
+    @volatile private var hookInstalled = false
 
-  private def ensureShutdownHook(): Unit = if hookInstalled.compareAndSet(false, true) then
-    try
-      Runtime.getRuntime.addShutdownHook(
-        new Thread(
-          () =>
-            registeredForExit.iterator().asScala.foreach: path =>
-              val _ = Try(Files.deleteIfExists(path))
-          ,
-          "binstaller-artifact-cleanup"
-        )
-      )
-    catch
-      case error: IllegalStateException =>
-        hookInstalled.set(false)
-        throw error
+    private def ensureShutdownHook(): Unit = if !hookInstalled then
+      hookLock.synchronized:
+        if !hookInstalled then
+          registerHook(
+            new Thread(
+              () =>
+                registeredForExit.iterator().asScala.foreach: path =>
+                  val _ = Try(Files.deleteIfExists(path))
+              ,
+              "binstaller-artifact-cleanup"
+            )
+          )
+          hookInstalled = true
+
+    def register(artifact: Path): Unit =
+      val _          = registeredForExit.add(artifact)
+      var registered = false
+      try
+        ensureShutdownHook()
+        registered = true
+      finally
+        if !registered then
+          val _ = registeredForExit.remove(artifact)
+
+    def deregister(artifact: Path): Unit =
+      val _ = registeredForExit.remove(artifact)
+
+    def registeredCount: Int = registeredForExit.size()
+
+  private val defaultExitRegistry = ExitDeletionRegistry(Runtime.getRuntime.addShutdownHook)
 
   /**
    * Registers an artifact for deletion when the JVM exits, the reclaim path for Ctrl-C.
@@ -86,20 +102,13 @@ private[core] object DownloadArtifactFiles:
    * Uses a deregisterable set instead of `File.deleteOnExit()` so long-running embedded callers do
    * not leak path strings in `java.io.DeleteOnExitHook`.
    */
-  val exitDeletion: Path => Unit = artifact =>
-    val _ = registeredForExit.add(artifact)
-    try ensureShutdownHook()
-    catch
-      case error: IllegalStateException =>
-        val _ = registeredForExit.remove(artifact)
-        throw error
+  val exitDeletion: Path => Unit = defaultExitRegistry.register
 
   /** Deregister an artifact once it has been deleted or discarded normally. */
-  def deregisterExitDeletion(artifact: Path): Unit =
-    val _ = registeredForExit.remove(artifact)
+  def deregisterExitDeletion(artifact: Path): Unit = defaultExitRegistry.deregister(artifact)
 
   /** Current number of artifacts registered for exit deletion (for tests). */
-  private[core] def registeredExitDeletionCount: Int = registeredForExit.size()
+  private[core] def registeredExitDeletionCount: Int = defaultExitRegistry.registeredCount
 
   /** Artifact files in the system temp directory, deleted when the process exits. */
   def systemTemp: DownloadArtifactFiles = DownloadArtifactFiles(

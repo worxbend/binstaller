@@ -28,9 +28,21 @@ private[core] object SafePaths:
    * Whether any path segment between `root` (exclusive) and `resolved` (inclusive) is a symlink.
    */
   def hasSymlinkSegment(root: Path, resolved: Path): Boolean =
+    hasSymlinkSegmentWith(root, resolved, Files.isSymbolicLink)
+
+  /**
+   * Whether any path segment between `root` (exclusive) and `resolved` (inclusive) satisfies
+   * `isSymlink`.
+   */
+  def hasSymlinkSegmentWith(
+      root: Path,
+      resolved: Path,
+      isSymlink: Path => Boolean
+  ): Boolean =
     val normalizedRoot     = root.toAbsolutePath.normalize()
     val normalizedResolved = resolved.toAbsolutePath.normalize()
     if !normalizedResolved.startsWith(normalizedRoot) then true
+    else if normalizedResolved == normalizedRoot then false
     else
       val relative = normalizedRoot.relativize(normalizedResolved)
       var current  = normalizedRoot
@@ -40,7 +52,7 @@ private[core] object SafePaths:
         val segment = segments.next()
         if segment.toString.nonEmpty then
           current = current.resolve(segment)
-          if Files.isSymbolicLink(current) then found = true
+          if isSymlink(current) then found = true
       found
 
   /**
@@ -54,12 +66,13 @@ private[core] object SafePaths:
   ): Boolean =
     val normalizedResolved = resolved.toAbsolutePath.normalize()
     if !normalizedResolved.startsWith(normalizedRoot) then true
+    else if normalizedResolved == normalizedRoot then false
     else if Files.isSymbolicLink(normalizedResolved) then true
     else
       var parent  = normalizedResolved.getParent
       val pending = Vector.newBuilder[Path]
       var found   = false
-      while parent != null && parent != normalizedRoot &&
+      while parent != null && parent != normalizedRoot && parent.startsWith(normalizedRoot) &&
         !verifiedNonSymlinkDirs.contains(parent) && !found
       do
         if Files.isSymbolicLink(parent) then found = true

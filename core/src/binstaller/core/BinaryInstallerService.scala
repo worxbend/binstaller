@@ -19,12 +19,13 @@ package binstaller.core
  * install logic. [[applyWithProgress]] is a narrower convenience for callers that only care about
  * download progress.
  *
- * For production embedded use, start with [[BinaryInstaller.useDefault]], which shares one JDK HTTP
- * client across resolution, download, and lock inspection and closes it deterministically when the
- * callback finishes. Use `BinaryInstallerService.resolving(...)` when you need to substitute one
- * boundary at a time — the HTTP text client, the installer, the state store, the metadata client,
- * the lock-file store, the host platform, or the manifest source — defaulting to the production
- * wiring for everything you do not override.
+ * For production embedded use, start with [[BinaryInstaller.useDefault]] or
+ * [[BinaryInstaller.useWith]], which share one JDK HTTP client across resolution, download, and
+ * lock inspection and close it deterministically when the callback finishes. Use
+ * [[BinaryInstaller.useWith]] when substituting non-HTTP boundaries (state store, lock-file store,
+ * resolution options, profile source, filesystem, command executor, sudo credentials, or download
+ * limits) with managed HTTP lifecycle. Use `BinaryInstallerService.resolving(...)` when supplying
+ * custom HTTP clients or an injected [[DirectBinaryInstaller]] (for example in tests).
  */
 trait BinaryInstallerService:
 
@@ -66,13 +67,22 @@ trait BinaryInstallerService:
 /** Constructors for production and test service implementations. */
 object BinaryInstallerService:
 
-  /** Create the production resolving service with the default installer and cwd state store. */
+  /**
+   * Create the production resolving service with the default installer and cwd state store.
+   *
+   * Allocates an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]]; prefer
+   * [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when deterministic HTTP client
+   * cleanup matters.
+   */
   def resolving(httpTextClient: HttpTextClient): BinaryInstaller =
     resolving(httpTextClient, DirectBinaryInstaller.default)
 
   /**
    * Create a resolving service with explicit resolution inputs, primarily for deterministic
    * host-platform tests.
+   *
+   * Allocates an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]]; prefer
+   * [[BinaryInstaller.useWith]] when deterministic HTTP client cleanup matters.
    */
   def resolving(
       httpTextClient: HttpTextClient,
@@ -83,7 +93,13 @@ object BinaryInstallerService:
     resolutionOptions = resolutionOptions
   )
 
-  /** Create the production resolving service with explicit sudo credential handling. */
+  /**
+   * Create the production resolving service with explicit sudo credential handling.
+   *
+   * Allocates an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]]; prefer
+   * [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when deterministic HTTP client
+   * cleanup matters.
+   */
   def resolving(
       httpTextClient: HttpTextClient,
       sudoCredentials: SudoCredentialProvider
@@ -93,15 +109,17 @@ object BinaryInstallerService:
    * Create a resolving service with an injected installer and optionally-overridden state, lock
    * metadata, lock-file storage, host-platform, and manifest-source boundaries.
    *
-   * Every default reproduces the production wiring, so a caller overrides only the one boundary it
-   * needs. `profileSource = ProfileSource.yamlText(...)` in particular lets a test drive a whole
-   * command from an in-memory manifest, without a temporary directory.
+   * Every default reproduces the production wiring without eagerly allocating an unmanaged
+   * `HttpClient` (the default `metadataClient` opens and closes its own `HttpClient` per call). For
+   * production use with a single shared managed `HttpClient`, prefer [[BinaryInstaller.useWith]].
+   * `profileSource = ProfileSource.yamlText(...)` lets a test drive a whole command from an
+   * in-memory manifest, without a temporary directory.
    */
   def resolving(
       httpTextClient: HttpTextClient,
       installer: DirectBinaryInstaller,
       stateStore: ApplyStateStore = ApplyStateStore.cwd,
-      metadataClient: BinaryMetadataClient = BinaryMetadataClient.jdk,
+      metadataClient: BinaryMetadataClient = BinaryMetadataClient.lazyScopedJdk,
       lockFileStore: LockFileStore = LockFileStore.nio,
       resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment(),
       profileSource: ProfileSource = ProfileSource.yamlFile

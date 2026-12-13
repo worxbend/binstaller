@@ -749,6 +749,38 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       val stageXz = Files.createDirectory(tempRoot.resolve("stage-xz"))
       assert(ArchiveExtractor.extractFile(xzArchiveSpec, corruptFile, stageXz).isLeft)
 
+    test(
+      "ArchivePathSyntax.normalize classifies POSIX roots cleanly and ArchiveCopyPlan preserves file order"
+    ):
+      assert(ArchivePathSyntax.normalize("/") == Left("archive path is absolute: /"))
+      assert(ArchivePathSyntax.normalize("/etc/evil") ==
+        Left("archive path is absolute: /etc/evil"))
+      assert(ArchivePathSyntax.normalize("") == Left("archive path must not be empty"))
+      assert(ArchivePathSyntax.normalize(".") == Right("."))
+      assert(ArchivePathSyntax.normalize("./") == Right("."))
+      assert(ArchivePathSyntax.normalize("a/./b/") == Right("a/b"))
+
+      // With >= 5 missing files, finish() must report the first declared missing file deterministically.
+      val tempRoot = tempDirectory("core-archive-order")
+      val files    = Vector(
+        "z-member" -> "bin/z",
+        "a-member" -> "bin/a",
+        "m-member" -> "bin/m",
+        "b-member" -> "bin/b",
+        "q-member" -> "bin/q",
+        "c-member" -> "bin/c"
+      )
+      val archive = archiveTool(
+        tempRoot.resolve("install"),
+        ArchiveType.Zip,
+        files = files
+      ).download.archive.get
+      val zipFile = tempRoot.resolve("empty.zip")
+      Files.write(zipFile, zipArchive(Vector("other" -> "unused")))
+      val stage  = Files.createDirectory(tempRoot.resolve("stage"))
+      val result = ArchiveExtractor.extractFile(archive, zipFile, stage)
+      assert(result == Left("archive member not found: z-member"))
+
   /**
    * Install one tar.gz whose single member is named `evilName`, asserting the extraction failure
    * message and that a pre-existing install is untouched. Mirrors the zip-slip test above across

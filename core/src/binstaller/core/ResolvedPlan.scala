@@ -74,17 +74,27 @@ private[core] object RuntimeTemplateEnvironment:
     "XDG_DATA_HOME"
   )
 
-/** Normalized host values used to evaluate manifest `when` selectors. */
+/**
+ * Host OS family and CPU architecture used to evaluate manifest `when` selectors.
+ *
+ * Prefer [[HostPlatform.current]] or [[HostPlatform.normalized]] to store canonical names. Direct
+ * construction with raw aliases (such as `x86_64`, `aarch64`, or `macos`) is also supported and
+ * normalized during selector matching.
+ */
 final case class HostPlatform(osFamily: String, architecture: String)
 
 /** Host-platform detection and normalization. */
 object HostPlatform:
 
   /** Detect the current JVM host using stable manifest-facing names. */
-  def current: HostPlatform = HostPlatform(
-    normalizeOs(System.getProperty("os.name", "unknown")),
-    normalizeArchitecture(System.getProperty("os.arch", "unknown"))
+  def current: HostPlatform = normalized(
+    System.getProperty("os.name", "unknown"),
+    System.getProperty("os.arch", "unknown")
   )
+
+  /** Build a host platform with normalized OS family and CPU architecture names. */
+  def normalized(osFamily: String, architecture: String): HostPlatform =
+    HostPlatform(normalizeOs(osFamily), normalizeArchitecture(architecture))
 
   /** Normalize common operating-system aliases. */
   def normalizeOs(value: String): String = HostVocabulary.hostOsFamily(value)

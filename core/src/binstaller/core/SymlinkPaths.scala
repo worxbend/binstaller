@@ -45,13 +45,23 @@ private[core] object SymlinkPaths:
   /** What the link points at: an absolute value or one taken from installDir, always inside it. */
   def target(installDir: Path, target: String): Either[String, Path] =
     val installRoot = installDir.toAbsolutePath.normalize()
-    // `resolve` returns an absolute value unchanged, which is the rule: an absolute target stands
-    // as written, a relative one hangs off the install directory.
-    val resolved = installRoot.resolve(target).normalize()
-    // Targets stay inside the installed tool tree, so a manifest cannot expose arbitrary user
-    // files through a local or sudo link.
-    if resolved.startsWith(installRoot) then Right(resolved)
-    else Left("must resolve inside installDir")
+    PathSyntaxRules.validate(target) match
+      case Left(PathSyntaxRules.Violation.TraversalSegments) =>
+        Try(installRoot.resolve(target).normalize()).toOption match
+          case Some(resolved) if !resolved.startsWith(installRoot) =>
+            Left("must resolve inside installDir")
+          case _ => Left(PathSyntaxRules.Violation.TraversalSegments.message)
+      case Left(violation) => Left(violation.message)
+      case Right(())       =>
+        // `resolve` returns an absolute value unchanged, which is the rule: an absolute target
+        // stands as written, a relative one hangs off the install directory.
+        Try(installRoot.resolve(target).normalize()).toEither
+          .left.map(error => s"is invalid: ${Diagnostics.describe(error)}")
+          .flatMap: resolved =>
+            // Targets stay inside the installed tool tree, so a manifest cannot expose arbitrary
+            // user files through a local or sudo link.
+            if resolved.startsWith(installRoot) then Right(resolved)
+            else Left("must resolve inside installDir")
 
   /**
    * The two resolved ends of one link must differ.
@@ -72,4 +82,5 @@ private[core] object SymlinkPaths:
    * here would turn a relative installDir into an absolute path on the symlink lines only.
    */
   def planText(installDir: String, value: String): String =
-    if Path.of(value).isAbsolute then value else s"${installDir.stripSuffix("/")}/$value"
+    val isAbsolute = Try(Path.of(value).isAbsolute).getOrElse(value.startsWith("/"))
+    if isAbsolute then value else s"${installDir.stripSuffix("/")}/$value"

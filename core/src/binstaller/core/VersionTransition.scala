@@ -33,8 +33,9 @@ object VersionTransition:
 
   /** Render a transition in `tool: prev -> target (outcome)` form. */
   def render(transition: VersionTransition): String =
-    s"${transition.toolName}: ${transition.previousVersion.getOrElse("none")} -> " +
-      s"${transition.targetVersion} (${outcomeLabel(transition.outcome)})"
+    val previous = RenderSafety.terminalLine(transition.previousVersion.getOrElse("none"))
+    val target   = RenderSafety.terminalLine(transition.targetVersion)
+    s"${transition.toolName}: $previous -> $target (${outcomeLabel(transition.outcome)})"
 
   /** Stable lowercase label for a transition outcome. */
   def outcomeLabel(outcome: VersionTransitionOutcome): String = outcome match

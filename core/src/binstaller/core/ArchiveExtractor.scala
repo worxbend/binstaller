@@ -15,6 +15,7 @@ import java.nio.file.StandardOpenOption
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
+import scala.collection.immutable.VectorMap
 import scala.collection.mutable
 import scala.util.Failure
 import scala.util.Success
@@ -224,16 +225,15 @@ private[core] object ArchiveExtractor:
 private[core] object ArchivePathSyntax:
 
   def normalize(value: String): Either[String, String] =
-    val path = value.stripSuffix("/")
     // Archive names are treated as POSIX-like relative paths independent of host OS. The shared
-    // syntax rules reject empties, controls, backslashes, drive prefixes, and traversal; absolute
-    // roots are rejected below, before copy planning.
-    if path == "." then Right(path)
+    // syntax rules reject empties, controls, backslashes, drive prefixes, and traversal; POSIX
+    // absolute roots are rejected purely on the string without calling host-OS Path.of.
+    if value == "." || value == "./" then Right(".")
     else
-      PathSyntaxRules.validate(path).left.map(archivePathViolation(_, value)).flatMap: _ =>
-        if Path.of(path).isAbsolute then Left(s"archive path is absolute: $value")
+      PathSyntaxRules.validate(value).left.map(archivePathViolation(_, value)).flatMap: _ =>
+        if value.startsWith("/") then Left(s"archive path is absolute: $value")
         else
-          val normalized = path.split('/').toVector
+          val normalized = value.split('/').toVector
             .filterNot(segment => segment.isEmpty || segment == ".")
           if normalized.isEmpty then Right(".")
           else Right(normalized.mkString("/"))
@@ -271,9 +271,10 @@ private[core] final case class ArchiveDirPrefix(
   // therefore covers every member through the empty prefix.
   val prefix: String = if source == "." then "" else s"$source/"
 
+private[core] final case class ArchiveFileTarget(target: Path, origin: String)
+
 private[core] final case class ArchiveCopyPlan(
-    fileTargets: Map[String, Path],
-    fileOrigins: Map[String, String],
+    files: VectorMap[String, ArchiveFileTarget],
     directoryPrefixes: Vector[ArchiveDirPrefix]
 )
 
@@ -285,17 +286,14 @@ private[core] object ArchiveCopyPlan:
         for
           source <- ArchivePathSyntax.normalize(mapping.from)
           target <- ArchivePathSyntax.resolveInside(stagingDir, mapping.to)
-        yield (source, mapping.from, target))
+        yield source -> ArchiveFileTarget(target, mapping.from))
       directories <- collectEither(archive.directories.map: mapping =>
         for
           source     <- ArchivePathSyntax.normalize(mapping.from)
           targetRoot <- ArchivePathSyntax.resolveInside(stagingDir, mapping.to)
         yield ArchiveDirPrefix(source, targetRoot, mapping.from))
-      _ <- rejectDuplicateSources(files.map((source, _, _) => source) ++ directories.map(_.source))
-    yield
-      val fileTargets = files.map((source, _, target) => source -> target).toMap
-      val fileOrigins = files.map((source, origin, _) => source -> origin).toMap
-      ArchiveCopyPlan(fileTargets, fileOrigins, directories)
+      _ <- rejectDuplicateSources(files.map(_._1) ++ directories.map(_.source))
+    yield ArchiveCopyPlan(VectorMap.from(files), directories)
 
   private def rejectDuplicateSources(sources: Vector[String]): Either[String, Unit] =
     val seen = mutable.HashSet.empty[String]
@@ -347,10 +345,10 @@ private[core] final class ExtractionRun(
     throw IllegalArgumentException(s"duplicate archive member: $name")
 
   def targetsFor(name: String): Vector[Path] =
-    val fileTarget = plan.fileTargets.get(name) match
-      case Some(target) =>
+    val fileTarget = plan.files.get(name) match
+      case Some(entry) =>
         val _ = matchedFiles.add(name)
-        Vector(target)
+        Vector(entry.target)
       case None => Vector.empty
     val directoryTargets = plan.directoryPrefixes.flatMap: prefix =>
       if name.startsWith(prefix.prefix) then
@@ -375,9 +373,9 @@ private[core] final class ExtractionRun(
     targets
 
   def finish(): Unit =
-    plan.fileOrigins.foreach: (source, origin) =>
+    plan.files.foreach: (source, entry) =>
       if !matchedFiles.contains(source) then
-        throw IllegalArgumentException(s"archive member not found: $origin")
+        throw IllegalArgumentException(s"archive member not found: ${entry.origin}")
     plan.directoryPrefixes.foreach: prefix =>
       if !matchedDirectories.contains(prefix.prefix) then
         throw IllegalArgumentException(s"archive directory not found: ${prefix.origin}")

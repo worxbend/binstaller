@@ -1,6 +1,7 @@
 package binstaller.core
 
 import binstaller.config.Sha256Digest
+import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Path
 
@@ -22,18 +23,31 @@ private[core] object InstalledToolProbe:
       tool: ResolvedTool,
       root: Path,
       fileSystem: InstallFileSystem
-  ): Either[ToolInstallError, Unit] = tool.executables.iterator
-    .map: executable =>
-      SafePaths
-        .resolveInside(root, executable.path)
-        .left.map(message => ToolInstallError.StagingFailed(tool.name, message))
-        .flatMap: path =>
-          if !hasSymlinkSegment(root, path, fileSystem) && fileSystem.isRegularFile(path) then
-            Right(())
-          else Left(ToolInstallError.MissingExecutable(tool.name, executable.path))
-    .collectFirst:
-      case Left(error) => error
-    .toLeft(())
+  ): Either[ToolInstallError, Unit] =
+    val normalizedRoot = root.toAbsolutePath.normalize()
+    if fileSystem.isSymbolicLink(normalizedRoot) then
+      Left(ToolInstallError.StagingFailed(
+        tool.name,
+        "install directory must not be a symbolic link"
+      ))
+    else
+      tool.executables.iterator
+        .map: executable =>
+          SafePaths
+            .resolveInside(normalizedRoot, executable.path)
+            .left.map(message => ToolInstallError.StagingFailed(tool.name, message))
+            .flatMap: path =>
+              if !SafePaths.hasSymlinkSegmentWith(
+                  normalizedRoot,
+                  path,
+                  fileSystem.isSymbolicLink
+                ) &&
+                fileSystem.isRegularFile(path)
+              then Right(())
+              else Left(ToolInstallError.MissingExecutable(tool.name, executable.path))
+        .collectFirst:
+          case Left(error) => error
+        .toLeft(())
 
   /** Whether every declared executable exists as a regular file under `tool.installDir`. */
   def executablesPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
@@ -55,7 +69,7 @@ private[core] object InstalledToolProbe:
     fileSystem.readInstalledMetadata(installDir).exists: installed =>
       preDownloadVersionMatches(tool, installed) &&
         configuredChecksumMatches(tool, installed) &&
-        executablesCoveredByMetadata(tool, installed) &&
+        declaredFilesCoveredByMetadata(tool, installed) &&
         fileSystem.verifyInstalledChecksums(installDir, installed) &&
         artifactsAndLinksPresent(tool, fileSystem)
 
@@ -74,57 +88,40 @@ private[core] object InstalledToolProbe:
     fileSystem.readInstalledMetadata(installDir).exists: installed =>
       installed.version == ResolvedVersion.render(tool.version) &&
         installed.artifactSha256 == artifactSha256 &&
-        executablesCoveredByMetadata(tool, installed) &&
+        declaredFilesCoveredByMetadata(tool, installed) &&
         fileSystem.verifyInstalledChecksums(installDir, installed) &&
         artifactsAndLinksPresent(tool, fileSystem)
 
   /**
    * Whether on-disk metadata agrees with `tool` when any metadata file is present.
    *
-   * Returns `true` when neither metadata file exists so legacy installs without metadata keep
-   * existing state-resume behavior. When either file (or a symlink at its path) is present, both
-   * files must be valid, match the planned version and any configured checksum, and pass full file
-   * checksum verification.
+   * Returns `true` when neither metadata file exists under a non-symlink `installDir` so legacy
+   * installs without metadata keep existing state-resume behavior. When either file (or a symlink
+   * at its path) is present, both files must be valid, match the planned version and any configured
+   * checksum, and pass full file checksum verification.
    */
   def metadataConsistentIfPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
-    val installDir = Path.of(tool.installDir)
-    if !fileSystem.hasInstalledMetadata(installDir) then true
+    val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
+    if fileSystem.isSymbolicLink(installDir) then false
+    else if !fileSystem.hasInstalledMetadata(installDir) then true
     else
       fileSystem.readInstalledMetadata(installDir).exists: installed =>
         installed.version == ResolvedVersion.render(tool.version) &&
           configuredChecksumMatches(tool, installed) &&
-          executablesCoveredByMetadata(tool, installed) &&
+          declaredFilesCoveredByMetadata(tool, installed) &&
           fileSystem.verifyInstalledChecksums(installDir, installed)
 
-  private def executablesCoveredByMetadata(
+  private def declaredFilesCoveredByMetadata(
       tool: ResolvedTool,
       installed: InstalledMetadata
   ): Boolean =
     val covered = installed.fileChecksums.flatMap: entry =>
       InstalledMetadata.normalizeRelativePathString(entry.relativePath)
     .toSet
-    tool.executables.forall: executable =>
-      InstalledMetadata.normalizeRelativePathString(executable.path).exists(covered.contains)
-
-  private def hasSymlinkSegment(
-      root: Path,
-      resolved: Path,
-      fileSystem: InstallFileSystem
-  ): Boolean =
-    val normalizedRoot     = root.toAbsolutePath.normalize()
-    val normalizedResolved = resolved.toAbsolutePath.normalize()
-    if !normalizedResolved.startsWith(normalizedRoot) then true
-    else
-      val relative = normalizedRoot.relativize(normalizedResolved)
-      var current  = normalizedRoot
-      val segments = relative.iterator()
-      var found    = false
-      while segments.hasNext && !found do
-        val segment = segments.next()
-        if segment.toString.nonEmpty then
-          current = current.resolve(segment)
-          if fileSystem.symlinkTarget(current).isDefined then found = true
-      found
+    val declaredPaths = tool.executables.map(_.path) ++
+      tool.download.archive.toVector.flatMap(_.files).map(_.to)
+    declaredPaths.forall: path =>
+      InstalledMetadata.normalizeRelativePathString(path).exists(covered.contains)
 
   private def preDownloadVersionMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.version match
@@ -149,9 +146,16 @@ private[core] object InstalledToolProbe:
       for
         path   <- SymlinkPaths.linkPath(installRoot, symlink.path, symlink.privilege)
         target <- SymlinkPaths.target(installRoot, symlink.target)
+        _      <- SymlinkPaths.distinctEnds(path, target)
       yield path -> target
     expectedEnds.exists: (path, expected) =>
-      fileSystem.symlinkTarget(path).exists: actualRaw =>
+      val safeParent = symlink.privilege match
+        case SymlinkPrivilege.Sudo => true
+        case SymlinkPrivilege.User =>
+          val parent = Option(path.getParent).getOrElse(installRoot)
+          !fileSystem.isSymbolicLink(installRoot) &&
+          !SafePaths.hasSymlinkSegmentWith(installRoot, parent, fileSystem.isSymbolicLink)
+      safeParent && fileSystem.symlinkTarget(path).exists: actualRaw =>
         val actual =
           if actualRaw.isAbsolute then actualRaw.normalize()
           else Option(path.getParent).getOrElse(installRoot).resolve(actualRaw).normalize()

@@ -6,6 +6,9 @@ import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileSystemException
 import java.nio.file.NoSuchFileException
+import java.util.Collections
+import java.util.IdentityHashMap
+import scala.annotation.tailrec
 
 /**
  * Renders a throwable as a user-facing message that is never the literal "null".
@@ -22,17 +25,28 @@ import java.nio.file.NoSuchFileException
 private[binstaller] object Diagnostics:
 
   /**
-   * Message text for `error`, falling back to the deepest cause's message and finally to its class
-   * name.
+   * Message text for `error`, falling back to the deepest non-cyclic cause's non-blank message and
+   * finally to its class name.
    *
-   * A present message is returned unchanged, with one exception: a `java.nio.file` failure whose
-   * message is only a path gains its reason, as in `/opt/apps/.tool.stage-1: permission denied`.
+   * A present non-blank message is returned unchanged, with one exception: a `java.nio.file`
+   * failure whose message is only a path gains its reason, as in
+   * `/opt/apps/.tool.stage-1: permission denied`.
    */
-  def describe(error: Throwable): String = Option(error.getMessage) match
-    case Some(message) => unstatedFileReason(error).fold(message)(reason => s"$message: $reason")
-    case None          => error.getCause match
-        case null  => error.getClass.getName
-        case cause => describe(cause)
+  def describe(error: Throwable): String =
+    val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
+
+    @tailrec
+    def loop(current: Throwable): String =
+      val _ = seen.add(current)
+      Option(current.getMessage).filter(_.trim.nonEmpty) match
+        case Some(message) =>
+          unstatedFileReason(current).fold(message)(reason => s"$message: $reason")
+        case None =>
+          val cause = current.getCause
+          if cause != null && !seen.contains(cause) then loop(cause)
+          else current.getClass.getName
+
+    loop(error)
 
   /**
    * Message for a failed file read whose caller already names the path: the reason alone, where

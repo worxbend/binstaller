@@ -2,6 +2,8 @@ package binstaller.config
 
 import binstaller.config.YamlDecode.*
 
+import scala.collection.immutable.VectorMap
+
 private[config] object ManifestDecoder:
 
   def decode(value: YamlValue): DecodeResult[BinaryDistributionProfile] =
@@ -105,7 +107,7 @@ private[config] object ManifestDecoder:
       : DecodeResult[Map[String, VersionSource]] = DecodeResult.accumulateFrom(input): (map, acc) =>
     val entries = map.toVector.map:
       case (name, source) => name -> acc(decodeVersionSource(source, s"spec.versions.$name"))
-    entries.toMap
+    VectorMap.from(entries)
 
   private def decodeVersionSource(value: YamlValue, path: String): DecodeResult[VersionSource] =
     value match

@@ -392,7 +392,7 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       val client = JdkBinaryMetadataClient(
         StaticHttpClient(response),
         hostGuard = _ => Right(()),
-        bodyTimeout = Duration.ofMillis(50)
+        limits = BinaryDownloadLimits.default.copy(bodyTimeout = Duration.ofMillis(50))
       )
 
       val startedAt = System.nanoTime()
@@ -743,6 +743,225 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
           assert(!readCalled.get())
           assert(textBody.isClosed)
         case Right(value) => abort(s"expected text size rejection, got $value")
+
+    test(
+      "BinaryDownloadLimits.validated and HTTP body timeout edge cases never throw unchecked exceptions"
+    ):
+      assert(BinaryDownloadLimits.validated(0L, Duration.ofSeconds(1)).isLeft)
+      assert(BinaryDownloadLimits.validated(10L, null).isLeft)
+      assert(BinaryDownloadLimits.validated(10L, Duration.ZERO).isLeft)
+      assert(BinaryDownloadLimits.validated(10L, Duration.ofSeconds(-1)).isLeft)
+      assert(BinaryDownloadLimits.validated(10L, Duration.ofSeconds(Long.MaxValue)).isLeft)
+      assert(BinaryDownloadLimits.validated(10L, Duration.ofSeconds(1)).isRight)
+
+      // Null bodyTimeout returns typed Left without NPE and closes body.
+      val nullBody   = CloseTrackingInputStream("ok".getBytes(StandardCharsets.UTF_8))
+      val nullClient = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream]("https://example.invalid/a", 200, nullBody)),
+        limits = BinaryDownloadLimits(1024L, null),
+        hostGuard = _ => Right(())
+      )
+      assert(nullClient.downloadArtifactWithProvenance("https://example.invalid/a").isLeft)
+      assert(nullBody.isClosed)
+
+      // Zero and negative timeouts fail fast, close body, and allocate zero temp files.
+      Vector(Duration.ZERO, Duration.ofMillis(-10)).foreach: badTimeout =>
+        var created = 0
+        val files   = DownloadArtifactFiles(
+          tempDirectory("core-http-nonpos-timeout"),
+          _ => created += 1,
+          () => Instant.now()
+        )
+        val body   = CloseTrackingInputStream("ok".getBytes(StandardCharsets.UTF_8))
+        val client = JdkBinaryDownloadClient(
+          StaticHttpClient(FakeHttpResponse[InputStream]("https://example.invalid/a", 200, body)),
+          limits = BinaryDownloadLimits(1024L, badTimeout),
+          hostGuard = _ => Right(()),
+          artifactFiles = files
+        )
+        assert(client.downloadArtifactWithProvenance(
+          "https://example.invalid/a"
+        ).left.exists(_.message.contains("timed out")))
+        assert(body.isClosed)
+        assert(created == 0)
+
+      // Overflowing Duration (>292 years) clamps cleanly without ArithmeticException.
+      val hugeClient = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/a",
+          200,
+          ByteArrayInputStream("ok".getBytes(StandardCharsets.UTF_8))
+        )),
+        limits = BinaryDownloadLimits(1024L, Duration.ofSeconds(Long.MaxValue)),
+        hostGuard = _ => Right(())
+      )
+      val hugeRes = hugeClient.downloadArtifactWithProvenance("https://example.invalid/a")
+      assert(hugeRes.isRight)
+      hugeRes.foreach(_.discard())
+
+    test(
+      "RuntimeHttpBody.readWithDeadline unblocks non-interruptible InputStream on timeout and cancellation"
+    ):
+      class NonInterruptibleBlockingStream extends InputStream:
+        private val closed       = CountDownLatch(1)
+        private val reading      = CountDownLatch(1)
+        def awaitRead(): Boolean = reading.await(2, TimeUnit.SECONDS)
+        def isClosed: Boolean    = closed.getCount == 0L
+        override def read(): Int =
+          reading.countDown()
+          while closed.getCount > 0L do
+            try closed.await()
+            catch case _: InterruptedException => ()
+          throw new java.io.IOException("stream closed")
+        override def close(): Unit = closed.countDown()
+
+      // 1) Timeout closes stream and returns Left promptly.
+      val timeoutStream = NonInterruptibleBlockingStream()
+      val t0            = System.nanoTime()
+      val timeoutRes    = RuntimeHttpBody.readWithDeadline(
+        timeoutStream,
+        Duration.ofMillis(50),
+        "timed-out"
+      ): input =>
+        val _ = input.read()
+        Right("unexpected")
+      assert(timeoutRes == Left("timed-out"))
+      assert(timeoutStream.isClosed)
+      assert(System.nanoTime() - t0 < Duration.ofSeconds(2).toNanos)
+
+      // 2) Parent cancellation closes stream and returns promptly.
+      val cancelStream = NonInterruptibleBlockingStream()
+      val t1           = System.nanoTime()
+      val cancelled    = unsupervised:
+        val running = forkCancellable:
+          RuntimeHttpBody.readWithDeadline(
+            cancelStream,
+            Duration.ofSeconds(30),
+            "timed-out"
+          ): input =>
+            val _ = input.read()
+            Right("unexpected")
+        assert(cancelStream.awaitRead())
+        running.cancel()
+      assert(cancelled.left.exists(_.isInstanceOf[InterruptedException]))
+      assert(cancelStream.isClosed)
+      assert(System.nanoTime() - t1 < Duration.ofSeconds(2).toNanos)
+
+    test("BinaryDownloadProgress.Finished is not emitted when body.close() throws"):
+      val artifacts        = ScopedArtifacts("core-http-close-no-finished")
+      val failingCloseBody = new ByteArrayInputStream("payload".getBytes(StandardCharsets.UTF_8)):
+        override def close(): Unit = throw new java.io.IOException("truncated stream")
+      val observed = scala.collection.mutable.ArrayBuffer.empty[BinaryDownloadProgress]
+      val observer: BinaryDownloadProgressObserver = event => observed.append(event)
+      val client                                   = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/alpha",
+          200,
+          failingCloseBody
+        )),
+        limits = BinaryDownloadLimits(1024L, Duration.ofSeconds(5)),
+        hostGuard = _ => Right(()),
+        artifactFiles = artifacts.files
+      )
+      val res = client.downloadArtifactWithProvenance("https://example.invalid/alpha", observer)
+      assert(res.left.exists(_.message.contains("truncated stream")))
+      assert(artifacts.allDiscarded)
+      assert(!observed.exists(_.isInstanceOf[BinaryDownloadProgress.Finished]))
+
+    test("RuntimeHttpClient preserves redirect UrlProvenance on post-redirect failures"):
+      val hop1Url          = "https://example.invalid/start"
+      val hop2Url          = "https://cdn.example.invalid/asset"
+      val redirectResponse = FakeHttpResponse[InputStream](
+        hop1Url,
+        302,
+        ByteArrayInputStream(Array.emptyByteArray),
+        Map("Location" -> Vector(hop2Url))
+      )
+
+      // 1) Hop-2 hostGuard rejection preserves redirect provenance.
+      val hostBlockedClient = JdkBinaryDownloadClient(
+        RoutingHttpClient(redirectResponse),
+        hostGuard =
+          host => if host == "cdn.example.invalid" then Left("blocked private host") else Right(())
+      )
+      val hostBlocked = hostBlockedClient.downloadArtifactWithProvenance(hop1Url)
+      assert(hostBlocked.left.exists: err =>
+        err.message.contains("blocked private host") &&
+          err.provenance.exists(p =>
+            p.initialUrl == hop1Url && p.finalUrl == hop2Url && p.redirects.size == 1
+          ))
+
+      // 2) Hop-2 unsafe redirect preserves redirect provenance.
+      val unsafeHop2 = FakeHttpResponse[InputStream](
+        hop2Url,
+        302,
+        ByteArrayInputStream(Array.emptyByteArray),
+        Map("Location" -> Vector("http://insecure.example.invalid/file"))
+      )
+      val unsafeClient = JdkBinaryDownloadClient(
+        RoutingHttpClient(redirectResponse, unsafeHop2),
+        hostGuard = _ => Right(())
+      )
+      val unsafeRes = unsafeClient.downloadArtifactWithProvenance(hop1Url)
+      assert(unsafeRes.left.exists: err =>
+        err.message.contains("unsafe redirect target") &&
+          err.provenance.exists(p => p.finalUrl == hop2Url && p.redirects.size == 1))
+
+      // 3) Hop-2 transport exception preserves redirect provenance (RoutingHttpClient throws
+      // IOException on unmapped hop2Url).
+      val transportClient = JdkBinaryDownloadClient(
+        RoutingHttpClient(redirectResponse),
+        hostGuard = _ => Right(())
+      )
+      val transportRes = transportClient.downloadArtifactWithProvenance(hop1Url)
+      assert(transportRes.left.exists: err =>
+        err.message.contains("unexpected request") &&
+          err.provenance.exists(p => p.finalUrl == hop2Url && p.redirects.size == 1))
+
+    test("JdkBinaryMetadataClient enforces custom BinaryDownloadLimits"):
+      val response = FakeHttpResponse[InputStream](
+        "https://example.invalid/alpha",
+        200,
+        ByteArrayInputStream("0123456789abcdef".getBytes(StandardCharsets.UTF_8))
+      )
+      val tight = JdkBinaryMetadataClient(
+        StaticHttpClient(response),
+        hostGuard = _ => Right(()),
+        limits = BinaryDownloadLimits(maxBytes = 8L, bodyTimeout = Duration.ofSeconds(5))
+      )
+      assert(tight.metadata(
+        "https://example.invalid/alpha"
+      ).left.exists(_.message.contains("exceeds max allowed 8 bytes")))
+
+    test(
+      "DownloadArtifactFiles.ExitDeletionRegistry serializes concurrent hook installation and propagates failures"
+    ):
+      val entered   = CountDownLatch(1)
+      val release   = CountDownLatch(1)
+      val hookCalls = java.util.concurrent.atomic.AtomicInteger(0)
+      val registry  = DownloadArtifactFiles.ExitDeletionRegistry: _ =>
+        val call = hookCalls.incrementAndGet()
+        if call == 1 then
+          entered.countDown()
+          assert(release.await(2, TimeUnit.SECONDS))
+        throw new IllegalStateException("Shutdown in progress")
+
+      val p1 = Path.of("/tmp/fake-artifact-1")
+      val p2 = Path.of("/tmp/fake-artifact-2")
+      val f1 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
+        scala.util.Try(registry.register(p1))
+      )
+      assert(entered.await(2, TimeUnit.SECONDS))
+      val f2 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
+        scala.util.Try(registry.register(p2))
+      )
+      // Second caller must wait until first hook attempt completes, never bypassing registration.
+      Thread.sleep(50L)
+      assert(!f2.isDone)
+      release.countDown()
+      assert(f1.get(2, TimeUnit.SECONDS).isFailure)
+      assert(f2.get(2, TimeUnit.SECONDS).isFailure)
+      assert(registry.registeredCount == 0)
 
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):

@@ -3,15 +3,23 @@ package binstaller.core
 /**
  * Values that must be redacted when raw runtime data reaches output surfaces.
  *
- * The constructor is private so `values` is always longest-first: when one secret is a prefix of
- * another, redacting the shorter one first would leave the tail of the longer one visible. The
- * companion [[SensitiveValueRedactions.apply]] enforces the order for every construction path.
+ * Non-case class with a private constructor so no generated `copy` method can bypass the
+ * invariants: `values` is always non-empty, deduplicated, and sorted longest-first (when one secret
+ * is a prefix of another, redacting the shorter one first would leave the tail of the longer one
+ * visible). The companion [[SensitiveValueRedactions.apply]] enforces the order for every
+ * construction path.
  */
-final case class SensitiveValueRedactions private (values: Vector[String]):
+final class SensitiveValueRedactions private (val values: Vector[String]):
 
   /** Replace every configured sensitive value with `<redacted>`. */
   def redact(value: String): String = values.foldLeft(value): (current, secret) =>
     current.replace(secret, "<redacted>")
+
+  override def equals(other: Any): Boolean = other match
+    case that: SensitiveValueRedactions => values == that.values
+    case _                              => false
+
+  override def hashCode(): Int = values.hashCode()
 
   override def toString: String = s"SensitiveValueRedactions(${values.size} redacted)"
 
@@ -23,6 +31,9 @@ object SensitiveValueRedactions:
   /** Build a redaction policy, filtering empties and sorting longest-first for overlap safety. */
   def apply(values: Vector[String]): SensitiveValueRedactions =
     new SensitiveValueRedactions(values.filter(_.nonEmpty).distinct.sortBy(value => -value.length))
+
+  /** Extractor matching [[values]] for pattern-matching compatibility. */
+  def unapply(redactions: SensitiveValueRedactions): Some[Vector[String]] = Some(redactions.values)
 
   /**
    * Derive sensitive values from environment-like variables by inspecting variable names.
@@ -88,6 +99,12 @@ object RenderSafety:
   private def scrubControls(value: String): String = value.map:
     case '\n' => '\n'
     case '\t' => ' '
-    // C0, DEL and C1: a terminal reads U+009B as a control sequence introducer, same as ESC [.
-    case ch if Character.isISOControl(ch) => '?'
-    case ch                               => ch
+    // C0, DEL, C1 (a terminal reads U+009B as CSI, same as ESC [), Unicode bidi overrides/isolates
+    // (CWE-1007 Trojan Source spoofing), and Unicode line/paragraph separators (U+2028/U+2029).
+    case ch if Character.isISOControl(ch) || isUnsafeFormatControl(ch) => '?'
+    case ch                                                            => ch
+
+  private def isUnsafeFormatControl(ch: Char): Boolean = ch == '\u061c' ||
+    (ch >= '\u200e' && ch <= '\u200f') ||
+    (ch >= '\u2028' && ch <= '\u202e') ||
+    (ch >= '\u2066' && ch <= '\u2069')

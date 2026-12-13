@@ -484,6 +484,8 @@ private[core] final class RecordingInstallFileSystem(
     (stagedDirs.asScala.exists(normalized.startsWith) &&
       Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS))
 
+  override def isSymbolicLink(path: Path): Boolean = false
+
   override def symlinkTarget(path: Path): Option[Path] = None
 
   override def createLocalSymlink(

@@ -37,8 +37,8 @@ private[core] object LockFileBuilder:
             LockFileTool(
               name = tool.name,
               resolvedVersion = resolvedVersion,
-              versionProvenance = versionProvenance,
-              downloadProvenance = metadata.provenance,
+              versionProvenance = versionProvenance.map(_.withoutRedirectQueries),
+              downloadProvenance = metadata.provenance.withoutRedirectQueries,
               sizeBytes = metadata.sizeBytes,
               checksum = Some(checksum),
               dynamicSource = dynamicSource

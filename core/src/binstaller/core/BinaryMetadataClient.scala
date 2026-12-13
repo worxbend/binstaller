@@ -5,7 +5,6 @@ import binstaller.config.Sha256Digest
 
 import java.io.InputStream
 import java.net.http.HttpClient
-import java.time.Duration
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -46,20 +45,30 @@ object BinaryMetadataClient:
    * Prefer [[useJdk]] or [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup
    * matters.
    */
-  def jdk: BinaryMetadataClient = JdkBinaryMetadataClient(RuntimeHttpClient.create())
+  def jdk: BinaryMetadataClient = jdk(BinaryDownloadLimits.default)
+
+  /** JDK HTTP metadata client configured with explicit body size and timeout limits. */
+  def jdk(limits: BinaryDownloadLimits): BinaryMetadataClient =
+    JdkBinaryMetadataClient(RuntimeHttpClient.create(), limits = limits)
 
   /** Use a JDK metadata client backed by an owned `HttpClient` closed after `use`. */
-  def useJdk[A](use: BinaryMetadataClient => A): A = Using.resource(RuntimeHttpClient.create()):
-    httpClient =>
-      use(JdkBinaryMetadataClient(httpClient))
+  def useJdk[A](use: BinaryMetadataClient => A): A = useJdk(BinaryDownloadLimits.default)(use)
+
+  /** Use a JDK metadata client with explicit limits and deterministic `HttpClient` close. */
+  def useJdk[A](limits: BinaryDownloadLimits)(use: BinaryMetadataClient => A): A =
+    Using.resource(RuntimeHttpClient.create()): httpClient =>
+      use(JdkBinaryMetadataClient(httpClient, limits = limits))
+
+  // Lazy per-call managed client used as the default for BinaryInstallerService.resolving so
+  // callers who do not run `lock` or `--locked` never allocate or leak an HttpClient.
+  private[core] val lazyScopedJdk: BinaryMetadataClient = url =>
+    useJdk(_.metadata(url))
 
 private[core] final class JdkBinaryMetadataClient(
     client: HttpClient,
     hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
-    bodyTimeout: Duration = BinaryDownloadLimits.default.bodyTimeout
+    limits: BinaryDownloadLimits = BinaryDownloadLimits.default
 ) extends BinaryMetadataClient:
-
-  private val maxBytes = BinaryDownloadLimits.default.maxBytes
 
   def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
     RuntimeHttpClient.withSuccessfulStream(
@@ -68,32 +77,36 @@ private[core] final class JdkBinaryMetadataClient(
       hostGuard,
       (message, provenance) => BinaryMetadataError(url, message, provenance)
     ): result =>
-      RuntimeHttpBody.contentLength(result.response) match
-        case Some(length) if length > maxBytes =>
+      BinaryDownloadLimits.invalidLimitsMessage(limits) match
+        case Some(message) =>
           RuntimeHttpBody.closeAfterFailure(result.response.body())
-          Left(BinaryMetadataError(
-            url,
-            BinaryDownloadLimits.maxSizeMessage(length, maxBytes),
-            Some(result.provenance)
-          ))
-        case _ => Try(RuntimeHttpBody.readWithDeadline(
-            result.response.body(),
-            bodyTimeout,
-            BinaryMetadataError(
-              url,
-              s"metadata response body timed out after ${bodyTimeout.toSeconds}s",
-              Some(result.provenance)
-            )
-          )(inspectBody(url, _, result.provenance))).toEither.left.map(error =>
-            BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
-          ).flatten
+          Left(BinaryMetadataError(url, message, Some(result.provenance)))
+        case None => RuntimeHttpBody.contentLength(result.response) match
+            case Some(length) if length > limits.maxBytes =>
+              RuntimeHttpBody.closeAfterFailure(result.response.body())
+              Left(BinaryMetadataError(
+                url,
+                BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes),
+                Some(result.provenance)
+              ))
+            case _ => Try(RuntimeHttpBody.readWithDeadline(
+                result.response.body(),
+                limits.bodyTimeout,
+                BinaryMetadataError(
+                  url,
+                  s"metadata response body timed out after ${limits.bodyTimeout.toSeconds}s",
+                  Some(result.provenance)
+                )
+              )(inspectBody(url, _, result.provenance))).toEither.left.map(error =>
+                BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
+              ).flatten
 
   private def inspectBody(
       url: String,
       input: InputStream,
       provenance: UrlProvenance
   ): Either[BinaryMetadataError, BinaryMetadata] = Try:
-    Sha256.digestStream(input, maxBytes)
+    Sha256.digestStream(input, limits.maxBytes)
   match
     case Failure(error) =>
       Left(BinaryMetadataError(url, Diagnostics.describe(error), Some(provenance)))

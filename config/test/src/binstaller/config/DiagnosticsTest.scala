@@ -41,3 +41,16 @@ object DiagnosticsTest extends TestSuite:
 
       assert(Diagnostics.describeReadFailure(NoSuchFileException(profile)) == "no such file")
       assert(Diagnostics.describeReadFailure(AccessDeniedException(profile)) == "permission denied")
+
+    test("blank messages fall back to cause or class name and cyclic causes terminate"):
+      val withCause = new RuntimeException("   ", new IllegalStateException("root detail"))
+      assert(Diagnostics.describe(withCause) == "root detail")
+
+      val blankOnly = new IllegalArgumentException("")
+      assert(Diagnostics.describe(blankOnly) == classOf[IllegalArgumentException].getName)
+
+      val cycleA = new RuntimeException(null: String)
+      val cycleB = new IllegalStateException("  ")
+      val _      = cycleA.initCause(cycleB)
+      val _      = cycleB.initCause(cycleA)
+      assert(Diagnostics.describe(cycleA) == classOf[IllegalStateException].getName)

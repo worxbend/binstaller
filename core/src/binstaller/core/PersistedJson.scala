@@ -14,6 +14,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.UUID
 import scala.annotation.tailrec
 import scala.util.Failure
@@ -111,7 +113,14 @@ private[core] object PersistedJson:
         Some(location.filter(_ != reason).fold(reason)(at => s"$reason at $at"))
       case _ => None
 
-    @tailrec
-    private def rootCause(error: Throwable): Throwable = Option(error.getCause) match
-      case Some(cause) if cause ne error => rootCause(cause)
-      case _                             => error
+    private def rootCause(error: Throwable): Throwable =
+      val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
+
+      @tailrec
+      def loop(current: Throwable): Throwable =
+        val _     = seen.add(current)
+        val cause = current.getCause
+        if cause != null && !seen.contains(cause) then loop(cause)
+        else current
+
+      loop(error)

@@ -249,7 +249,8 @@ final class DirectBinaryInstaller(
         tool,
         stagedInstall,
         download,
-        context.eventContext
+        context.eventContext,
+        context.redactions
       )
       val transition =
         ApplyEventAdapter.transitionForOutcome(tool, previousVersion, outcome, context.redactions)

@@ -866,3 +866,140 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(corruptSum.skippedTools == 0)
       assert(downloads.downloadCount == 4)
       assert(InstalledMetadata.read(installDir).isDefined)
+
+    test(
+      "SafePaths memoized hasSymlinkSegment never walks above normalizedRoot when resolved == root"
+    ):
+      val tempRoot = tempDirectory("safe-paths-root-eq")
+      val realDir  = Files.createDirectory(tempRoot.resolve("real"))
+      val linkDir  = Files.createSymbolicLink(tempRoot.resolve("link-parent"), realDir)
+      val root  = Files.createDirectory(linkDir.resolve("install-root")).toAbsolutePath.normalize()
+      val cache = scala.collection.mutable.HashSet.empty[Path]
+      assert(!SafePaths.hasSymlinkSegment(root, root))
+      assert(!SafePaths.hasSymlinkSegment(root, root, cache))
+      assert(cache.isEmpty)
+
+    test(
+      "InstalledToolProbe rejects symlinked installDir, unreadable symlinks, and symlinked local-symlink parents"
+    ):
+      val tempRoot = tempDirectory("probe-symlinks")
+      val realDir  = Files.createDirectory(tempRoot.resolve("real-target"))
+      val realBin  = realDir.resolve("bin/alpha")
+      Files.createDirectories(realBin.getParent)
+      Files.writeString(realBin, "bin")
+
+      // 1) Symlinked installDir is rejected by verifyExecutablesUnder and metadataConsistentIfPresent.
+      val symlinkInstallDir = Files.createSymbolicLink(tempRoot.resolve("apps-alpha"), realDir)
+      val toolAtSymlink     = directTool(symlinkInstallDir)
+      assert(InstalledToolProbe.verifyExecutablesUnder(
+        toolAtSymlink,
+        symlinkInstallDir,
+        InstallFileSystem.nio
+      ).isLeft)
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(toolAtSymlink, InstallFileSystem.nio))
+
+      // 2) Unreadable symlink segment (isSymbolicLink == true, symlinkTarget == None) fails closed.
+      val dirWithLink = Files.createDirectory(tempRoot.resolve("unreadable-link"))
+      val binDir      = Files.createDirectory(dirWithLink.resolve("bin"))
+      Files.writeString(binDir.resolve("alpha"), "bin")
+      val unreadableFs = new NioInstallFileSystemImpl(_ => ()):
+        override def isSymbolicLink(path: Path): Boolean = path.toAbsolutePath.normalize() ==
+          binDir.toAbsolutePath.normalize()
+        override def symlinkTarget(path: Path): Option[Path] = None
+      assert(InstalledToolProbe.verifyExecutablesUnder(
+        directTool(dirWithLink),
+        dirWithLink,
+        unreadableFs
+      ).isLeft)
+
+      // 3) Symlinked parent for a local symlink fails symlinksMatch even when target matches.
+      val localRoot = Files.createDirectory(tempRoot.resolve("local-root"))
+      val realSub   = Files.createDirectory(localRoot.resolve("real-sub"))
+      Files.writeString(realSub.resolve("alpha"), "bin")
+      val symSub = Files.createSymbolicLink(localRoot.resolve("sym-sub"), realSub)
+      Files.createSymbolicLink(
+        realSub.resolve("alias"),
+        realSub.resolve("alpha").toAbsolutePath.normalize()
+      )
+      val symTool = directTool(
+        localRoot,
+        symlinks = Vector(ResolvedSymlink(
+          "sym-sub/alias",
+          "real-sub/alpha",
+          binstaller.config.SymlinkPrivilege.User
+        ))
+      )
+      assert(!InstalledToolProbe.symlinksMatch(symTool, InstallFileSystem.nio))
+      assert(symSub.toAbsolutePath.normalize().startsWith(localRoot.toAbsolutePath.normalize()))
+
+    test("InstalledToolProbe checks declared archive.extract.files for metadata coverage"):
+      val tempRoot   = tempDirectory("probe-archive-files")
+      val installDir = Files.createDirectory(tempRoot.resolve("apps-archive"))
+      val binFile    = installDir.resolve("bin/alpha")
+      Files.createDirectories(binFile.getParent)
+      Files.writeString(binFile, "bin")
+      val artifactSha = Sha256Digest.trusted("a" * 64)
+      val written     = InstalledMetadata.writeToStagingDir(installDir, "1.0.0", artifactSha)
+      assert(written.isRight)
+      val archive = ResolvedArchive(
+        binstaller.config.ArchiveSpec(
+          binstaller.config.ArchiveType.Zip,
+          binstaller.config.ArchiveExtract(
+            Vector(
+              binstaller.config.ExtractMapping("pkg/alpha", "bin/alpha"),
+              binstaller.config.ExtractMapping("pkg/extra.conf", "share/extra.conf")
+            ),
+            Vector.empty
+          )
+        ),
+        Vector(
+          ResolvedExtractMapping("pkg/alpha", "bin/alpha"),
+          ResolvedExtractMapping("pkg/extra.conf", "share/extra.conf")
+        ),
+        Vector.empty
+      )
+      val tool = directTool(installDir).copy(
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload(
+          "https://example.invalid/alpha.zip",
+          "alpha.zip",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          Some(archive)
+        )
+      )
+      // share/extra.conf is declared in archive.extract.files but missing from metadata -> must not skip.
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.isPostDownloadUpToDate(tool, artifactSha, InstallFileSystem.nio))
+
+    test(
+      "StagedReplacement isolates throwing onWarning, skips symlink mtime, and normalizes local symlink path"
+    ):
+      val tempRoot = tempDirectory("fs-hardening")
+      val appsDir  = Files.createDirectory(tempRoot.resolve("apps"))
+      val external = Files.createDirectory(tempRoot.resolve("external-target"))
+      val oldMtime =
+        java.nio.file.attribute.FileTime.from(java.time.Instant.parse("2020-01-01T00:00:00Z"))
+      Files.setLastModifiedTime(external, oldMtime)
+      val installDir = Files.createSymbolicLink(appsDir.resolve("alpha"), external)
+      val stagingDir = Files.createDirectory(appsDir.resolve(".alpha.stage-1"))
+      Files.createDirectories(stagingDir.resolve("bin"))
+      Files.writeString(stagingDir.resolve("bin/alpha"), "new")
+
+      val throwingFs =
+        NioInstallFileSystemImpl(_ => throw new IllegalStateException("warning sink broke"))
+      assert(throwingFs.replaceInstall(StagedInstall(stagingDir, installDir)) == Right(()))
+      // resetAge must not follow the moved backup symlink to touch external's mtime.
+      assert(Files.getLastModifiedTime(external) == oldMtime)
+
+      // createLocalSymlink normalizes path and rejects escaping paths.
+      val escape = throwingFs.createLocalSymlink(
+        installDir,
+        installDir.resolve("bin/../../outside-link"),
+        installDir.resolve("bin/alpha")
+      )
+      assert(escape.isLeft)
+      assert(!Files.exists(appsDir.resolve("outside-link"), LinkOption.NOFOLLOW_LINKS))

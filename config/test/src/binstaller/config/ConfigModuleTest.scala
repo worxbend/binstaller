@@ -836,6 +836,67 @@ object ConfigModuleTest extends TestSuite:
         assert(Sha256Digest.fromString(upper).map(_.value) == Right("abcdef0123456789" * 4))
       finally java.util.Locale.setDefault(previous)
 
+    test("YAML maps with 5+ entries preserve document order for values and validation errors"):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: ordered-maps
+                   |  labels:
+                   |    z-key: 1
+                   |    a-key: 2
+                   |    m-key: 3
+                   |    b-key: 4
+                   |    q-key: 5
+                   |    c-key: 6
+                   |spec:
+                   |  policy:
+                   |    appsDir: "${HOME}/.apps"
+                   |  vars:
+                   |    v-z: "1"
+                   |    v-a: "2"
+                   |    v-m: "3"
+                   |    v-b: "4"
+                   |    v-q: "5"
+                   |    v-c: "6"
+                   |  versions:
+                   |    z-ver: 1
+                   |    a-ver: 2
+                   |    m-ver: 3
+                   |    b-ver: 4
+                   |    q-ver: 5
+                   |    c-ver: 6
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: z-ver
+                   |        installDir: "${appsDir}/alpha"
+                   |        download:
+                   |          url: https://example.invalid/alpha
+                   |          filename: alpha
+                   |        executables:
+                   |          - path: bin/alpha
+                   |""".stripMargin
+      val errors      = validationErrors(yaml)
+      val labelPaths  = errors.map(_.path).filter(_.startsWith("metadata.labels."))
+      val versionPath = errors.map(_.path).filter(_.startsWith("spec.versions."))
+      assert(labelPaths == Vector(
+        "metadata.labels.z-key",
+        "metadata.labels.a-key",
+        "metadata.labels.m-key",
+        "metadata.labels.b-key",
+        "metadata.labels.q-key",
+        "metadata.labels.c-key"
+      ))
+      assert(versionPath == Vector(
+        "spec.versions.z-ver",
+        "spec.versions.a-ver",
+        "spec.versions.m-ver",
+        "spec.versions.b-ver",
+        "spec.versions.q-ver",
+        "spec.versions.c-ver"
+      ))
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

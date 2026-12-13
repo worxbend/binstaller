@@ -91,7 +91,7 @@ object LockFileChecksum:
     checksum.source match
       case ResolvedChecksumSource.Configured => LockedChecksumSource.Configured
       case ResolvedChecksumSource.Discovered(url, file, provenance) =>
-        LockedChecksumSource.Discovered(url, file, provenance)
+        LockedChecksumSource.Discovered(url, file, provenance.withoutRedirectQueries)
       // A lock-pinned digest stands in for a manifest that declares none, which is the case
       // `lock` records as inspected.
       case ResolvedChecksumSource.Locked(_) => LockedChecksumSource.Inspected

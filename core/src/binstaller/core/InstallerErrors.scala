@@ -179,7 +179,8 @@ object ToolInstallError:
         ),
         redactions
       )
-    case ToolInstallError.SudoSymlinkNotAllowed(toolName) => renderSudoSymlinkNotAllowed(toolName)
+    case ToolInstallError.SudoSymlinkNotAllowed(_) =>
+      RenderSafety.display(sudoSymlinkNotAllowedReason, redactions)
     case ToolInstallError.SudoCredentialCanceled(toolName, path, target) => detailBlock(
         s"sudo credentials canceled for $path -> $target",
         Vector(
@@ -206,9 +207,12 @@ object ToolInstallError:
         redactions
       )
 
+  private val sudoSymlinkNotAllowedReason: String =
+    "sudo symlinks are not allowed by policy.allowSudoSymlinks"
+
   /** The one spelling of the sudo-symlink policy refusal, shared with [[ApplyPreflightError]]. */
   private[core] def renderSudoSymlinkNotAllowed(toolName: ToolName): String =
-    s"failed $toolName: sudo symlinks are not allowed by policy.allowSudoSymlinks"
+    RenderSafety.display(s"failed $toolName: $sudoSymlinkNotAllowedReason")
 
   private def detailBlock(
       summary: String,

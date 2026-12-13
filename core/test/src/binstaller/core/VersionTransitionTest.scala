@@ -653,3 +653,16 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
         VersionTransition.render(expectedDyn.head) ==
           "beta: dynamic latest-url -> dynamic latest-url (reinstalled)"
       )
+
+    test("VersionTransition.render scrubs ANSI escape sequences and embedded newlines"):
+      val dirty = VersionTransition(
+        toolName("alpha"),
+        Some("1.0\u001b[31m\nfake"),
+        "2.0\u202e\tline2",
+        VersionTransitionOutcome.Updated
+      )
+      val rendered = VersionTransition.render(dirty)
+      assert(!rendered.contains("\u001b"))
+      assert(!rendered.contains("\n"))
+      assert(!rendered.contains("\u202e"))
+      assert(rendered == "alpha: 1.0?[31m fake -> 2.0? line2 (updated)")

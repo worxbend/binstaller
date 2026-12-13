@@ -15,6 +15,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import scala.collection.immutable.VectorMap
 import scala.jdk.CollectionConverters.*
 import scala.jdk.OptionConverters.*
 import scala.util.Try
@@ -151,29 +152,33 @@ private[config] object ConfigLoader:
         Left(s"YAML aliases expand the document past the supported $maxYamlNodes nodes")
       else
         value match
-          case map: java.util.Map[?, ?] =>
-            val builder = Map.newBuilder[String, YamlValue]
-            var failure = Option.empty[String]
-            val entries = map.entrySet().iterator()
-            while entries.hasNext && failure.isEmpty do
-              val entry = entries.next()
-              entry.getKey match
-                case key: String => convert(entry.getValue, depth + 1) match
-                    case Right(convertedChild) => val _ = builder += (key -> convertedChild)
-                    case Left(message)         => failure = Some(message)
-                case key => failure = Some(s"YAML mapping keys must be strings, found: $key")
-            failure.toLeft(YamlValue.Mapping(builder.result()))
-          case list: java.util.List[?] =>
-            val builder = Vector.newBuilder[YamlValue]
-            var failure = Option.empty[String]
-            val items   = list.iterator()
-            while items.hasNext && failure.isEmpty do
-              convert(items.next(), depth + 1) match
-                case Right(convertedChild) => val _ = builder += convertedChild
-                case Left(message)         => failure = Some(message)
-            failure.toLeft(YamlValue.Sequence(builder.result()))
-          case null           => Right(YamlValue.Null)
-          case scalar: String => Right(YamlValue.Str(scalar))
-          case flag: Boolean  => Right(YamlValue.Bool(flag))
-          case num: Number    => Right(YamlValue.Num(num))
-          case other          => Right(YamlValue.Other(other))
+          case map: java.util.Map[?, ?] => convertMapping(map, depth)
+          case list: java.util.List[?]  => convertSequence(list, depth)
+          case null                     => Right(YamlValue.Null)
+          case scalar: String           => Right(YamlValue.Str(scalar))
+          case flag: Boolean            => Right(YamlValue.Bool(flag))
+          case num: Number              => Right(YamlValue.Num(num))
+          case other                    => Right(YamlValue.Other(other))
+
+    private def convertMapping(map: java.util.Map[?, ?], depth: Int): Either[String, YamlValue] =
+      val builder = VectorMap.newBuilder[String, YamlValue]
+      var failure = Option.empty[String]
+      val entries = map.entrySet().iterator()
+      while entries.hasNext && failure.isEmpty do
+        val entry = entries.next()
+        entry.getKey match
+          case key: String => convert(entry.getValue, depth + 1) match
+              case Right(convertedChild) => val _ = builder += (key -> convertedChild)
+              case Left(message)         => failure = Some(message)
+          case key => failure = Some(s"YAML mapping keys must be strings, found: $key")
+      failure.toLeft(YamlValue.Mapping(builder.result()))
+
+    private def convertSequence(list: java.util.List[?], depth: Int): Either[String, YamlValue] =
+      val builder = Vector.newBuilder[YamlValue]
+      var failure = Option.empty[String]
+      val items   = list.iterator()
+      while items.hasNext && failure.isEmpty do
+        convert(items.next(), depth + 1) match
+          case Right(convertedChild) => val _ = builder += convertedChild
+          case Left(message)         => failure = Some(message)
+      failure.toLeft(YamlValue.Sequence(builder.result()))

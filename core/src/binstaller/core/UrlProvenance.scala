@@ -20,11 +20,19 @@ final case class UrlProvenance(
    * CDNs sign redirect targets with expiring query parameters, so two fetches of one artifact never
    * agree on them. The initial URL is the one the manifest chose and stays exact.
    */
-  def withoutRedirectQueries: UrlProvenance = copy(
-    finalUrl = UrlProvenance.withoutQuery(finalUrl),
-    redirects = redirects.map: hop =>
-      hop.copy(from = UrlProvenance.withoutQuery(hop.from), to = UrlProvenance.withoutQuery(hop.to))
-  )
+  def withoutRedirectQueries: UrlProvenance =
+    if !redirected then this
+    else
+      copy(
+        finalUrl = UrlProvenance.withoutQuery(finalUrl),
+        redirects = redirects.zipWithIndex.map: (hop, index) =>
+          hop.copy(
+            from =
+              if index == 0 && hop.from == initialUrl then hop.from
+              else UrlProvenance.withoutQuery(hop.from),
+            to = UrlProvenance.withoutQuery(hop.to)
+          )
+      )
 
 /** URL provenance constructors and rendering helpers. */
 object UrlProvenance:

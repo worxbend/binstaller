@@ -49,16 +49,17 @@ private[core] object ResolvedPathValidator:
       symlink: ResolvedSymlink,
       path: String,
       installDir: String
-  ): Vector[ValidationError] =
-    val root = Path.of(installDir)
-    val ends =
-      for
-        link   <- SymlinkPaths.linkPath(root, symlink.path, symlink.privilege)
-        target <- SymlinkPaths.target(root, symlink.target)
-      yield SymlinkPaths.distinctEnds(link, target)
-    ends match
-      case Right(Left(message))       => Vector(ValidationError(path, s"symlink path $message"))
-      case Right(Right(())) | Left(_) => Vector.empty
+  ): Vector[ValidationError] = Try(Path.of(installDir)) match
+    case Failure(_)    => Vector.empty
+    case Success(root) =>
+      val ends =
+        for
+          link   <- SymlinkPaths.linkPath(root, symlink.path, symlink.privilege)
+          target <- SymlinkPaths.target(root, symlink.target)
+        yield SymlinkPaths.distinctEnds(link, target)
+      ends match
+        case Right(Left(message))       => Vector(ValidationError(path, s"symlink path $message"))
+        case Right(Right(())) | Left(_) => Vector.empty
 
   // `resolved` is by-name so the `Try` also covers an installDir the platform cannot parse.
   private def symlinkEnd(value: String, path: String, label: String)(

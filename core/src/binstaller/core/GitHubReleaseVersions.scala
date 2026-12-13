@@ -118,7 +118,7 @@ private[core] enum VersionOrder:
 private[core] object VersionOrdering:
 
   private val SemanticVersion =
-    """^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$""".r
+    """^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$""".r
 
   def compare(left: String, right: String): VersionOrder = (parse(left), parse(right)) match
     case (Some((leftNumbers, leftPre)), Some((rightNumbers, rightPre))) =>
@@ -150,10 +150,12 @@ private[core] object VersionOrdering:
     case (None, None)                    => VersionOrder.Equal
     case (None, Some(_))                 => VersionOrder.Greater
     case (Some(_), None)                 => VersionOrder.Less
-    case (Some(leftIds), Some(rightIds)) => leftIds.zipAll(rightIds, "", "").collectFirst:
-        case ("", _)                                => VersionOrder.Less
-        case (_, "")                                => VersionOrder.Greater
-        case (leftId, rightId) if leftId != rightId => compareIdentifier(leftId, rightId)
+    case (Some(leftIds), Some(rightIds)) =>
+      leftIds.map(Some(_)).zipAll(rightIds.map(Some(_)), None, None).collectFirst:
+        case (None, Some(_))                                    => VersionOrder.Less
+        case (Some(_), None)                                    => VersionOrder.Greater
+        case (Some(leftId), Some(rightId)) if leftId != rightId =>
+          compareIdentifier(leftId, rightId)
       .getOrElse(VersionOrder.Equal)
 
   private def parseNumericIdentifier(id: String): Option[BigInt] =

@@ -61,7 +61,7 @@ object BinaryInstaller:
       JdkHttpTextClient(httpClient),
       installer,
       stateStore = stateStore,
-      metadataClient = JdkBinaryMetadataClient(httpClient),
+      metadataClient = JdkBinaryMetadataClient(httpClient, limits = downloadLimits),
       lockFileStore = lockFileStore,
       resolutionOptions = resolutionOptions,
       profileSource = profileSource

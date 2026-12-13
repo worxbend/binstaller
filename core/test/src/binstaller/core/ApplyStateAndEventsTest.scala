@@ -866,3 +866,157 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(result.skippedTools == 0)
       assert(result.lines.exists(_.contains("sudo symlink")))
       assert(!observer.events.exists(_.isInstanceOf[InstallerEvent.ToolSkipped]))
+
+    test("continueOnError flushes post-download verified skip state after an earlier tool failed"):
+      val tempRoot  = tempDirectory("core-stateful-continue-flush")
+      val stateFile = "continue-flush.state.json"
+      val betaBytes = "beta-v1-bytes".getBytes(StandardCharsets.UTF_8)
+      val betaDir   = tempRoot.resolve("apps/beta")
+      Files.createDirectories(betaDir.resolve("bin"))
+      Files.write(betaDir.resolve("bin/beta"), betaBytes)
+      val betaSha = binstaller.config.Sha256Digest.trusted(sha256(betaBytes))
+      assert(InstalledMetadata.writeToStagingDir(betaDir, "dynamic latest-url", betaSha).isRight)
+
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: continue-flush
+                    |spec:
+                    |  policy:
+                    |    appsDir: "$tempRoot/apps"
+                    |    continueOnError: true
+                    |    allowDynamicLatestUrls: true
+                    |    allowMissingChecksums: true
+                    |    stateFile: "$stateFile"
+                    |  vars: {}
+                    |  versions:
+                    |    alpha: "1.0.0"
+                    |    beta:
+                    |      dynamic:
+                    |        type: latest-url
+                    |  plan:
+                    |    - name: alpha
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: alpha
+                    |        installDir: "$tempRoot/apps/alpha"
+                    |        download:
+                    |          url: https://example.invalid/alpha
+                    |          filename: alpha
+                    |        executables:
+                    |          - path: bin/alpha
+                    |    - name: beta
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: beta
+                    |        installDir: "$tempRoot/apps/beta"
+                    |        download:
+                    |          url: https://example.invalid/beta-latest
+                    |          filename: beta
+                    |        executables:
+                    |          - path: bin/beta
+                    |""".stripMargin
+      val config    = writeConfig(tempRoot, yaml)
+      val store     = ApplyStateStore.nio(tempRoot)
+      val downloads = RoutingBinaryDownloadClient(Map(
+        "https://example.invalid/alpha"       -> Left("network failure"),
+        "https://example.invalid/beta-latest" -> Right(betaBytes)
+      ))
+      val service = BinaryInstallerService.resolving(
+        FakeHttpTextClient(""),
+        DirectBinaryInstaller(downloads, InstallFileSystem.nio),
+        store,
+        RoutingBinaryMetadataClient(Map.empty),
+        LockFileStore.nio
+      )
+      val result = service.apply(applyOptions(config))
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(result.skippedTools == 1)
+
+      val saved = store.load(tempRoot.resolve(stateFile)) match
+        case Right(Some(state)) => state
+        case other              => abort(s"expected saved state, got $other")
+      val byName = saved.tools.map(t => t.name.value -> t).toMap
+      assert(byName("alpha").status == ApplyStateToolStatus.Failed)
+      assert(byName("beta").status == ApplyStateToolStatus.Completed)
+      assert(byName("beta").download.exists(_.initialUrl == "https://example.invalid/beta-latest"))
+
+    test("recordVerifiedSkip refreshes stale download URL provenance in persisted state"):
+      val tempRoot  = tempDirectory("core-stateful-refresh-url")
+      val stateFile = "refresh-url.state.json"
+      val v2Bytes   = "alpha-v2".getBytes(StandardCharsets.UTF_8)
+      val v2Sha     = binstaller.config.Sha256Digest.trusted(sha256(v2Bytes))
+      val alphaDir  = tempRoot.resolve("apps/alpha")
+      Files.createDirectories(alphaDir.resolve("bin"))
+      Files.write(alphaDir.resolve("bin/alpha"), v2Bytes)
+      assert(InstalledMetadata.writeToStagingDir(alphaDir, "2.0.0", v2Sha).isRight)
+
+      val yaml = s"""apiVersion: binstaller.io/v1alpha1
+                    |kind: BinaryDistributionProfile
+                    |metadata:
+                    |  name: refresh-url
+                    |spec:
+                    |  policy:
+                    |    appsDir: "$tempRoot/apps"
+                    |    stateFile: "$stateFile"
+                    |  vars: {}
+                    |  versions:
+                    |    alpha:
+                    |      resolver:
+                    |        type: http-text
+                    |        url: https://example.invalid/alpha.version
+                    |  plan:
+                    |    - name: alpha
+                    |      kind: binary-tool
+                    |      spec:
+                    |        versionRef: alpha
+                    |        installDir: "$tempRoot/apps/alpha"
+                    |        download:
+                    |          url: https://example.invalid/alpha-$${version}
+                    |          filename: alpha
+                    |        executables:
+                    |          - path: bin/alpha
+                    |""".stripMargin
+      val config = writeConfig(tempRoot, yaml)
+      val store  = ApplyStateStore.nio(tempRoot)
+      val fp = ManifestFingerprint.profile(binstaller.config.ConfigModule.load(config).toOption.get)
+      // Seed state with stale v1 download URL while disk already has verified v2 installed.
+      assert(store.save(
+        tempRoot.resolve(stateFile),
+        ApplyState(
+          ApplyState.schemaVersion,
+          "refresh-url",
+          fp,
+          Vector(ApplyStateTool(
+            binstaller.config.ToolName.trusted("alpha"),
+            ApplyStateToolStatus.Completed,
+            Some(alphaDir.toString),
+            None,
+            Some(UrlProvenance.direct("https://example.invalid/alpha-1.0.0"))
+          ))
+        )
+      ).isRight)
+
+      val versionClient = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          Right(HttpTextResponse("2.0.0", UrlProvenance.direct(url)))
+
+      val service = BinaryInstallerService.resolving(
+        versionClient,
+        DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("should skip pre-download"),
+          InstallFileSystem.nio
+        ),
+        store,
+        RoutingBinaryMetadataClient(Map.empty),
+        LockFileStore.nio
+      )
+      val first = service.apply(applyOptions(config))
+      assert(first.status == InstallerRunStatus.Succeeded)
+      assert(first.skippedTools == 1)
+
+      val updated = store.load(tempRoot.resolve(stateFile)).toOption.flatten.get
+      assert(
+        updated.tools.find(_.name.value == "alpha").flatMap(_.download).map(_.initialUrl) ==
+          Some("https://example.invalid/alpha-2.0.0")
+      )

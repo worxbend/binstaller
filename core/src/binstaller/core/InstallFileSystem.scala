@@ -96,8 +96,8 @@ enum InstallFileSystemError:
  *
  * The concrete default methods on this trait delegate to host `java.nio.file.Files` operations so
  * existing implementations remain source-compatible. Non-NIO or in-memory implementations MUST
- * override every concrete default method (`isRegularFile`, `symlinkTarget`, `createLocalSymlink`,
- * `writeInstalledMetadata`, `readInstalledMetadata`, `readInstalledVersion`,
+ * override every concrete default method (`isRegularFile`, `isSymbolicLink`, `symlinkTarget`,
+ * `createLocalSymlink`, `writeInstalledMetadata`, `readInstalledMetadata`, `readInstalledVersion`,
  * `verifyInstalledChecksums`, and `hasInstalledMetadata`) together so no call falls through to the
  * local disk.
  */
@@ -131,6 +131,16 @@ trait InstallFileSystem:
    * implementations.
    */
   def isRegularFile(path: Path): Boolean = Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+
+  /**
+   * Whether the path is a symbolic link (never following symbolic links).
+   *
+   * Default performs host NIO `java.nio.file.Files.isSymbolicLink` and falls back to
+   * [[symlinkTarget]] so existing non-NIO overrides remain compatible; override directly in
+   * non-NIO/in-memory implementations.
+   */
+  def isSymbolicLink(path: Path): Boolean = Files.isSymbolicLink(path) ||
+    symlinkTarget(path).isDefined
 
   /**
    * Raw target of a symbolic link, or `None` when the path is not a readable symlink.
@@ -317,8 +327,10 @@ private[core] final class StagedReplacement(onWarning: String => Unit):
 
   // A rename keeps the directory's modification time, so the backup of an install made last month
   // would look a month stale to sweepStaleSiblings the moment it exists. Best effort on purpose:
-  // the directory is already moved, and a failure here must not turn into a rollback.
-  private def resetAge(moved: Path): Unit =
+  // the directory is already moved, and a failure here must not turn into a rollback. Never touch
+  // symbolic links because Files.setLastModifiedTime follows them and would mutate an external
+  // target.
+  private def resetAge(moved: Path): Unit = if !Files.isSymbolicLink(moved) then
     val _ = Try(Files.setLastModifiedTime(moved, FileTime.from(Instant.now())))
 
   private def restoreBackup(
@@ -351,7 +363,7 @@ private[core] final class StagedReplacement(onWarning: String => Unit):
     if residue.nonEmpty then
       val raw =
         s"warning: could not fully remove $purpose $root; undeletable: ${residue.mkString(", ")}"
-      onWarning(RenderSafety.display(raw))
+      val _ = Try(onWarning(RenderSafety.display(raw)))
 
 private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends InstallFileSystem:
   private val replacement = StagedReplacement(onWarning)
@@ -411,45 +423,58 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
       ArchiveExtractor.extractFile(archive, artifact, stagedInstall.stagingDir)
         .left.map(InstallFileSystemError.StagingFailed.apply)
 
+  override def isSymbolicLink(path: Path): Boolean = Files.isSymbolicLink(path)
+
   override def createLocalSymlink(
       installRoot: Path,
       path: Path,
       target: Path
   ): Either[String, Unit] =
     val normalizedRoot = installRoot.toAbsolutePath.normalize()
-    val parent         = Option(path.getParent).getOrElse(normalizedRoot)
-    if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
-      Left("symlink path is an existing directory")
-    else if SafePaths.hasSymlinkSegment(normalizedRoot, parent) then
-      Left("symlink parent traverses a symbolic link inside installDir")
+    val normalizedPath = path.toAbsolutePath.normalize()
+    if normalizedPath == normalizedRoot || !normalizedPath.startsWith(normalizedRoot) then
+      Left("symlink path must resolve inside installDir")
     else
-      var tempLink = Option.empty[Path]
-      Try:
-        val _ = Files.createDirectories(parent)
-        if SafePaths.hasSymlinkSegment(normalizedRoot, parent) then
-          throw IllegalStateException("symlink parent traverses a symbolic link inside installDir")
-        if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
-          throw IllegalStateException("symlink path is an existing directory")
-        val sibling = parent.resolve(s".${path.getFileName}.symlink-tmp-${UUID.randomUUID()}")
-        val _       = Files.createSymbolicLink(sibling, target)
-        tempLink = Some(sibling)
-        try
-          val _ = Files.move(
-            sibling,
-            path,
-            StandardCopyOption.ATOMIC_MOVE,
-            StandardCopyOption.REPLACE_EXISTING
-          )
-        catch
-          case _: AtomicMoveNotSupportedException =>
-            val _ = Files.move(sibling, path, StandardCopyOption.REPLACE_EXISTING)
-        tempLink = None
-      match
-        case Success(_)     => Right(())
-        case Failure(error) =>
-          tempLink.foreach: tmp =>
-            val _ = Try(Files.deleteIfExists(tmp))
-          Left(Diagnostics.describe(error))
+      val parent = Option(normalizedPath.getParent).getOrElse(normalizedRoot)
+      if Files.isDirectory(normalizedPath, LinkOption.NOFOLLOW_LINKS) then
+        Left("symlink path is an existing directory")
+      else if Files.isSymbolicLink(normalizedRoot) ||
+        SafePaths.hasSymlinkSegment(normalizedRoot, parent)
+      then Left("symlink parent traverses a symbolic link inside installDir")
+      else
+        Try:
+          var tempLink = Option.empty[Path]
+          try
+            val _ = Files.createDirectories(parent)
+            if Files.isSymbolicLink(normalizedRoot) ||
+              SafePaths.hasSymlinkSegment(normalizedRoot, parent)
+            then
+              throw IllegalStateException(
+                "symlink parent traverses a symbolic link inside installDir"
+              )
+            if Files.isDirectory(normalizedPath, LinkOption.NOFOLLOW_LINKS) then
+              throw IllegalStateException("symlink path is an existing directory")
+            val sibling =
+              parent.resolve(s".${normalizedPath.getFileName}.symlink-tmp-${UUID.randomUUID()}")
+            val _ = Files.createSymbolicLink(sibling, target)
+            tempLink = Some(sibling)
+            try
+              val _ = Files.move(
+                sibling,
+                normalizedPath,
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING
+              )
+            catch
+              case _: AtomicMoveNotSupportedException =>
+                val _ = Files.move(sibling, normalizedPath, StandardCopyOption.REPLACE_EXISTING)
+            tempLink = None
+          finally
+            tempLink.foreach: tmp =>
+              val _ = Try(Files.deleteIfExists(tmp))
+        match
+          case Success(_)     => Right(())
+          case Failure(error) => Left(Diagnostics.describe(error))
 
   def applyExecutableModes(
       stagedInstall: StagedInstall,

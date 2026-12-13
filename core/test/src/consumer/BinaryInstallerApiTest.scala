@@ -275,6 +275,60 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(BinaryDownloadClient.useJdk(BinaryDownloadLimits.default)(_ => "ok") == "ok")
       assert(HttpTextClient.useJdk(_ => "ok") == "ok")
       assert(BinaryMetadataClient.useJdk(_ => "ok") == "ok")
+      assert(BinaryMetadataClient.useJdk(BinaryDownloadLimits.default)(_ => "ok") == "ok")
+      assert(BinaryDownloadLimits.validated(1024L, Duration.ofSeconds(10)).isRight)
+      assert(BinaryDownloadLimits.validated(0L, Duration.ofSeconds(10)).isLeft)
+
+    test(
+      "HostPlatform aliases, CommandSpec redaction, and VersionTransition scrubbing work via public API"
+    ):
+      val whenYaml = """apiVersion: binstaller.io/v1alpha1
+                       |kind: BinaryDistributionProfile
+                       |metadata:
+                       |  name: alias-test
+                       |spec:
+                       |  policy:
+                       |    appsDir: /tmp/apps
+                       |  vars: {}
+                       |  versions:
+                       |    alpha: "1.0.0"
+                       |  plan:
+                       |    - name: alpha
+                       |      kind: binary-tool
+                       |      when:
+                       |        os:
+                       |          family: darwin
+                       |        architecture: arm64
+                       |      spec:
+                       |        versionRef: alpha
+                       |        installDir: /tmp/apps/alpha
+                       |        download:
+                       |          url: https://example.invalid/alpha
+                       |          filename: alpha
+                       |        executables:
+                       |          - path: bin/alpha
+                       |""".stripMargin
+      assert(HostPlatform.normalized("macos", "aarch64") == HostPlatform("darwin", "arm64"))
+      val resolved = BinaryInstaller.useWith(
+        resolutionOptions = ResolutionOptions(Map.empty, HostPlatform("macos", "aarch64")),
+        profileSource = ProfileSource.yamlText(whenYaml)
+      )(_.plan(PlanRequest(ProfileInput.Yaml(whenYaml))))
+      assert(resolved.map(_.tools.map(_.name.value)) == Right(Vector("alpha")))
+
+      val secret = "consumer-secret-env"
+      val spec   = CommandSpec(Vector("echo"), Path.of("/tmp"), Map("SECRET_KEY" -> secret))
+      assert(!spec.toString.contains(secret))
+      assert(!CommandExecutionError(spec, "failed", Some(1)).toString.contains(secret))
+
+      val transition = VersionTransition(
+        ToolName.fromString("alpha").toOption.get,
+        Some("1.0\u001b[31m\nspoof"),
+        "2.0",
+        VersionTransitionOutcome.Updated
+      )
+      val rendered = VersionTransition.render(transition)
+      assert(!rendered.contains("\u001b"))
+      assert(!rendered.contains("\n"))
 
     test("BinaryInstaller.useWith supports customized boundaries with a shared managed HttpClient"):
       val store      = RecordingLockFileStore()
