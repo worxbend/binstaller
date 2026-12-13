@@ -644,16 +644,18 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val lockPath = tempRoot.resolve("binstaller.lock.json")
       writeLock(lockPath, currentLockFile(config, dynamicSize = None))
       val service = lockedApplyService(tempRoot, dynamicSize = Some(33L))
-
-      val result = service.plan(
-        applyOptions(config).copy(
-          lockPath = lockPath.toString,
-          lockedApply = LockedApplyMode.Enabled
-        )
+      val options = applyOptions(config).copy(
+        lockPath = lockPath.toString,
+        lockedApply = LockedApplyMode.Enabled
       )
 
-      assert(result.status == InstallerRunStatus.Failed)
-      assert(result.lines.exists(_.contains("no locked sha256 digest")))
+      val planResult  = service.plan(options)
+      val applyResult = service.apply(options)
+
+      assert(planResult.status == InstallerRunStatus.Failed)
+      assert(planResult.lines.exists(_.contains("no locked sha256 digest")))
+      assert(applyResult.status == InstallerRunStatus.Failed)
+      assert(applyResult.lines.exists(_.contains("no locked sha256 digest")))
       assert(!Files.exists(tempRoot.resolve("apps")))
       assert(!Files.exists(tempRoot.resolve("lock.state.json")))
 
@@ -743,10 +745,12 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(!Files.exists(installDir))
 
     test("checksum mismatch diagnostics redact discovered checksum source"):
-      val secret = "secret-token-value"
-      val plan   = ResolvedPlan(
-        ResolvedPolicy.restricted("/tmp/apps"),
-        Vector(directTool(Path.of("/tmp/apps/alpha")).copy(download =
+      val tempRoot = tempDirectory("core-checksum-redact")
+      val appsDir  = tempRoot.resolve("apps")
+      val secret   = "secret-token-value"
+      val plan     = ResolvedPlan(
+        ResolvedPolicy.restricted(appsDir.toString),
+        Vector(directTool(appsDir.resolve("alpha")).copy(download =
           ResolvedDownload(
             url = "https://example.invalid/alpha",
             filename = "alpha",
@@ -766,7 +770,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       )
       val installer = DirectBinaryInstaller(
         FakeBinaryDownloadClient.success("replacement".getBytes(StandardCharsets.UTF_8)),
-        RecordingInstallFileSystem(stagedFiles = Vector("bin/alpha"))
+        RecordingInstallFileSystem(stagedFiles = Vector("bin/alpha"), createTempDir = tempDirectory)
       )
 
       val result = installer.installPlan(plan)

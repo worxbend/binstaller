@@ -20,10 +20,12 @@ private[core] trait CoreTestSupport
     with ServiceFactories
     with InstallResultAssertions:
 
-  /** Create a temp directory named `binstaller-<name>-…`, deleted when the suite finishes. */
-  protected def tempDirectory(name: String): Path = TestTempDirectories.create(name)
+  private val tempDirectories = TempDirectoryScope()
 
-  override def utestAfterAll(): Unit = TestTempDirectories.deleteAll()
+  /** Create a temp directory named `binstaller-<name>-…`, deleted when the suite finishes. */
+  protected def tempDirectory(name: String): Path = tempDirectories.create(name)
+
+  override def utestAfterAll(): Unit = tempDirectories.deleteAll()
 
   protected def resolve(
       yaml: String,
@@ -204,17 +206,12 @@ private[core] trait CoreTestSupport
   )
 
 /**
- * Tracks the temp directories a test run creates so they can be deleted afterwards.
+ * Per-suite temp directory tracker so concurrently running suites only delete their own paths.
  *
- * Nothing in the test tree used to delete one. A full run left dozens behind, several holding
- * staged installs and written binaries, and they accumulated across runs indefinitely — a
- * developer's `/tmp` reaches five figures of them. Registering creation in one place means a new
- * test gets cleanup by using the helper, rather than by remembering to add a teardown.
- *
- * Test fixtures that create directories outside a suite (staging fakes, for instance) register here
- * too, which is why this is an object rather than trait state.
+ * Drains the queue with `poll()` instead of `forEach` + `clear` so paths added concurrently are
+ * never dropped without being deleted.
  */
-private[core] object TestTempDirectories:
+private[core] final class TempDirectoryScope:
 
   private val created = java.util.concurrent.ConcurrentLinkedQueue[Path]()
 
@@ -223,6 +220,17 @@ private[core] object TestTempDirectories:
     val _         = created.add(directory)
     directory
 
-  def deleteAll(): Unit =
-    created.forEach(path => { val _ = SafePaths.deleteRecursively(path) })
-    created.clear()
+  def deleteAll(): Unit = Iterator.continually(created.poll()).takeWhile(_ != null).foreach: path =>
+    val _ = SafePaths.deleteRecursively(path)
+
+/**
+ * Fallback temp directory tracker for fixtures created outside a suite's lifecycle.
+ *
+ * Cleans up on JVM shutdown rather than during an unrelated suite's `utestAfterAll`.
+ */
+private[core] object DetachedTempDirectories:
+
+  private val scope = TempDirectoryScope()
+  private val _     = Runtime.getRuntime.addShutdownHook(Thread(() => scope.deleteAll()))
+
+  def create(name: String): Path = scope.create(name)

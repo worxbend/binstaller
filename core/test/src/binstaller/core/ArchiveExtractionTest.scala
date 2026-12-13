@@ -574,19 +574,14 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       // the copy plan. The previous two-pass extractor skipped unplanned members with no budget.
       val tempRoot   = tempDirectory("core-targz-bomb")
       val installDir = tempRoot.resolve("alpha")
-      val output     = java.io.ByteArrayOutputStream()
-      val gzip       = java.util.zip.GZIPOutputStream(output)
-      val planned    = "pkg-alpha".getBytes(StandardCharsets.UTF_8)
-      gzip.write(tarHeader("pkg/alpha", planned.length, '0'))
-      gzip.write(planned)
-      gzip.write(Array.fill[Byte]((512 - (planned.length % 512)) % 512)(0))
-      // Unplanned member declaring > maxInflatedBytes (4 GiB) while carrying no payload; extraction
-      // must reject it at the up-front inflate charge rather than skip-inflate it unbounded.
-      gzip.write(tarHeader("pkg/bomb", 5000000000L, '0'))
-      gzip.write(Array.fill[Byte](1024)(0))
-      gzip.close()
+      val bytes      = gzippedTar: gzip =>
+        writeTarMember(gzip, "pkg/alpha", "pkg-alpha")
+        // Unplanned member declaring > maxInflatedBytes (4 GiB) while carrying no payload;
+        // extraction must reject it at the up-front inflate charge rather than skip-inflate it
+        // unbounded.
+        gzip.write(tarHeader("pkg/bomb", 5000000000L, '0'))
       val installer = DirectBinaryInstaller(
-        FakeBinaryDownloadClient.success(output.toByteArray),
+        FakeBinaryDownloadClient.success(bytes),
         InstallFileSystem.nio
       )
 
@@ -604,17 +599,14 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
     test("tar.gz archive exceeding the max entry count is rejected"):
       val tempRoot   = tempDirectory("core-targz-count")
       val installDir = tempRoot.resolve("alpha")
-      val output     = java.io.ByteArrayOutputStream()
-      val gzip       = java.util.zip.GZIPOutputStream(output)
-      val total      = ArchiveExtractor.maxEntries + 1
-      var index      = 0
-      while index < total do
-        gzip.write(tarHeader(s"pkg/file-$index", 0, '0'))
-        index += 1
-      gzip.write(Array.fill[Byte](1024)(0))
-      gzip.close()
+      val bytes      = gzippedTar: gzip =>
+        val total = ArchiveExtractor.maxEntries + 1
+        var index = 0
+        while index < total do
+          gzip.write(tarHeader(s"pkg/file-$index", 0, '0'))
+          index += 1
       val installer = DirectBinaryInstaller(
-        FakeBinaryDownloadClient.success(output.toByteArray),
+        FakeBinaryDownloadClient.success(bytes),
         InstallFileSystem.nio
       )
 
@@ -642,15 +634,12 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
         header(124 + index) = 0.toByte
         index += 1
       header(124 + 11) = content.length.toByte
-      val output = java.io.ByteArrayOutputStream()
-      val gzip   = java.util.zip.GZIPOutputStream(output)
-      gzip.write(header)
-      gzip.write(content)
-      gzip.write(Array.fill[Byte]((512 - (content.length % 512)) % 512)(0))
-      gzip.write(Array.fill[Byte](1024)(0))
-      gzip.close()
+      val bytes = gzippedTar: gzip =>
+        gzip.write(header)
+        gzip.write(content)
+        gzip.write(Array.fill[Byte]((512 - (content.length % 512)) % 512)(0))
       val installer = DirectBinaryInstaller(
-        FakeBinaryDownloadClient.success(output.toByteArray),
+        FakeBinaryDownloadClient.success(bytes),
         InstallFileSystem.nio
       )
 

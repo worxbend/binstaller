@@ -1243,6 +1243,275 @@ object CliModuleTest extends TestSuite:
       assert(at100.contains(fansi.Color.Green("█" * 30).toString))
 
     test(
+      "ProgressRowFormatter handles bounce-back, zero/overflow clamping, byte units, and scrubbing"
+    ):
+      // 1) slidingOffset bounce-back past maxOffset = 24, full-cycle wrap, and zero-range guard
+      assert(ProgressRowFormatter.slidingOffset(0, 30, 6) == 0)
+      assert(ProgressRowFormatter.slidingOffset(24, 30, 6) == 24)
+      assert(ProgressRowFormatter.slidingOffset(25, 30, 6) == 23)
+      assert(ProgressRowFormatter.slidingOffset(47, 30, 6) == 1)
+      assert(ProgressRowFormatter.slidingOffset(48, 30, 6) == 0)
+      assert(ProgressRowFormatter.slidingOffset(49, 30, 6) == 1)
+      assert(ProgressRowFormatter.slidingOffset(5, 6, 6) == 0)
+      assert(ProgressRowFormatter.slidingOffset(5, 4, 6) == 0)
+
+      val plainFmt = ProgressRowFormatter(CliOutputStyle.Plain)
+      val ansiFmt  = ProgressRowFormatter(CliOutputStyle.Ansi)
+      val alpha    = ToolName.trusted("alpha")
+
+      // Indeterminate bar renders peak (step 24), bounce-back (step 25), and wrap (step 48).
+      val step24 = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 240L,
+        totalBytes = None,
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0"),
+        animationStep = 24
+      ))
+      val step25 = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 250L,
+        totalBytes = None,
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0"),
+        animationStep = 25
+      ))
+      val step48 = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 480L,
+        totalBytes = None,
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0"),
+        animationStep = 48
+      ))
+      assert(step24.contains(s"[${"░" * 24}${"█" * 6}]"))
+      assert(step25.contains(s"[${"░" * 23}${"█" * 6}░]"))
+      assert(step48.contains(s"[${"█" * 6}${"░" * 24}]"))
+
+      // 2) Determinate edge cases: totalBytes = Some(0L) falls back to indeterminate;
+      // downloaded > total clamps to 100% green; < 70% renders cyan.
+      val zeroTotal = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 0L,
+        totalBytes = Some(0L),
+        status = DownloadProgressStatus.Started,
+        version = Some("1.0.0")
+      ))
+      assert(zeroTotal.contains(s"[${"█" * 6}${"░" * 24}] 0 B/0 B"))
+
+      val overflow = ansiFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 1500L,
+        totalBytes = Some(1000L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(overflow.contains(fansi.Color.Green("100%").toString))
+      assert(overflow.contains(fansi.Color.Green("█" * 30).toString))
+
+      val under70 = ansiFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 500L,
+        totalBytes = Some(1000L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(under70.contains(fansi.Color.Cyan("50%").toString))
+      assert(under70.contains(fansi.Color.Cyan("█" * 15).toString))
+
+      // 3) formatBytes across B / KiB / MiB / GiB
+      assert(ProgressRowFormatter.formatBytes(0L) == "0 B")
+      assert(ProgressRowFormatter.formatBytes(1023L) == "1023 B")
+      assert(ProgressRowFormatter.formatBytes(1024L) == "1.0 KiB")
+      assert(ProgressRowFormatter.formatBytes(1536L * 1024L) == "1.5 MiB")
+      assert(ProgressRowFormatter.formatBytes(2L * 1024L * 1024L * 1024L) == "2.0 GiB")
+
+      // 4) Control-character scrubbing in version and URL filename, blank version, and fallback.
+      val dirtyVersion = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0\u001b[31m\n2")
+      ))
+      assert(!dirtyVersion.contains("\u001b"))
+      assert(!dirtyVersion.contains("\n"))
+      assert(dirtyVersion.contains("(1.0?[31m 2)"))
+
+      val blankVersion = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/alpha",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("   ")
+      ))
+      assert(!blankVersion.contains("()"))
+      assert(blankVersion.startsWith("⬇ downloading alpha ["))
+
+      val rootUrlFallback = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(rootUrlFallback.contains("alpha (1.0.0) download ["))
+
+      val badUriFallback = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "://not a valid uri",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(badUriFallback.contains("alpha (1.0.0) download ["))
+
+      val dirtyUrlName = plainFmt.renderActive(DownloadRow(
+        alpha,
+        "https://example.invalid/bin/tool%1B%5B31m%0Aname",
+        downloadedBytes = 10L,
+        totalBytes = Some(100L),
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0")
+      ))
+      assert(!dirtyUrlName.contains("\u001b"))
+      assert(!dirtyUrlName.contains("\n"))
+      assert(dirtyUrlName.contains("tool?[31m name"))
+
+    test("CliApplyEventRenderer handles concurrent finish reset and Plain concurrent output"):
+      val alpha = ToolName.trusted("alpha")
+      val beta  = ToolName.trusted("beta")
+      val gamma = ToolName.trusted("gamma")
+
+      // 1) ANSI concurrent block interrupted mid-download -> finish() resets state so a
+      // subsequent single download renders in single-line mode without cursor-up moves.
+      val ansiBuffer   = StringWriter()
+      val ansiRenderer = CliApplyEventRenderer(PrintWriter(ansiBuffer, true), CliOutputStyle.Ansi)
+      ansiRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      ansiRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      ansiRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        40L,
+        Some(100L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      // Interrupt before either finishes.
+      ansiRenderer.finish()
+      val afterInterruptPos = ansiBuffer.toString.length
+
+      // New single download after finish() must NOT use concurrent block cursor-up movement.
+      ansiRenderer.onEvent(InstallerEvent.DownloadProgress(
+        gamma,
+        "https://example.invalid/gamma",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("3.0.0")
+      ))
+      ansiRenderer.onEvent(InstallerEvent.DownloadProgress(
+        gamma,
+        "https://example.invalid/gamma",
+        100L,
+        Some(100L),
+        DownloadProgressStatus.Finished,
+        Duration.ZERO,
+        Some("3.0.0")
+      ))
+      ansiRenderer.finish()
+
+      val postResetRaw   = ansiBuffer.toString.substring(afterInterruptPos)
+      val postResetPlain = stripAnsi(postResetRaw)
+      assert(maxCursorUpLines(postResetRaw) == 0)
+      assert(postResetPlain.contains("✅ completed gamma (3.0.0)"))
+
+      // 2) Concurrent overlapping downloads in CliOutputStyle.Plain emit no ANSI or CR controls.
+      val plainBuffer   = StringWriter()
+      val plainRenderer =
+        CliApplyEventRenderer(PrintWriter(plainBuffer, true), CliOutputStyle.Plain)
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(200L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        50L,
+        Some(100L),
+        DownloadProgressStatus.Advanced,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        200L,
+        Some(200L),
+        DownloadProgressStatus.Finished,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        100L,
+        Some(100L),
+        DownloadProgressStatus.Finished,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      plainRenderer.finish()
+
+      val plainOut = plainBuffer.toString
+      assert(!plainOut.contains("\u001b["))
+      assert(!plainOut.contains("\r"))
+      assert(plainOut.contains("✅ completed beta (2.0.0)"))
+      assert(plainOut.contains("✅ completed alpha (1.0.0)"))
+
+    test(
       "terminal sudo stream scrubs operation, emits newline on overflow, and bounds process wait"
     ):
       val validOut    = ByteArrayOutputStream()

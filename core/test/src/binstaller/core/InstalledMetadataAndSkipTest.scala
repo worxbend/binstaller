@@ -29,77 +29,6 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         .left.map(message => BinaryDownloadError(url, message))
         .map(bytes => BinaryDownloadResult(bytes, UrlProvenance.direct(url)))
 
-  private def pinnedToolYaml(
-      tempRoot: Path,
-      version: String,
-      checksumHex: Option[String] = None,
-      stateFile: Option[String] = None
-  ): String =
-    val appsDir       = tempRoot.resolve("apps")
-    val stateLine     = stateFile.map(s => s"\n    stateFile: \"$s\"").getOrElse("")
-    val checksumBlock = checksumHex.map: hex =>
-      s"""
-         |          checksum:
-         |            algorithm: sha256
-         |            value: $hex""".stripMargin
-    .getOrElse("")
-    s"""
-       |apiVersion: binstaller.io/v1alpha1
-       |kind: BinaryDistributionProfile
-       |metadata:
-       |  name: metadata-profile
-       |spec:
-       |  policy:
-       |    appsDir: "$appsDir"$stateLine
-       |  vars: {}
-       |  versions:
-       |    alpha: "$version"
-       |  plan:
-       |    - name: alpha
-       |      kind: binary-tool
-       |      spec:
-       |        versionRef: alpha
-       |        installDir: "$appsDir/alpha"
-       |        createDirectories:
-       |          - bin
-       |        download:
-       |          url: https://example.invalid/alpha-$${version}
-       |          filename: alpha$checksumBlock
-       |        executables:
-       |          - path: bin/alpha
-       |""".stripMargin
-
-  private def dynamicLatestYaml(tempRoot: Path): String =
-    val appsDir = tempRoot.resolve("apps")
-    s"""
-       |apiVersion: binstaller.io/v1alpha1
-       |kind: BinaryDistributionProfile
-       |metadata:
-       |  name: dynamic-profile
-       |spec:
-       |  policy:
-       |    appsDir: "$appsDir"
-       |  vars: {}
-       |  versions:
-       |    beta:
-       |      dynamic:
-       |        type: latest-url
-       |        note: upstream latest
-       |  plan:
-       |    - name: beta
-       |      kind: binary-tool
-       |      spec:
-       |        versionRef: beta
-       |        installDir: "$appsDir/beta"
-       |        createDirectories:
-       |          - bin
-       |        download:
-       |          url: https://example.invalid/latest/beta
-       |          filename: beta
-       |        executables:
-       |          - path: bin/beta
-       |""".stripMargin
-
   val tests: Tests = Tests:
     test("direct binary install writes version and checksum metadata files"):
       val tempRoot   = tempDirectory("meta-direct")
@@ -635,3 +564,305 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           (actual, limit) => s"installed file size $actual exceeds max allowed $limit bytes"
       )
       assert(res == Left("installed file size 5 exceeds max allowed 4 bytes"))
+
+    test(
+      "verifyChecksums rejects symlinked binary, symlinked parent dir, and file replaced by dir"
+    ):
+      val tempRoot  = tempDirectory("meta-verify-adversarial")
+      val bytes     = "alpha-same-hash".getBytes(StandardCharsets.UTF_8)
+      val config    = writeConfig(tempRoot, pinnedToolYaml(tempRoot, "1.0.0"))
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+
+      val installDir = tempRoot.resolve("apps/alpha")
+      val binDir     = installDir.resolve("bin")
+      val binary     = binDir.resolve("alpha")
+      val metadata   = InstalledMetadata.read(installDir).getOrElse(abort("expected metadata"))
+
+      // 1) Replace bin/alpha with a symlink pointing to an external file with identical SHA-256.
+      val externalCopy = tempRoot.resolve("external-alpha")
+      Files.write(externalCopy, bytes)
+      Files.delete(binary)
+      Files.createSymbolicLink(binary, externalCopy)
+      assert(!InstalledMetadata.verifyChecksums(installDir, metadata))
+      val afterFileSymlink = service.apply(applyOptions(config))
+      assert(afterFileSymlink.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(afterFileSymlink.skippedTools == 0)
+      assert(Files.isRegularFile(binary, LinkOption.NOFOLLOW_LINKS))
+
+      // 2) Replace bin/ with a symlink to an external directory holding a same-SHA256 binary.
+      val externalBinDir = Files.createDirectory(tempRoot.resolve("external-bin"))
+      Files.write(externalBinDir.resolve("alpha"), bytes)
+      val _ = SafePaths.deleteRecursively(binDir)
+      Files.createSymbolicLink(binDir, externalBinDir)
+      val refreshedMeta = InstalledMetadata.read(installDir).getOrElse(abort("expected metadata"))
+      assert(!InstalledMetadata.verifyChecksums(installDir, refreshedMeta))
+      val afterDirSymlink = service.apply(applyOptions(config))
+      assert(afterDirSymlink.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 3)
+      assert(afterDirSymlink.skippedTools == 0)
+      assert(!Files.isSymbolicLink(binDir))
+      assert(Files.isDirectory(binDir, LinkOption.NOFOLLOW_LINKS))
+      assert(Files.isRegularFile(binary, LinkOption.NOFOLLOW_LINKS))
+
+      // 3) Replace tracked regular file bin/alpha with a directory.
+      Files.delete(binary)
+      Files.createDirectory(binary)
+      val latestMeta = InstalledMetadata.read(installDir).getOrElse(abort("expected metadata"))
+      assert(!InstalledMetadata.verifyChecksums(installDir, latestMeta))
+      val afterReplacedByDir = service.apply(applyOptions(config))
+      assert(afterReplacedByDir.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 4)
+      assert(afterReplacedByDir.skippedTools == 0)
+      assert(Files.isRegularFile(binary, LinkOption.NOFOLLOW_LINKS))
+
+    test("oversized and invalid UTF-8 metadata files are rejected and trigger reinstall"):
+      val tempRoot  = tempDirectory("meta-size-and-utf8")
+      val bytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val config    = writeConfig(tempRoot, pinnedToolYaml(tempRoot, "1.0.0"))
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+
+      val installDir   = tempRoot.resolve("apps/alpha")
+      val versionFile  = installDir.resolve(InstalledMetadata.versionFileName)
+      val checksumFile = installDir.resolve(InstalledMetadata.checksumFileName)
+
+      // Oversized .binstaller-version (> 64 KiB)
+      Files.write(versionFile, Array.fill[Byte](64 * 1024 + 1)('1'.toByte))
+      assert(InstalledMetadata.readVersion(installDir).isEmpty)
+      assert(InstalledMetadata.read(installDir).isEmpty)
+      assert(service.apply(applyOptions(config)).skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+
+      // Invalid UTF-8 in .binstaller-version
+      Files.write(versionFile, Array[Byte](0xff.toByte, 0xfe.toByte, '\n'.toByte))
+      assert(InstalledMetadata.readVersion(installDir).isEmpty)
+      assert(InstalledMetadata.read(installDir).isEmpty)
+      assert(service.apply(applyOptions(config)).skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+
+      // Invalid UTF-8 in .binstaller-checksum
+      val invalidUtf8Checksum =
+        s"# artifact-sha256: ${"a" * 64}\n${"b" * 64}  bin/".getBytes(StandardCharsets.UTF_8) ++
+          Array[Byte](0xff.toByte, 0xfe.toByte, '\n'.toByte)
+      Files.write(checksumFile, invalidUtf8Checksum)
+      assert(InstalledMetadata.read(installDir).isEmpty)
+      assert(service.apply(applyOptions(config)).skippedTools == 0)
+      assert(downloads.downloadCount == 4)
+
+      // Oversized .binstaller-checksum (> 16 MiB)
+      val oversizedDir = Files.createDirectory(tempRoot.resolve("oversized-checksum"))
+      Files.writeString(oversizedDir.resolve(InstalledMetadata.versionFileName), "1.0.0\n")
+      val oversizedChecksum = oversizedDir.resolve(InstalledMetadata.checksumFileName)
+      scala.util.Using.resource(Files.newOutputStream(oversizedChecksum)): out =>
+        out.write(s"# binstaller-checksum v1\n# artifact-sha256: ${"a" * 64}\n".getBytes(
+          StandardCharsets.UTF_8
+        ))
+        val commentChunk = ("#" + ("x" * 1022) + "\n").getBytes(StandardCharsets.UTF_8)
+        var written      = 0L
+        while written <= 16L * 1024L * 1024L do
+          out.write(commentChunk)
+          written += commentChunk.length.toLong
+        out.write(s"${"b" * 64}  bin/alpha\n".getBytes(StandardCharsets.UTF_8))
+      assert(InstalledMetadata.read(oversizedDir).isEmpty)
+
+    test("parseChecksumFile handles binary mode, escaped lines, and rejects malformed escapes"):
+      val aHex = "a" * 64
+      val bHex = "b" * 64
+      val a    = digest(aHex)
+      val b    = digest(bHex)
+
+      // Binary mode ' *' separator
+      assert(
+        InstalledMetadata.parseChecksumFile(s"# artifact-sha256: $aHex\n$bHex *bin/alpha\n") ==
+          Some(a -> Vector(InstalledFileChecksum("bin/alpha", b)))
+      )
+      // Valid '\'-prefixed line with text and binary separators
+      assert(
+        InstalledMetadata.parseChecksumFile(s"# artifact-sha256: $aHex\n\\$bHex  bin/alpha\n") ==
+          Some(a -> Vector(InstalledFileChecksum("bin/alpha", b)))
+      )
+      assert(
+        InstalledMetadata.parseChecksumFile(s"# artifact-sha256: $aHex\n\\$bHex *bin/alpha\n") ==
+          Some(a -> Vector(InstalledFileChecksum("bin/alpha", b)))
+      )
+      // Rendered lines containing backslashes/control chars are rejected by RelativeInstallPath
+      val escapedSpecial = InstalledMetadata.renderChecksumFile(
+        a,
+        Vector(InstalledFileChecksum("dir\\name\nline\rcr", b))
+      )
+      assert(InstalledMetadata.parseChecksumFile(escapedSpecial).isEmpty)
+      // Malformed escape sequence (\x) and trailing backslash
+      assert(
+        InstalledMetadata.parseChecksumFile(s"# artifact-sha256: $aHex\n\\$bHex  bin/\\xalpha\n")
+          .isEmpty
+      )
+      assert(
+        InstalledMetadata.parseChecksumFile(s"# artifact-sha256: $aHex\n\\$bHex  bin/alpha\\\n")
+          .isEmpty
+      )
+      // Missing space after '# artifact-sha256:'
+      assert(
+        InstalledMetadata.parseChecksumFile(s"# artifact-sha256:$aHex\n$bHex  bin/alpha\n").isEmpty
+      )
+
+    test("metadata skip verifies local symlinks, accepts relative targets, and repairs drift"):
+      val tempRoot  = tempDirectory("meta-symlink-drift")
+      val bytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+      val config    = writeConfig(
+        tempRoot,
+        pinnedToolYaml(tempRoot, "1.0.0", symlinks = Vector("bin/a" -> "bin/alpha"))
+      )
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      val installDir = tempRoot.resolve("apps/alpha")
+      val linkPath   = installDir.resolve("bin/a")
+      assert(Files.isSymbolicLink(linkPath))
+
+      // Intact symlink skips with 0 downloads.
+      val second = service.apply(applyOptions(config))
+      assert(second.status == InstallerRunStatus.Succeeded)
+      assert(second.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      // Relative symlink resolving to the same target still counts as up-to-date.
+      Files.delete(linkPath)
+      Files.createSymbolicLink(linkPath, Path.of("alpha"))
+      val withRelative = service.apply(applyOptions(config))
+      assert(withRelative.status == InstallerRunStatus.Succeeded)
+      assert(withRelative.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      // Missing symlink triggers reinstall and restores the link.
+      Files.delete(linkPath)
+      val afterDelete = service.apply(applyOptions(config))
+      assert(afterDelete.status == InstallerRunStatus.Succeeded)
+      assert(afterDelete.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.isSymbolicLink(linkPath))
+
+      // Drifted symlink target triggers reinstall and restores the expected target.
+      Files.delete(linkPath)
+      Files.createSymbolicLink(linkPath, installDir.resolve("bin/other"))
+      val afterDrift = service.apply(applyOptions(config))
+      assert(afterDrift.status == InstallerRunStatus.Succeeded)
+      assert(afterDrift.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(Files.readSymbolicLink(linkPath) == installDir.toAbsolutePath.normalize().resolve(
+        "bin/alpha"
+      ))
+
+      // Post-download dynamic skip also repairs a missing symlink rather than skipping.
+      val dynBytes     = "beta-dyn".getBytes(StandardCharsets.UTF_8)
+      val dynDownloads = CountingDownloadClient(_ => Right(dynBytes))
+      val dynService   = statefulService(tempRoot, dynDownloads)
+      val dynConfig    = tempRoot.resolve("dynamic-symlink.yaml")
+      Files.writeString(
+        dynConfig,
+        dynamicLatestYaml(tempRoot, symlinks = Vector("bin/b" -> "bin/beta"))
+      )
+      assert(dynService.apply(applyOptions(dynConfig)).status == InstallerRunStatus.Succeeded)
+      val dynLink = tempRoot.resolve("apps/beta/bin/b")
+      assert(Files.isSymbolicLink(dynLink))
+      assert(dynService.apply(applyOptions(dynConfig)).skippedTools == 1)
+      Files.delete(dynLink)
+      val dynRepair = dynService.apply(applyOptions(dynConfig))
+      assert(dynRepair.status == InstallerRunStatus.Succeeded)
+      assert(dynRepair.skippedTools == 0)
+      assert(Files.isSymbolicLink(dynLink))
+
+    test("checksummed DynamicLatestUrl skips pre-download and ForceInstalled replaces dynamic"):
+      val tempRoot  = tempDirectory("meta-dynamic-checksum-force")
+      val bytes     = "dynamic-pinned-bytes".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      // DynamicLatestUrl with configured checksum skips pre-download with 0 downloads.
+      val checksummedConfig = writeConfig(
+        tempRoot,
+        dynamicLatestYaml(tempRoot, checksumHex = Some(sha256(bytes)))
+      )
+      assert(service.apply(applyOptions(checksummedConfig)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      val preSkipped = service.apply(applyOptions(checksummedConfig))
+      assert(preSkipped.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      assert(preSkipped.skippedTools == 1)
+      assert(preSkipped.lines == Vector(
+        "skipped beta: already installed (dynamic latest-url, checksum unchanged)"
+      ))
+
+      // ForceInstalled.Enabled bypasses post-download skip for an unchanged unchecksummed dynamic tool.
+      val unchecksummedConfig = tempRoot.resolve("dynamic-unchecksummed.yaml")
+      Files.writeString(unchecksummedConfig, dynamicLatestYaml(tempRoot))
+      val marker = tempRoot.resolve("apps/beta/.untouched-marker")
+      Files.writeString(marker, "keep")
+      val forced = service.apply(
+        applyOptions(unchecksummedConfig).copy(forceInstalled = ForceInstalled.Enabled)
+      )
+      assert(forced.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(forced.skippedTools == 0)
+      assert(forced.terminalResults.size == 1)
+      assert(!Files.exists(marker))
+
+    test(
+      "state resume preserves legacy no-metadata skip but reinstalls on partial or corrupt metadata"
+    ):
+      val tempRoot  = tempDirectory("meta-state-legacy-partial")
+      val bytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+      val config    = writeConfig(
+        tempRoot,
+        pinnedToolYaml(tempRoot, "1.0.0", stateFile = Some("legacy.state.json"))
+      )
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+
+      val installDir   = tempRoot.resolve("apps/alpha")
+      val versionFile  = installDir.resolve(InstalledMetadata.versionFileName)
+      val checksumFile = installDir.resolve(InstalledMetadata.checksumFileName)
+
+      // 1) Legacy install lacking both metadata files keeps state-resume skip.
+      Files.delete(versionFile)
+      Files.delete(checksumFile)
+      val legacySkip = service.apply(applyOptions(config))
+      assert(legacySkip.status == InstallerRunStatus.Succeeded)
+      assert(legacySkip.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      // 2) Only .binstaller-version present (partial metadata) invalidates state skip.
+      Files.writeString(versionFile, "1.0.0\n")
+      val partialVerOnly = service.apply(applyOptions(config))
+      assert(partialVerOnly.status == InstallerRunStatus.Succeeded)
+      assert(partialVerOnly.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.isRegularFile(checksumFile, LinkOption.NOFOLLOW_LINKS))
+
+      // 3) Only .binstaller-checksum present (partial metadata) invalidates state skip.
+      Files.delete(versionFile)
+      val partialSumOnly = service.apply(applyOptions(config))
+      assert(partialSumOnly.status == InstallerRunStatus.Succeeded)
+      assert(partialSumOnly.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(Files.isRegularFile(versionFile, LinkOption.NOFOLLOW_LINKS))
+
+      // 4) Corrupted .binstaller-checksum under state resume triggers reinstall.
+      Files.writeString(checksumFile, "corrupted-checksum-contents\n")
+      val corruptSum = service.apply(applyOptions(config))
+      assert(corruptSum.status == InstallerRunStatus.Succeeded)
+      assert(corruptSum.skippedTools == 0)
+      assert(downloads.downloadCount == 4)
+      assert(InstalledMetadata.read(installDir).isDefined)

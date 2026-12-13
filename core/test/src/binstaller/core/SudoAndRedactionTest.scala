@@ -99,10 +99,12 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(redactions.redact("auth shared-secret-suffix!") == "auth <redacted>!")
 
     test("apply errors redact sensitive runtime values and scrub terminal controls"):
-      val secret = "secret-token-value"
-      val plan   = ResolvedPlan(
-        ResolvedPolicy.restricted("/tmp/apps"),
-        Vector(directTool(Path.of("/tmp/apps/alpha")).copy(download =
+      val tempRoot = tempDirectory("core-error-redact")
+      val appsDir  = tempRoot.resolve("apps")
+      val secret   = "secret-token-value"
+      val plan     = ResolvedPlan(
+        ResolvedPolicy.restricted(appsDir.toString),
+        Vector(directTool(appsDir.resolve("alpha")).copy(download =
           ResolvedDownload(
             url = s"https://example.invalid/$secret/alpha",
             filename = "alpha",

@@ -65,13 +65,18 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(Files.readString(existingFile) == "existing")
 
     test("executable modes use four-digit octal strings and default to 0755"):
-      val fileSystem = RecordingInstallFileSystem(stagedFiles = Vector("bin/alpha", "bin/helper"))
-      val installer  = DirectBinaryInstaller(
+      val tempRoot   = tempDirectory("core-modes")
+      val installDir = tempRoot.resolve("alpha")
+      val fileSystem = RecordingInstallFileSystem(
+        stagedFiles = Vector("bin/alpha", "bin/helper"),
+        createTempDir = tempDirectory
+      )
+      val installer = DirectBinaryInstaller(
         FakeBinaryDownloadClient.success("alpha".getBytes),
         fileSystem
       )
       val tool = directTool(
-        Path.of("/tmp/alpha"),
+        installDir,
         executables = Vector(
           ResolvedExecutable("bin/alpha", ExecutableMode.fromString("0700").toOption),
           ResolvedExecutable("bin/helper", None)
@@ -80,7 +85,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
 
       val result = installer.installTool(tool)
 
-      assertInstallSuccess(result, "/tmp/alpha")
+      assertInstallSuccess(result, installDir.toString)
       assert(fileSystem.recordedModes.map(request => request.path -> request.mode.octal) ==
         Vector("bin/alpha" -> "0700", "bin/helper" -> "0755"))
       assert(fileSystem.recordedModes.map(_.mode.numeric) == Vector(448, 493))
@@ -133,8 +138,11 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val existingFile = installDir.resolve("bin/alpha")
       Files.createDirectories(existingFile.getParent)
       Files.writeString(existingFile, "existing")
-      val fileSystem = RecordingInstallFileSystem(stageFailure = Some("disk full"))
-      val installer  = DirectBinaryInstaller(
+      val fileSystem = RecordingInstallFileSystem(
+        stageFailure = Some("disk full"),
+        createTempDir = tempDirectory
+      )
+      val installer = DirectBinaryInstaller(
         FakeBinaryDownloadClient.success("replacement".getBytes),
         fileSystem
       )
@@ -151,8 +159,11 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val existingFile = installDir.resolve("bin/alpha")
       Files.createDirectories(existingFile.getParent)
       Files.writeString(existingFile, "existing")
-      val fileSystem = RecordingInstallFileSystem(modeFailure = Some("permission denied"))
-      val installer  = DirectBinaryInstaller(
+      val fileSystem = RecordingInstallFileSystem(
+        modeFailure = Some("permission denied"),
+        createTempDir = tempDirectory
+      )
+      val installer = DirectBinaryInstaller(
         FakeBinaryDownloadClient.success("replacement".getBytes),
         fileSystem
       )
@@ -176,7 +187,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val installDir = tempRoot.resolve("alpha")
       val fileSystem = RecordingInstallFileSystem(
         modeFailure = Some("permission denied"),
-        discardFailure = Some(IllegalStateException("discard failed"))
+        discardFailure = Some(IllegalStateException("discard failed")),
+        createTempDir = tempDirectory
       )
       val installer = DirectBinaryInstaller(
         FakeBinaryDownloadClient.success("replacement".getBytes),
@@ -314,16 +326,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       // found"; and the member must land at both mapped targets, as the two-pass planner produced.
       val tempRoot   = tempDirectory("core-overlap")
       val installDir = tempRoot.resolve("alpha")
-      val output     = java.io.ByteArrayOutputStream()
-      val gzip       = java.util.zip.GZIPOutputStream(output)
-      val payload    = "tool-bytes".getBytes(StandardCharsets.UTF_8)
-      gzip.write(tarHeader("pkg/tool", payload.length, '0'))
-      gzip.write(payload)
-      gzip.write(Array.fill[Byte]((512 - (payload.length % 512)) % 512)(0))
-      gzip.write(Array.fill[Byte](1024)(0))
-      gzip.close()
-      val installer = DirectBinaryInstaller(
-        FakeBinaryDownloadClient.success(output.toByteArray),
+      val installer  = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success(tarGzArchive(Vector("pkg/tool" -> "tool-bytes"))),
         InstallFileSystem.nio
       )
 
@@ -417,7 +421,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         download = alpha.download.copy(url = "https://example.invalid/beta", filename = "beta")
       )
       val fileSystem = RecordingInstallFileSystem(
-        discardFailure = Some(IllegalStateException("discard failed"))
+        discardFailure = Some(IllegalStateException("discard failed")),
+        createTempDir = tempDirectory
       )
       val observer: InstallerEventObserver = event =>
         event match
@@ -507,11 +512,15 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
     test("process timeout promptly destroys descendants that retain process pipes"):
       val tempRoot  = tempDirectory("core-process-timeout")
       val childFile = tempRoot.resolve("child.pid")
-      val executor  = CommandExecutor.processWithTimeout(Duration.ofMillis(150))
+      val executor  = CommandExecutor.processWithTimeout(Duration.ofMillis(350))
       val startedAt = System.nanoTime()
 
       val result = executor.run(CommandSpec(
-        Vector("sh", "-c", "sleep 30 & child=$!; echo $child > child.pid; wait"),
+        Vector(
+          "sh",
+          "-c",
+          "sleep 30 & child=$!; printf '%s\\n' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait"
+        ),
         tempRoot,
         Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
       ))
@@ -527,7 +536,11 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val childFile = tempRoot.resolve("child.pid")
       val executor  = CommandExecutor.processWithTimeout(Duration.ofSeconds(30))
       val spec      = CommandSpec(
-        Vector("sh", "-c", "sleep 30 & child=$!; echo $child > child.pid; wait"),
+        Vector(
+          "sh",
+          "-c",
+          "sleep 30 & child=$!; printf '%s\\n' \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid; wait"
+        ),
         tempRoot,
         Map("PATH" -> sys.env.getOrElse("PATH", "/usr/bin:/bin"))
       )
@@ -588,6 +601,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(stateStore.savedStates.last.tools.head.download.contains(download))
 
     test("apply output omits sensitive redirected URLs"):
+      val tempRoot = tempDirectory("core-redirect-redact")
+      val appsDir  = tempRoot.resolve("apps")
       val secret   = "secret-token-value"
       val download = UrlProvenance(
         "https://example.invalid/alpha",
@@ -599,13 +614,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         ))
       )
       val plan = ResolvedPlan(
-        ResolvedPolicy.restricted("/tmp/apps"),
-        Vector(directTool(Path.of("/tmp/apps/alpha"))),
+        ResolvedPolicy.restricted(appsDir.toString),
+        Vector(directTool(appsDir.resolve("alpha"))),
         SensitiveValueRedactions(Vector(secret))
       )
       val installer = DirectBinaryInstaller(
         RedirectingBinaryDownloadClient(download),
-        RecordingInstallFileSystem(stagedFiles = Vector("bin/alpha"))
+        RecordingInstallFileSystem(stagedFiles = Vector("bin/alpha"), createTempDir = tempDirectory)
       )
 
       val result = installer.installPlan(plan)
@@ -675,24 +690,30 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       // that: nothing inside it can be unlinked. This is the state a crash between the two renames
       // leaves behind. A privileged user unlinks it anyway, which leaves nothing to observe.
       assert(keep.toFile.setWritable(false))
-      val cleanupBlocked = !Files.isWritable(keep)
-      val twoHoursAgo    = FileTime.from(Instant.now().minus(Duration.ofHours(2)))
-      val _              = Files.setLastModifiedTime(installDir, twoHoursAgo)
+      try
+        val cleanupBlocked = !Files.isWritable(keep)
+        val twoHoursAgo    = FileTime.from(Instant.now().minus(Duration.ofHours(2)))
+        val _              = Files.setLastModifiedTime(installDir, twoHoursAgo)
 
-      val replaced = stage().flatMap(InstallFileSystem.nio.replaceInstall)
-      // Writable again, so the age guard is all that stands between the sweep and the backup.
-      backupsOf(installDir).foreach(_.resolve("keep").toFile.setWritable(true))
-      val restaged = stage()
-      restaged.foreach(InstallFileSystem.nio.discardStaged)
+        val replaced = stage().flatMap(InstallFileSystem.nio.replaceInstall)
+        // Writable again, so the age guard is all that stands between the sweep and the backup.
+        backupsOf(installDir).foreach(_.resolve("keep").toFile.setWritable(true))
+        val restaged = stage()
+        restaged.foreach(InstallFileSystem.nio.discardStaged)
 
-      assert(replaced.isRight)
-      assert(restaged.isRight)
-      if cleanupBlocked then assert(backupsOf(installDir).size == 1)
-      else
-        notVerified(
-          "a backup made moments ago is not swept as stale",
-          "a privileged user unlinks inside a read-only directory, so no backup is left to observe"
-        )
+        assert(replaced.isRight)
+        assert(restaged.isRight)
+        if cleanupBlocked then assert(backupsOf(installDir).size == 1)
+        else
+          notVerified(
+            "a backup made moments ago is not swept as stale",
+            "a privileged user unlinks inside a read-only directory, so no backup is left to observe"
+          )
+      finally
+        if Files.exists(keep, LinkOption.NOFOLLOW_LINKS) then
+          val _ = keep.toFile.setWritable(true)
+        backupsOf(installDir).foreach: backup =>
+          val _ = backup.resolve("keep").toFile.setWritable(true)
 
     test("install directory gets the mode a plain mkdir would give it"):
       val tempRoot   = tempDirectory("core-install-dir-mode")
@@ -1010,7 +1031,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
     condition
 
   private def processIsDead(pid: Long): Boolean = eventually(Duration.ofSeconds(2)):
-    ProcessHandle.of(pid).isEmpty || !ProcessHandle.of(pid).get().isAlive
+    ProcessHandle.of(pid).map(handle => !handle.isAlive).orElse(true)
 
   private def backupsOf(installDir: Path): Vector[Path] =
     Using.resource(Files.list(installDir.getParent)): stream =>

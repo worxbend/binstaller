@@ -13,6 +13,7 @@ import java.net.http.HttpResponse
 import java.net.http.WebSocket
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.time.Duration
 import java.util.Optional
@@ -440,15 +441,18 @@ private[core] final class RecordingInstallFileSystem(
     stageFailure: Option[String] = None,
     modeFailure: Option[String] = None,
     stagedFiles: Vector[String] = Vector("bin/alpha"),
-    discardFailure: Option[RuntimeException] = None
+    discardFailure: Option[RuntimeException] = None,
+    createTempDir: String => Path = DetachedTempDirectories.create
 ) extends InstallFileSystem:
 
   // Modes are keyed by stage rather than held in one shared var: installs prepared in parallel
   // interleave applyExecutableModes and replaceInstall across tools, so a single slot both races
   // and silently hands one tool's modes to another's replacement.
-  private val modes        = ConcurrentHashMap[StagedInstall, Vector[ExecutableModeRequest]]()
-  private val replacements = AtomicInteger(0)
-  private val discards     = AtomicInteger(0)
+  private val modes          = ConcurrentHashMap[StagedInstall, Vector[ExecutableModeRequest]]()
+  private val stagedDirs     = ConcurrentHashMap.newKeySet[Path]()
+  private val installedFiles = ConcurrentHashMap.newKeySet[Path]()
+  private val replacements   = AtomicInteger(0)
+  private val discards       = AtomicInteger(0)
 
   def recordedModes: Vector[ExecutableModeRequest] = modes.values().asScala.toVector.flatten
 
@@ -474,6 +478,20 @@ private[core] final class RecordingInstallFileSystem(
     case Some(message) => Left(InstallFileSystemError.StagingFailed(message))
     case None          => stageSuccess(installDir)
 
+  override def isRegularFile(path: Path): Boolean =
+    val normalized = path.toAbsolutePath.normalize()
+    installedFiles.contains(normalized) ||
+    (stagedDirs.asScala.exists(normalized.startsWith) &&
+      Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS))
+
+  override def symlinkTarget(path: Path): Option[Path] = None
+
+  override def createLocalSymlink(
+      installRoot: Path,
+      path: Path,
+      target: Path
+  ): Either[String, Unit] = Right(())
+
   def applyExecutableModes(
       stagedInstall: StagedInstall,
       executables: Vector[ExecutableModeRequest]
@@ -494,22 +512,41 @@ private[core] final class RecordingInstallFileSystem(
   def replaceInstall(
       stagedInstall: StagedInstall
   ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
-    val _ = replacements.incrementAndGet()
+    val _           = replacements.incrementAndGet()
+    val installRoot = stagedInstall.installDir.toAbsolutePath.normalize()
     modes.getOrDefault(stagedInstall, Vector.empty).foreach: mode =>
-      val target = stagedInstall.installDir.resolve(mode.path)
-      Files.createDirectories(target.getParent)
-      Files.writeString(target, "installed")
+      val _ = installedFiles.add(installRoot.resolve(mode.path).normalize())
     Right(())
 
   def discardStaged(stagedInstall: StagedInstall): Unit =
     val _ = discards.incrementAndGet()
+    val _ = stagedDirs.remove(stagedInstall.stagingDir.toAbsolutePath.normalize())
     discardFailure.foreach(throw _)
+
+  override def writeInstalledMetadata(
+      stagedInstall: StagedInstall,
+      version: String,
+      artifactSha256: Sha256Digest
+  ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
+    Right(InstalledMetadata(version, artifactSha256, Vector.empty))
+
+  override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] = None
+
+  override def readInstalledVersion(installDir: Path): Option[String] = None
+
+  override def verifyInstalledChecksums(
+      installDir: Path,
+      metadata: InstalledMetadata
+  ): Boolean = false
+
+  override def hasInstalledMetadata(installDir: Path): Boolean = false
 
   private def stageSuccess(
       installDir: Path
   ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
     try
-      val stagingDir = TestTempDirectories.create("recording-stage")
+      val stagingDir = createTempDir("recording-stage").toAbsolutePath.normalize()
+      val _          = stagedDirs.add(stagingDir)
       stagedFiles.foreach: file =>
         val target = stagingDir.resolve(file)
         Files.createDirectories(target.getParent)

@@ -12,77 +12,6 @@ import scala.collection.mutable.ListBuffer
 /** Version-to-version transition tracking and DownloadProgress version reporting. */
 object VersionTransitionTest extends TestSuite with CoreTestSupport:
 
-  private def pinnedToolYaml(
-      tempRoot: Path,
-      version: String,
-      checksumHex: Option[String] = None,
-      stateFile: Option[String] = None
-  ): String =
-    val appsDir       = tempRoot.resolve("apps")
-    val stateLine     = stateFile.map(s => s"\n    stateFile: \"$s\"").getOrElse("")
-    val checksumBlock = checksumHex.map: hex =>
-      s"""
-         |          checksum:
-         |            algorithm: sha256
-         |            value: $hex""".stripMargin
-    .getOrElse("")
-    s"""
-       |apiVersion: binstaller.io/v1alpha1
-       |kind: BinaryDistributionProfile
-       |metadata:
-       |  name: transition-profile
-       |spec:
-       |  policy:
-       |    appsDir: "$appsDir"$stateLine
-       |  vars: {}
-       |  versions:
-       |    alpha: "$version"
-       |  plan:
-       |    - name: alpha
-       |      kind: binary-tool
-       |      spec:
-       |        versionRef: alpha
-       |        installDir: "$appsDir/alpha"
-       |        createDirectories:
-       |          - bin
-       |        download:
-       |          url: https://example.invalid/alpha-$${version}
-       |          filename: alpha$checksumBlock
-       |        executables:
-       |          - path: bin/alpha
-       |""".stripMargin
-
-  private def dynamicLatestYaml(tempRoot: Path): String =
-    val appsDir = tempRoot.resolve("apps")
-    s"""
-       |apiVersion: binstaller.io/v1alpha1
-       |kind: BinaryDistributionProfile
-       |metadata:
-       |  name: dynamic-transition-profile
-       |spec:
-       |  policy:
-       |    appsDir: "$appsDir"
-       |  vars: {}
-       |  versions:
-       |    beta:
-       |      dynamic:
-       |        type: latest-url
-       |        note: upstream latest
-       |  plan:
-       |    - name: beta
-       |      kind: binary-tool
-       |      spec:
-       |        versionRef: beta
-       |        installDir: "$appsDir/beta"
-       |        createDirectories:
-       |          - bin
-       |        download:
-       |          url: https://example.invalid/latest/beta
-       |          filename: beta
-       |        executables:
-       |          - path: bin/beta
-       |""".stripMargin
-
   private def fourToolMixedYaml(
       tempRoot: Path,
       stateFile: String,
@@ -460,12 +389,15 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
       )
       assert(v1Result.status == InstallerRunStatus.Succeeded)
 
-      val blocker = tempRoot.resolve("blocker")
-      val _       = Files.writeString(blocker, "existing regular file blocks symlink")
-      val v2Tool  = directTool(
+      // Stage a relative symlink path colliding with an existing directory inside installDir so
+      // replacement succeeds first and SymlinkInstaller fails at the post-replace filesystem step.
+      val v2Tool = directTool(
         installDir,
-        symlinks = Vector(ResolvedSymlink(blocker.toString, "bin/alpha", SymlinkPrivilege.User))
-      ).copy(version = ResolvedVersion.Concrete("2.0.0"))
+        symlinks = Vector(ResolvedSymlink("blocker", "bin/alpha", SymlinkPrivilege.User))
+      ).copy(
+        version = ResolvedVersion.Concrete("2.0.0"),
+        createDirectories = Vector("bin", "blocker")
+      )
 
       val v2Result = installer.installPlanWithObserver(
         ResolvedPlan(policy, Vector(v2Tool)),
@@ -475,6 +407,7 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
       )
 
       assert(v2Result.status == InstallerRunStatus.Failed)
+      assert(v2Result.lines.exists(_.contains("symlink path is an existing directory")))
       assert(InstalledMetadata.readVersion(installDir).contains("2.0.0"))
       assert(v2Result.versionTransitions == Vector(
         VersionTransition(
@@ -568,3 +501,155 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
         case _ => false)
       assert(mixedRes.versionTransitions == expected)
       assert(summaryTransitions(observer) == expected)
+
+    test("continueOnError false omits unexecuted tools from versionTransitions"):
+      val tempRoot = tempDirectory("transition-stop-on-error")
+      val config   = writeConfig(
+        tempRoot,
+        twoToolYaml(tempRoot, "stop-transitions.state.json", continueOnError = false)
+      )
+      val service = statefulService(
+        tempRoot,
+        RoutingBinaryDownloadClient(Map(
+          "https://example.invalid/alpha" -> Left("network unavailable"),
+          "https://example.invalid/beta"  -> Right("beta".getBytes(StandardCharsets.UTF_8))
+        ))
+      )
+      val observer = RecordingInstallerEventObserver()
+
+      val result   = service.applyWithEvents(applyOptions(config), observer)
+      val expected = Vector(
+        VersionTransition(toolName("alpha"), None, "1.0.0", VersionTransitionOutcome.Failed)
+      )
+
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(result.versionTransitions == expected)
+      assert(summaryTransitions(observer) == expected)
+
+    test("previousVersion read from .binstaller-version redacts sensitive secrets"):
+      val tempRoot   = tempDirectory("transition-redact-prev")
+      val appsDir    = tempRoot.resolve("apps")
+      val installDir = appsDir.resolve("alpha")
+      val secret     = "prev-secret-token"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val policy     = ResolvedPolicy.restricted(appsDir.toString)
+      val installer  = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success("alpha-v2".getBytes(StandardCharsets.UTF_8)),
+        InstallFileSystem.nio
+      )
+
+      // Seed an existing install whose .binstaller-version embeds a sensitive token.
+      Files.createDirectories(installDir.resolve("bin"))
+      Files.writeString(installDir.resolve("bin/alpha"), "alpha-v1")
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.versionFileName),
+        s"v0.9-$secret\n"
+      )
+
+      val upgradeTool = directTool(installDir).copy(version = ResolvedVersion.Concrete("2.0.0"))
+      val observer    = RecordingInstallerEventObserver()
+      val result      = installer.installPlanWithObserver(
+        ResolvedPlan(policy, Vector(upgradeTool), redactions),
+        VerboseOutput.Disabled,
+        _ => Right(()),
+        InstallerEventContext.start(observer)
+      )
+      val expected = Vector(
+        VersionTransition(
+          toolName("alpha"),
+          Some("v0.9-<redacted>"),
+          "2.0.0",
+          VersionTransitionOutcome.Updated
+        )
+      )
+
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(result.versionTransitions == expected)
+      assert(!result.lines.mkString("\n").contains(secret))
+
+    test(
+      "legacy state-skip without metadata, dynamic byte change, and version downgrade transitions"
+    ):
+      val tempRoot = tempDirectory("transition-edge-cases")
+      val v1Bytes  = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val v2Bytes  = "alpha-v2".getBytes(StandardCharsets.UTF_8)
+      val service  = statefulService(
+        tempRoot,
+        RoutingBinaryDownloadClient(Map(
+          "https://example.invalid/alpha-1.0.0" -> Right(v1Bytes),
+          "https://example.invalid/alpha-2.0.0" -> Right(v2Bytes)
+        ))
+      )
+
+      // 1) Legacy state-skipped tool without .binstaller-version emits none -> version (skipped).
+      val stateConfig = writeConfig(
+        tempRoot,
+        pinnedToolYaml(tempRoot, "1.0.0", stateFile = Some("legacy-transition.state.json"))
+      )
+      assert(service.apply(applyOptions(stateConfig)).status == InstallerRunStatus.Succeeded)
+      val alphaDir = tempRoot.resolve("apps/alpha")
+      Files.delete(alphaDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(alphaDir.resolve(InstalledMetadata.checksumFileName))
+      val legacyObs      = RecordingInstallerEventObserver()
+      val legacyRes      = service.applyWithEvents(applyOptions(stateConfig), legacyObs)
+      val expectedLegacy = Vector(
+        VersionTransition(toolName("alpha"), None, "1.0.0", VersionTransitionOutcome.Skipped)
+      )
+      assert(legacyRes.status == InstallerRunStatus.Succeeded)
+      assert(legacyRes.versionTransitions == expectedLegacy)
+      assert(summaryTransitions(legacyObs) == expectedLegacy)
+      assert(VersionTransition.render(expectedLegacy.head) == "alpha: none -> 1.0.0 (skipped)")
+
+      // 2) Version downgrade (2.0.0 -> 1.0.0) classifies as Updated.
+      val v2Config = tempRoot.resolve("v2-downgrade.yaml")
+      Files.writeString(v2Config, pinnedToolYaml(tempRoot, "2.0.0"))
+      assert(service.apply(applyOptions(v2Config)).status == InstallerRunStatus.Succeeded)
+      val v1Config = tempRoot.resolve("v1-downgrade.yaml")
+      Files.writeString(v1Config, pinnedToolYaml(tempRoot, "1.0.0"))
+      val downgradeObs      = RecordingInstallerEventObserver()
+      val downgradeRes      = service.applyWithEvents(applyOptions(v1Config), downgradeObs)
+      val expectedDowngrade = Vector(
+        VersionTransition(
+          toolName("alpha"),
+          Some("2.0.0"),
+          "1.0.0",
+          VersionTransitionOutcome.Updated
+        )
+      )
+      assert(downgradeRes.status == InstallerRunStatus.Succeeded)
+      assert(downgradeRes.versionTransitions == expectedDowngrade)
+      assert(summaryTransitions(downgradeObs) == expectedDowngrade)
+      assert(VersionTransition.render(expectedDowngrade.head) == "alpha: 2.0.0 -> 1.0.0 (updated)")
+
+      // 3) Dynamic latest-url tool whose bytes change produces Reinstalled.
+      var dynPayload = "dynamic-v1".getBytes(StandardCharsets.UTF_8)
+      val dynService = statefulService(
+        tempRoot,
+        new BytesBinaryDownloadClient:
+          protected def bytesFor(
+              url: String,
+              progressObserver: BinaryDownloadProgressObserver
+          ): Either[BinaryDownloadError, BinaryDownloadResult] =
+            Right(BinaryDownloadResult(dynPayload, UrlProvenance.direct(url)))
+      )
+      val dynConfig = tempRoot.resolve("dyn-change.yaml")
+      Files.writeString(dynConfig, dynamicLatestYaml(tempRoot))
+      assert(dynService.apply(applyOptions(dynConfig)).status == InstallerRunStatus.Succeeded)
+      dynPayload = "dynamic-v2".getBytes(StandardCharsets.UTF_8)
+      val dynObs      = RecordingInstallerEventObserver()
+      val dynRes      = dynService.applyWithEvents(applyOptions(dynConfig), dynObs)
+      val expectedDyn = Vector(
+        VersionTransition(
+          toolName("beta"),
+          Some("dynamic latest-url"),
+          "dynamic latest-url",
+          VersionTransitionOutcome.Reinstalled
+        )
+      )
+      assert(dynRes.status == InstallerRunStatus.Succeeded)
+      assert(dynRes.versionTransitions == expectedDyn)
+      assert(summaryTransitions(dynObs) == expectedDyn)
+      assert(
+        VersionTransition.render(expectedDyn.head) ==
+          "beta: dynamic latest-url -> dynamic latest-url (reinstalled)"
+      )

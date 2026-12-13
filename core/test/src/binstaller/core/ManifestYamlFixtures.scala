@@ -723,3 +723,103 @@ private[core] trait ManifestYamlFixtures:
       |        executables:
       |          - path: bin/gamma
       |""".stripMargin
+
+  protected def pinnedToolYaml(
+      tempRoot: Path,
+      version: String,
+      checksumHex: Option[String] = None,
+      stateFile: Option[String] = None,
+      symlinks: Vector[(String, String)] = Vector.empty
+  ): String =
+    val appsDir       = tempRoot.resolve("apps")
+    val stateLine     = stateFile.map(s => s"\n    stateFile: \"$s\"").getOrElse("")
+    val checksumBlock = checksumHex.map: hex =>
+      s"""
+         |          checksum:
+         |            algorithm: sha256
+         |            value: $hex""".stripMargin
+    .getOrElse("")
+    val symlinksBlock =
+      if symlinks.isEmpty then ""
+      else
+        val entries = symlinks
+          .map: (path, target) =>
+            s"""          - path: "$path"
+               |            target: "$target"""".stripMargin
+          .mkString("\n")
+        s"\n        symlinks:\n$entries"
+    s"""
+       |apiVersion: binstaller.io/v1alpha1
+       |kind: BinaryDistributionProfile
+       |metadata:
+       |  name: pinned-tool-profile
+       |spec:
+       |  policy:
+       |    appsDir: "$appsDir"$stateLine
+       |  vars: {}
+       |  versions:
+       |    alpha: "$version"
+       |  plan:
+       |    - name: alpha
+       |      kind: binary-tool
+       |      spec:
+       |        versionRef: alpha
+       |        installDir: "$appsDir/alpha"
+       |        createDirectories:
+       |          - bin
+       |        download:
+       |          url: https://example.invalid/alpha-$${version}
+       |          filename: alpha$checksumBlock
+       |        executables:
+       |          - path: bin/alpha$symlinksBlock
+       |""".stripMargin
+
+  protected def dynamicLatestYaml(
+      tempRoot: Path,
+      checksumHex: Option[String] = None,
+      symlinks: Vector[(String, String)] = Vector.empty
+  ): String =
+    val appsDir       = tempRoot.resolve("apps")
+    val checksumBlock = checksumHex.map: hex =>
+      s"""
+         |          checksum:
+         |            algorithm: sha256
+         |            value: $hex""".stripMargin
+    .getOrElse("")
+    val symlinksBlock =
+      if symlinks.isEmpty then ""
+      else
+        val entries = symlinks
+          .map: (path, target) =>
+            s"""          - path: "$path"
+               |            target: "$target"""".stripMargin
+          .mkString("\n")
+        s"\n        symlinks:\n$entries"
+    s"""
+       |apiVersion: binstaller.io/v1alpha1
+       |kind: BinaryDistributionProfile
+       |metadata:
+       |  name: dynamic-latest-profile
+       |spec:
+       |  policy:
+       |    appsDir: "$appsDir"
+       |  vars: {}
+       |  versions:
+       |    beta:
+       |      dynamic:
+       |        type: latest-url
+       |        note: upstream latest
+       |  plan:
+       |    - name: beta
+       |      kind: binary-tool
+       |      spec:
+       |        versionRef: beta
+       |        installDir: "$appsDir/beta"
+       |        createDirectories:
+       |          - bin
+       |        download:
+       |          url: https://example.invalid/latest/beta
+       |          filename: beta$checksumBlock
+       |        executables:
+       |          - path: bin/beta$symlinksBlock
+       |""".stripMargin
