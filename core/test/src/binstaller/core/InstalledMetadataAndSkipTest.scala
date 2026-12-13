@@ -1003,3 +1003,39 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       )
       assert(escape.isLeft)
       assert(!Files.exists(appsDir.resolve("outside-link"), LinkOption.NOFOLLOW_LINKS))
+
+    test(
+      "streaming checksum file writer matches renderChecksumFile and probe handles non-canonical entries"
+    ):
+      val tempRoot   = tempDirectory("meta-stream-writer")
+      val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      Files.createDirectories(installDir.resolve("bin"))
+      Files.createDirectories(installDir.resolve("share"))
+      Files.writeString(installDir.resolve("bin/alpha"), "alpha-bin")
+      Files.writeString(installDir.resolve("share/readme.txt"), "hello")
+      val artifactSha = Sha256Digest.trusted("c" * 64)
+
+      val written = InstalledMetadata.writeToStagingDir(installDir, "1.2.3", artifactSha)
+        .getOrElse(abort("expected metadata write to succeed"))
+      val onDisk   = Files.readString(installDir.resolve(InstalledMetadata.checksumFileName))
+      val rendered = InstalledMetadata.renderChecksumFile(artifactSha, written.fileChecksums)
+      assert(onDisk == rendered)
+
+      // Rewrite checksum file with non-canonical `./bin/alpha` path to verify slow-path matching.
+      val binHash      = written.fileChecksums.find(_.relativePath == "bin/alpha").get.sha256
+      val nonCanonical = InstalledMetadata.renderChecksumFile(
+        artifactSha,
+        Vector(InstalledFileChecksum("./bin/alpha", binHash))
+      )
+      Files.writeString(installDir.resolve(InstalledMetadata.checksumFileName), nonCanonical)
+      val tool = directTool(installDir).copy(
+        version = ResolvedVersion.Concrete("1.2.3"),
+        download = directTool(installDir).download.copy(checksum =
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          ))
+        )
+      )
+      assert(InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))

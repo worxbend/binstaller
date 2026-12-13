@@ -1,11 +1,13 @@
 package binstaller.core
 
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import scala.collection.mutable
 import scala.util.Try
@@ -18,9 +20,15 @@ private[core] object SafePaths:
       relative: String,
       allowCurrentDirectory: Boolean = false
   ): Either[String, Path] =
+    resolveInsideNormalized(root.toAbsolutePath.normalize(), relative, allowCurrentDirectory)
+
+  def resolveInsideNormalized(
+      normalizedRoot: Path,
+      relative: String,
+      allowCurrentDirectory: Boolean = false
+  ): Either[String, Path] =
     RelativeInstallPath.fromString(relative, allowCurrentDirectory).flatMap: validated =>
-      val normalizedRoot = root.toAbsolutePath.normalize()
-      val resolved       = normalizedRoot.resolve(validated.path).normalize()
+      val resolved = normalizedRoot.resolve(validated.path).normalize()
       if resolved.startsWith(normalizedRoot) then Right(resolved)
       else Left(s"path escapes root: $relative")
 
@@ -68,6 +76,23 @@ private[core] object SafePaths:
     if !normalizedResolved.startsWith(normalizedRoot) then true
     else if normalizedResolved == normalizedRoot then false
     else if Files.isSymbolicLink(normalizedResolved) then true
+    else hasSymlinkParent(normalizedRoot, normalizedResolved, verifiedNonSymlinkDirs)
+
+  /**
+   * Whether any parent directory strictly between `normalizedRoot` and already-normalized
+   * `normalizedResolved` is a symbolic link, memoizing verified non-symlink parents.
+   *
+   * Callers that immediately probe the leaf with `LinkOption.NOFOLLOW_LINKS` (such as
+   * `Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS)`) can use this to avoid a redundant
+   * second `lstat` on the leaf itself.
+   */
+  def hasSymlinkParent(
+      normalizedRoot: Path,
+      normalizedResolved: Path,
+      verifiedNonSymlinkDirs: mutable.HashSet[Path]
+  ): Boolean =
+    if !normalizedResolved.startsWith(normalizedRoot) then true
+    else if normalizedResolved == normalizedRoot then false
     else
       var parent  = normalizedResolved.getParent
       val pending = Vector.newBuilder[Path]
@@ -83,6 +108,26 @@ private[core] object SafePaths:
       else
         verifiedNonSymlinkDirs ++= pending.result()
         false
+
+  /** Parent directory of `path`, or the normalized current working directory when it has none. */
+  def parentOrCwd(path: Path): Path =
+    Option(path.getParent).getOrElse(Path.of("").toAbsolutePath.normalize())
+
+  /**
+   * Move `source` onto `target` atomically where supported, falling back to a plain replacing move
+   * when the filesystem raises `AtomicMoveNotSupportedException`.
+   */
+  def moveReplacing(source: Path, target: Path): Path =
+    try
+      Files.move(
+        source,
+        target,
+        StandardCopyOption.ATOMIC_MOVE,
+        StandardCopyOption.REPLACE_EXISTING
+      )
+    catch
+      case _: AtomicMoveNotSupportedException =>
+        Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
 
   /**
    * Best-effort recursive delete without following symlinks; returns paths that could not be

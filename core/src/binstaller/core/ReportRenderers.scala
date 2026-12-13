@@ -8,12 +8,7 @@ private[core] object VersionsReportRenderer:
       VersionSummaryRow(
         packageName = tool.name.value,
         version = ResolvedVersion.render(tool.version),
-        newer = statuses.get(tool.name) match
-          case Some(GitHubReleaseVersions.LatestReleaseStatus.Newer(tag)) =>
-            NewerVersionStatus.Available(tag)
-          case Some(GitHubReleaseVersions.LatestReleaseStatus.UpToDate) =>
-            NewerVersionStatus.UpToDate
-          case _ => NewerVersionStatus.Unknown
+        newer = statuses.getOrElse(tool.name, NewerVersionStatus.Unknown)
       )
     // Redact once here, before the rows leave core, so a renderer consuming `versionRows` gets the
     // same protection as one reading `lines`.

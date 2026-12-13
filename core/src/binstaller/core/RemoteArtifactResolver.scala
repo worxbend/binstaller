@@ -7,6 +7,22 @@ import binstaller.config.ValidationError
 
 import scala.collection.mutable
 
+private[core] final case class TemplateContext(
+    vars: Map[String, String],
+    version: ResolvedVersion
+):
+
+  def withVar(name: String, value: String): TemplateContext = copy(vars = vars + (name -> value))
+
+  def resolve(
+      raw: String,
+      path: String,
+      validate: (String, String) => Vector[ValidationError]
+  ): ResolvedValue[String] = PlanTemplates.resolve(raw, path, vars, version, validate)
+
+  def resolve(raw: String, path: String): ResolvedValue[String] =
+    PlanTemplates.resolve(raw, path, vars, version)
+
 private[core] object PlanTemplates:
 
   /**
@@ -73,9 +89,10 @@ private[core] object PlanTemplates:
       case Left(message) => Vector(ValidationError(path, message))
 
 private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient):
-  // Per-resolution HTTP response cache: multiple tools sharing one SHA256SUMS or version URL fetch
-  // it once per plan resolution rather than repeating identical network round-trips.
+  // Per-resolution HTTP response and parsed checksum-index caches: multiple tools sharing one
+  // SHA256SUMS or version URL fetch and index it once per plan resolution.
   private val textCache = mutable.HashMap.empty[String, Either[HttpTextError, HttpTextResponse]]
+  private val checksumIndexCache = mutable.HashMap.empty[String, Sha256SumChecksumFile.Index]
 
   def resolveHttpTextVersion(
       name: String,
@@ -120,24 +137,19 @@ private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient)
       checksum: ChecksumSpec,
       discovery: ChecksumDiscoverySpec,
       downloadPath: String,
-      vars: Map[String, String],
-      version: ResolvedVersion,
+      template: TemplateContext,
       resolvedFilename: String
   ): ResolvedValue[Option[ResolvedChecksum]] =
     val sourcePath = s"$downloadPath.checksum.discover"
-    val url        = PlanTemplates.resolve(
+    val url        = template.resolve(
       discovery.url,
       s"$sourcePath.url",
-      vars,
-      version,
       PlanTemplates.httpsUrlErrors
     )
     val file = discovery.file match
-      case Some(rawFile) => PlanTemplates.resolve(
+      case Some(rawFile) => template.resolve(
           rawFile,
           s"$sourcePath.file",
-          vars,
-          version,
           nonEmptyDiscoveryFile
         )
       case None => ResolvedValue(
@@ -171,7 +183,12 @@ private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient)
       file: String,
       sourcePath: String
   ): ResolvedValue[Option[ResolvedChecksum]] = discovery.kind match
-    case ChecksumDiscoveryKind.Sha256Sum => Sha256SumChecksumFile.find(response.text, file) match
+    case ChecksumDiscoveryKind.Sha256Sum =>
+      val parsedIndex = checksumIndexCache.getOrElseUpdate(
+        response.provenance.initialUrl,
+        Sha256SumChecksumFile.index(response.text)
+      )
+      parsedIndex.find(file) match
         case Sha256SumChecksumFile.Lookup.Found(value) => ResolvedValue.valid(Some(ResolvedChecksum(
             checksum.algorithm,
             value,

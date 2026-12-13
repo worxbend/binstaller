@@ -137,20 +137,24 @@ private[core] final case class InstallerEventContext(
   def elapsedTime: Duration = Duration.ofNanos(nanoTime() - startedAtNanos)
 
   def emit(event: Duration => InstallerEvent): Unit =
-    try observer.onEvent(event(elapsedTime))
-    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+    if observer ne InstallerEventObserver.none then
+      try observer.onEvent(event(elapsedTime))
+      catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
   def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
-    try observer.onDownloadFailed(toolName, url, reason)
-    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+    if observer ne InstallerEventObserver.none then
+      try observer.onDownloadFailed(toolName, url, reason)
+      catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
 
   def serialized(using Ox, BufferCapacity): InstallerEventContext =
-    val sink = Actor.create(SerializedInstallerEventSink(observer))
-    copy(observer = new InstallerEventObserver:
-      override def onEvent(event: InstallerEvent): Unit = askActor(sink.ask(_.emit(event)))
+    if observer eq InstallerEventObserver.none then this
+    else
+      val sink = Actor.create(SerializedInstallerEventSink(observer))
+      copy(observer = new InstallerEventObserver:
+        override def onEvent(event: InstallerEvent): Unit = askActor(sink.ask(_.emit(event)))
 
-      override def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
-        askActor(sink.ask(_.emitDownloadFailed(toolName, url, reason))))
+        override def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
+          askActor(sink.ask(_.emitDownloadFailed(toolName, url, reason))))
 
   private def askActor(call: => Unit): Unit =
     try call

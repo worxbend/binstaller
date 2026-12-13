@@ -79,8 +79,8 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
 
       assert(calls.get() == 1)
       assert(statuses == Map(
-        toolName("jujutsu")     -> GitHubReleaseVersions.LatestReleaseStatus.Newer("v0.41.0"),
-        toolName("jujutsu-alt") -> GitHubReleaseVersions.LatestReleaseStatus.Newer("v0.41.0")
+        toolName("jujutsu")     -> NewerVersionStatus.Available("v0.41.0"),
+        toolName("jujutsu-alt") -> NewerVersionStatus.Available("v0.41.0")
       ))
 
     test("semantic version ordering distinguishes stable and prerelease versions"):

@@ -462,13 +462,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         Files.createDirectories(executable.getParent)
         Files.writeString(executable, "existing")
         ()
-      val betaStarted = CountDownLatch(1)
-      val client      = new BinaryDownloadClient:
+      val alphaStarted = CountDownLatch(1)
+      val client       = new BinaryDownloadClient:
         def downloadArtifactWithProvenance(
             url: String,
             progressObserver: BinaryDownloadProgressObserver
         ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
-          if url == alpha.download.url then
+          if url == beta.download.url then
             Files.writeString(artifact, "replacement")
             Right(BinaryDownloadArtifact(
               artifact,
@@ -477,7 +477,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
               "replacement".length.toLong
             ))
           else
-            betaStarted.countDown()
+            alphaStarted.countDown()
             Thread.sleep(30_000L)
             Left(BinaryDownloadError(url, "expected cancellation"))
       val installer = DirectBinaryInstaller(client, InstallFileSystem.nio)
@@ -495,10 +495,11 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           InstallerEventContext.start(InstallerEventObserver.none),
           parallelism(2)
         ))
-        assert(betaStarted.await(2, TimeUnit.SECONDS))
-        // Artifact disposal happens after alpha has finished verification and mode application.
+        assert(alphaStarted.await(2, TimeUnit.SECONDS))
+        // Artifact disposal happens after beta has finished verification and mode application,
+        // while beta's ready stage waits for alpha to reach the head of manifest order.
         assert(eventually(Duration.ofSeconds(2))(
-          hasStagedInstall(tempRoot, "alpha") && !Files.exists(artifact)
+          hasStagedInstall(tempRoot, "beta") && !Files.exists(artifact)
         ))
         running.cancel()
 
@@ -1019,6 +1020,186 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         backupsOf(installDir).foreach: dir =>
           val _ = dir.resolve("locked").toFile.setWritable(true)
           val _ = SafePaths.deleteRecursively(dir)
+
+    test("fail-fast streaming does not download later tools after tool 1 fails at parallelism 1"):
+      val tempRoot   = tempDirectory("core-stream-failfast-p1")
+      val downloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val tools      = Vector("alpha", "beta", "gamma").map: name =>
+        directTool(tempRoot.resolve(name)).copy(
+          name = toolName(name),
+          download = ResolvedDownload(
+            url = s"https://example.invalid/$name",
+            filename = name,
+            checksum = None,
+            archive = None
+          ),
+          executables = Vector(ResolvedExecutable(s"bin/$name", None))
+        )
+      val client = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          val _ = downloaded.add(url)
+          if url.endsWith("/alpha") then Left(BinaryDownloadError(url, "404 not found"))
+          else
+            Right(BinaryDownloadResult(
+              "ok".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+      val installer = DirectBinaryInstaller(client, InstallFileSystem.nio)
+      val plan      = ResolvedPlan(
+        ResolvedPolicy.restricted(tempRoot.toString),
+        tools,
+        SensitiveValueRedactions.empty
+      )
+
+      val result = installer.installPlanWithObserver(
+        plan,
+        VerboseOutput.Disabled,
+        _ => Right(()),
+        InstallerEventContext.start(InstallerEventObserver.none),
+        parallelism(1)
+      )
+
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(downloaded.iterator().asScala.toVector == Vector("https://example.invalid/alpha"))
+      assert(!Files.exists(tempRoot.resolve("beta")))
+      assert(!Files.exists(tempRoot.resolve("gamma")))
+
+    test("fail-fast streaming cancels in-flight preparation and bounds live staged directories"):
+      val tempRoot   = tempDirectory("core-stream-cancel-and-bound")
+      val betaStuck  = CountDownLatch(1)
+      val downloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val tools      = Vector("alpha", "beta", "gamma").map: name =>
+        directTool(tempRoot.resolve(name)).copy(
+          name = toolName(name),
+          download = ResolvedDownload(
+            url = s"https://example.invalid/$name",
+            filename = name,
+            checksum = None,
+            archive = None
+          ),
+          executables = Vector(ResolvedExecutable(s"bin/$name", None))
+        )
+      val failFastClient = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          val _ = downloaded.add(url)
+          if url.endsWith("/alpha") then
+            val _ = betaStuck.await(2, TimeUnit.SECONDS)
+            Left(BinaryDownloadError(url, "boom"))
+          else if url.endsWith("/beta") then
+            betaStuck.countDown()
+            Thread.sleep(30_000L)
+            Right(BinaryDownloadResult(
+              "beta".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+          else
+            Right(BinaryDownloadResult(
+              "gamma".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+      val startedAt = System.nanoTime()
+      val failRes   = DirectBinaryInstaller(failFastClient, InstallFileSystem.nio)
+        .installPlanWithObserver(
+          ResolvedPlan(
+            ResolvedPolicy.restricted(tempRoot.toString),
+            tools,
+            SensitiveValueRedactions.empty
+          ),
+          VerboseOutput.Disabled,
+          _ => Right(()),
+          InstallerEventContext.start(InstallerEventObserver.none),
+          parallelism(2)
+        )
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+      assert(failRes.status == InstallerRunStatus.Failed)
+      assert(elapsedMs < 3000L)
+      assert(!downloaded.iterator().asScala.exists(_.endsWith("/gamma")))
+
+      // Verify peak live staged directories stay bounded by O(parallelism) across 6 tools.
+      val boundRoot  = tempDirectory("core-stream-stage-bound")
+      val liveStages = java.util.concurrent.atomic.AtomicInteger(0)
+      val peakStages = java.util.concurrent.atomic.AtomicInteger(0)
+      val trackingFs = new InstallFileSystem:
+        private val delegate = InstallFileSystem.nio
+        private def trackStage(res: Either[InstallFileSystemError.StagingFailed, StagedInstall]) =
+          res.foreach: _ =>
+            val current = liveStages.incrementAndGet()
+            val _       = peakStages.updateAndGet(prev => math.max(prev, current))
+          res
+        override def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          trackStage(delegate.stageDirectBinaryFromFile(
+            installDir,
+            createDirectories,
+            executablePath,
+            artifact
+          ))
+        override def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          trackStage(delegate.stageArchiveFromFile(
+            installDir,
+            createDirectories,
+            archive,
+            artifact
+          ))
+        override def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
+          delegate.applyExecutableModes(stagedInstall, executables)
+        override def replaceInstall(
+            stagedInstall: StagedInstall
+        ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
+          val res = delegate.replaceInstall(stagedInstall)
+          if res.isRight then
+            val _ = liveStages.decrementAndGet()
+          res
+        override def discardStaged(stagedInstall: StagedInstall): Unit =
+          delegate.discardStaged(stagedInstall)
+      val sixTools = (1 to 6).toVector.map: idx =>
+        val name = s"tool-$idx"
+        directTool(boundRoot.resolve(name)).copy(
+          name = toolName(name),
+          download = ResolvedDownload(
+            url = s"https://example.invalid/$name",
+            filename = name,
+            checksum = None,
+            archive = None
+          ),
+          executables = Vector(ResolvedExecutable(s"bin/$name", None))
+        )
+      val boundRes = DirectBinaryInstaller(
+        FakeBinaryDownloadClient.success("payload".getBytes(StandardCharsets.UTF_8)),
+        trackingFs
+      ).installPlanWithObserver(
+        ResolvedPlan(
+          ResolvedPolicy.restricted(boundRoot.toString),
+          sixTools,
+          SensitiveValueRedactions.empty
+        ),
+        VerboseOutput.Disabled,
+        _ => Right(()),
+        InstallerEventContext.start(InstallerEventObserver.none),
+        parallelism(2)
+      )
+      assert(boundRes.status == InstallerRunStatus.Succeeded)
+      assert(liveStages.get() == 0)
+      assert(peakStages.get() <= 3)
 
   // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
   // there. Printing that keeps a green run from claiming a check it did not make.

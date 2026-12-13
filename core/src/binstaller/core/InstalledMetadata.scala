@@ -4,6 +4,7 @@ import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -11,10 +12,13 @@ import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
@@ -88,16 +92,16 @@ object InstalledMetadata:
       : Either[String, Vector[InstalledFileChecksum]] =
     val normalizedRoot = root.toAbsolutePath.normalize()
     Try:
-      Using.resource(Files.walk(normalizedRoot)): stream =>
-        stream
-          .iterator()
-          .asScala
-          .filter(path =>
-            !Files.isSymbolicLink(path) && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-          )
-          .map(path => normalizeRelativePath(normalizedRoot.relativize(path)) -> path)
-          .filter((relative, _) => !metadataFileNames.contains(relative))
-          .toVector
+      val collected = Vector.newBuilder[(String, Path)]
+      val visitor   = new SimpleFileVisitor[Path]:
+        override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult =
+          if attrs.isRegularFile && !attrs.isSymbolicLink then
+            val relative = normalizeRelativePath(normalizedRoot.relativize(file))
+            if !metadataFileNames.contains(relative) then
+              val _ = collected += (relative -> file)
+          FileVisitResult.CONTINUE
+      val _ = Files.walkFileTree(normalizedRoot, visitor)
+      collected.result()
     match
       case Failure(error) => Left(Diagnostics.describe(error))
       case Success(files) =>
@@ -162,8 +166,8 @@ object InstalledMetadata:
       val buffer        = Sha256.newBuffer()
       val verifiedDirs  = mutable.HashSet[Path](normalizedRoot)
       metadata.fileChecksums.forall: entry =>
-        SafePaths.resolveInside(normalizedRoot, entry.relativePath).exists: resolved =>
-          !SafePaths.hasSymlinkSegment(normalizedRoot, resolved, verifiedDirs) &&
+        SafePaths.resolveInsideNormalized(normalizedRoot, entry.relativePath).exists: resolved =>
+          !SafePaths.hasSymlinkParent(normalizedRoot, resolved, verifiedDirs) &&
             Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) &&
             digestRegularFile(resolved, messageDigest, buffer).contains(entry.sha256)
 
@@ -204,8 +208,8 @@ object InstalledMetadata:
   private def readChecksumFileStreaming(
       path: Path,
       maxBytes: Long
-  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] = Try:
-    if !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) then None
+  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
+    if !Try(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).getOrElse(false) then None
     else
       Using.Manager: use =>
         val raw     = use(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
@@ -216,8 +220,7 @@ object InstalledMetadata:
           .onUnmappableCharacter(CodingErrorAction.REPORT)
         val reader = use(BufferedReader(InputStreamReader(bounded, decoder)))
         parseChecksumLines(reader)
-      .get
-  .toOption.flatten
+      .toOption.flatten
 
   private def parseChecksumLines(
       reader: BufferedReader
@@ -377,19 +380,52 @@ object InstalledMetadata:
       StandardOpenOption.WRITE,
       LinkOption.NOFOLLOW_LINKS
     )
-    val _ = Files.writeString(
+    Using.resource(Files.newBufferedWriter(
       checksumPath,
-      renderChecksumFile(metadata.artifactSha256, metadata.fileChecksums),
       StandardCharsets.UTF_8,
       StandardOpenOption.CREATE,
       StandardOpenOption.TRUNCATE_EXISTING,
       StandardOpenOption.WRITE,
       LinkOption.NOFOLLOW_LINKS
-    )
+    )): writer =>
+      writeChecksumFileStreaming(writer, metadata.artifactSha256, metadata.fileChecksums)
     metadata
   match
     case Success(written) => Right(written)
     case Failure(error)   => Left(Diagnostics.describe(error))
+
+  private def writeChecksumFileStreaming(
+      writer: BufferedWriter,
+      artifactSha256: Sha256Digest,
+      fileChecksums: Vector[InstalledFileChecksum]
+  ): Unit =
+    writer.write(checksumHeaderLine)
+    writer.write('\n')
+    writer.write(artifactHeaderPrefix)
+    writer.write(artifactSha256.value)
+    writer.write('\n')
+    val ordered =
+      if isSortedByRelativePath(fileChecksums) then fileChecksums
+      else fileChecksums.sortBy(_.relativePath)
+    ordered.foreach: entry =>
+      if needsEscaping(entry.relativePath) then
+        writer.write('\\')
+        writer.write(entry.sha256.value)
+        writer.write("  ")
+        writer.write(escapePath(entry.relativePath))
+      else
+        writer.write(entry.sha256.value)
+        writer.write("  ")
+        writer.write(entry.relativePath)
+      writer.write('\n')
+
+  private def isSortedByRelativePath(entries: Vector[InstalledFileChecksum]): Boolean =
+    var index  = 1
+    var sorted = true
+    while index < entries.length && sorted do
+      if entries(index - 1).relativePath > entries(index).relativePath then sorted = false
+      index += 1
+    sorted
 
   private def readBoundedUtf8File(path: Path, maxBytes: Long): Option[String] = Try:
     if !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) then None

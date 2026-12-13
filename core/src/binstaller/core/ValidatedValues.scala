@@ -148,22 +148,28 @@ private[core] object NetworkTargetGuard:
       var index  = 0
       var valid  = true
       while index < tokens.length && valid do
-        val token  = tokens(index)
-        val isLast = index == tokens.length - 1
-        if token.contains('.') then
-          if allowEmbeddedIpv4 && isLast then
-            parseCanonicalIpv4(token) match
-              case Some(v4) => out.write(v4, 0, 4)
-              case None     => valid = false
-          else valid = false
-        else if token.isEmpty || token.length > 4 || !token.forall(isAsciiHexDigit) then
-          valid = false
-        else
-          val word = Integer.parseInt(token, 16)
-          out.write((word >>> 8) & 0xff)
-          out.write(word & 0xff)
+        val canBeIpv4 = allowEmbeddedIpv4 && index == tokens.length - 1
+        valid = writeIpv6Token(tokens(index), canBeIpv4, out)
         index += 1
       if valid then Some(out.toByteArray) else None
+
+  private def writeIpv6Token(
+      token: String,
+      canBeIpv4: Boolean,
+      out: java.io.ByteArrayOutputStream
+  ): Boolean =
+    if token.contains('.') then
+      if !canBeIpv4 then false
+      else
+        parseCanonicalIpv4(token).exists: v4 =>
+          out.write(v4, 0, 4)
+          true
+    else if token.isEmpty || token.length > 4 || !token.forall(isAsciiHexDigit) then false
+    else
+      val word = Integer.parseInt(token, 16)
+      out.write((word >>> 8) & 0xff)
+      out.write(word & 0xff)
+      true
 
   private def isAsciiDigit(ch: Char): Boolean = ch >= '0' && ch <= '9'
 
@@ -198,40 +204,62 @@ private[core] object NetworkTargetGuard:
       (b0 & 0xf0) == 240
     case _ => false
 
+  private val blockedIpv6Predicates: Vector[Array[Byte] => Boolean] = Vector(
+    isUniqueLocal,
+    isNat64WellKnown,
+    isNat64Local,
+    isSixToFour,
+    isDeprecatedIpv4Compatible,
+    isSiit,
+    isTeredo,
+    isDiscardOnly
+  )
+
   private def isBlockedIpv6Special(address: InetAddress): Boolean = address match
     case v6: Inet6Address =>
       val bytes = v6.getAddress()
-      val b0    = bytes(0) & 0xff
-      val b1    = bytes(1) & 0xff
-      val b2    = bytes(2) & 0xff
-      val b3    = bytes(3) & 0xff
-      val b4    = bytes(4) & 0xff
-      val b5    = bytes(5) & 0xff
-      // fc00::/7 (unique-local, RFC 4193)
-      (b0 & 0xfe) == 0xfc ||
-      // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
-      (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b && allZero(bytes, 4, 12)) ||
-      // 64:ff9b:1::/48 (NAT64 local-use prefix, RFC 8215)
-      (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b && b4 == 0x00 && b5 == 0x01) ||
-      // 2002::/16 (6to4, RFC 3056 — embeds arbitrary IPv4 in bytes 2..5)
-      (b0 == 0x20 && b1 == 0x02) ||
-      // ::/96 (deprecated IPv4-compatible IPv6)
-      allZero(bytes, 0, 12) ||
-      // ::ffff:0:0:0/96 (SIIT IPv4-translated, RFC 2765)
-      (allZero(bytes, 0, 8) && (bytes(8) & 0xff) == 0xff && (bytes(9) & 0xff) == 0xff &&
-        bytes(10) == 0 && bytes(11) == 0) ||
-      // 2001::/32 (Teredo tunneling, RFC 4380)
-      (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) ||
-      // 100::/64 (discard-only, RFC 6666)
-      (b0 == 0x01 && b1 == 0x00 && allZero(bytes, 2, 8))
+      blockedIpv6Predicates.exists(_(bytes))
     case _ => false
+
+  private def ubyte(bytes: Array[Byte], index: Int): Int = bytes(index) & 0xff
+
+  // fc00::/7 (unique-local, RFC 4193)
+  private def isUniqueLocal(bytes: Array[Byte]): Boolean = (ubyte(bytes, 0) & 0xfe) == 0xfc
+
+  private def isNat64Prefix(bytes: Array[Byte]): Boolean = ubyte(bytes, 0) == 0x00 &&
+    ubyte(bytes, 1) == 0x64 && ubyte(bytes, 2) == 0xff && ubyte(bytes, 3) == 0x9b
+
+  // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
+  private def isNat64WellKnown(bytes: Array[Byte]): Boolean = isNat64Prefix(bytes) &&
+    allZero(bytes, 4, 12)
+
+  // 64:ff9b:1::/48 (NAT64 local-use prefix, RFC 8215)
+  private def isNat64Local(bytes: Array[Byte]): Boolean = isNat64Prefix(bytes) && bytes(4) == 0 &&
+    ubyte(bytes, 5) == 0x01
+
+  // 2002::/16 (6to4, RFC 3056 — embeds arbitrary IPv4 in bytes 2..5)
+  private def isSixToFour(bytes: Array[Byte]): Boolean = ubyte(bytes, 0) == 0x20 &&
+    ubyte(bytes, 1) == 0x02
+
+  // ::/96 (deprecated IPv4-compatible IPv6)
+  private def isDeprecatedIpv4Compatible(bytes: Array[Byte]): Boolean = allZero(bytes, 0, 12)
+
+  // ::ffff:0:0:0/96 (SIIT IPv4-translated, RFC 2765)
+  private def isSiit(bytes: Array[Byte]): Boolean = allZero(bytes, 0, 8) &&
+    ubyte(bytes, 8) == 0xff && ubyte(bytes, 9) == 0xff && allZero(bytes, 10, 12)
+
+  // 2001::/32 (Teredo tunneling, RFC 4380)
+  private def isTeredo(bytes: Array[Byte]): Boolean = ubyte(bytes, 0) == 0x20 &&
+    ubyte(bytes, 1) == 0x01 && allZero(bytes, 2, 4)
+
+  // 100::/64 (discard-only, RFC 6666)
+  private def isDiscardOnly(bytes: Array[Byte]): Boolean = ubyte(bytes, 0) == 0x01 &&
+    bytes(1) == 0 && allZero(bytes, 2, 8)
 
   private def allZero(bytes: Array[Byte], from: Int, until: Int): Boolean =
     var index = from
-    while index < until do
-      if bytes(index) != 0 then return false
-      index += 1
-    true
+    while index < until && bytes(index) == 0 do index += 1
+    index == until
 
 /** A syntactically safe relative path that cannot traverse above its root. */
 final case class RelativeInstallPath private (value: String, path: Path)

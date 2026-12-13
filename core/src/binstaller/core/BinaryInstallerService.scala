@@ -70,9 +70,9 @@ object BinaryInstallerService:
   /**
    * Create the production resolving service with the default installer and cwd state store.
    *
-   * Allocates an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]]; prefer
-   * [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when deterministic HTTP client
-   * cleanup matters.
+   * Defers allocating an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]] until the
+   * first download; prefer [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when
+   * deterministic HTTP client cleanup matters.
    */
   def resolving(httpTextClient: HttpTextClient): BinaryInstaller =
     resolving(httpTextClient, DirectBinaryInstaller.default)
@@ -81,8 +81,9 @@ object BinaryInstallerService:
    * Create a resolving service with explicit resolution inputs, primarily for deterministic
    * host-platform tests.
    *
-   * Allocates an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]]; prefer
-   * [[BinaryInstaller.useWith]] when deterministic HTTP client cleanup matters.
+   * Defers allocating an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]] until the
+   * first download; prefer [[BinaryInstaller.useWith]] when deterministic HTTP client cleanup
+   * matters.
    */
   def resolving(
       httpTextClient: HttpTextClient,
@@ -96,9 +97,9 @@ object BinaryInstallerService:
   /**
    * Create the production resolving service with explicit sudo credential handling.
    *
-   * Allocates an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]]; prefer
-   * [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when deterministic HTTP client
-   * cleanup matters.
+   * Defers allocating an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]] until the
+   * first download; prefer [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when
+   * deterministic HTTP client cleanup matters.
    */
   def resolving(
       httpTextClient: HttpTextClient,

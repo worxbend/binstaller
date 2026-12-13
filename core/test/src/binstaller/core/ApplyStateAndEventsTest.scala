@@ -1020,3 +1020,19 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         updated.tools.find(_.name.value == "alpha").flatMap(_.download).map(_.initialUrl) ==
           Some("https://example.invalid/alpha-2.0.0")
       )
+
+    test(
+      "InstallerEventObserver.none short-circuits serialized event context and download progress adapter"
+    ):
+      val noneCtx = InstallerEventContext.start(InstallerEventObserver.none)
+      val tool    = directTool(Path.of("/tmp/alpha"))
+      assert(
+        ApplyEventAdapter.downloadProgressObserver(
+          tool,
+          noneCtx,
+          SensitiveValueRedactions.empty
+        ) eq BinaryDownloadProgressObserver.none
+      )
+      ox.supervised:
+        given ox.channels.BufferCapacity = ox.channels.BufferCapacity(2)
+        assert(noneCtx.serialized eq noneCtx)

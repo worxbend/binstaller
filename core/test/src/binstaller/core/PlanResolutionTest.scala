@@ -802,3 +802,129 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
       assert(excluded == Left(ResolvePlanError.SelectionFailed(Vector(
         "tool 'mac-tool' is excluded for this host (linux/amd64) by its when selector"
       ))))
+
+    test("plan validation reports vars and versions errors in deterministic key order"):
+      val yaml =
+        """apiVersion: binstaller.io/v1alpha1
+          |kind: BinaryDistributionProfile
+          |metadata:
+          |  name: deterministic-order
+          |spec:
+          |  policy:
+          |    mode: strict
+          |    appsDir: /home/test/.apps
+          |  vars:
+          |    zVar: "${missingZ}"
+          |    aVar: "${missingA}"
+          |    mVar: "${missingM}"
+          |    bVar: "${missingB}"
+          |    yVar: "${missingY}"
+          |    cVar: "${missingC}"
+          |  versions:
+          |    zVer:
+          |      dynamic:
+          |        type: latest-url
+          |    aVer:
+          |      dynamic:
+          |        type: latest-url
+          |    mVer:
+          |      dynamic:
+          |        type: latest-url
+          |    bVer:
+          |      dynamic:
+          |        type: latest-url
+          |    yVer:
+          |      dynamic:
+          |        type: latest-url
+          |  plan:
+          |    - name: t1
+          |      kind: binary-tool
+          |      spec:
+          |        versionRef: zVer
+          |        installDir: /home/test/.apps/t1
+          |        download:
+          |          url: https://example.invalid/t1
+          |          filename: t1
+          |          checksum:
+          |            algorithm: sha256
+          |            value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          |        executables:
+          |          - path: bin/t1
+          |    - name: t2
+          |      kind: binary-tool
+          |      spec:
+          |        versionRef: aVer
+          |        installDir: /home/test/.apps/t2
+          |        download:
+          |          url: https://example.invalid/t2
+          |          filename: t2
+          |          checksum:
+          |            algorithm: sha256
+          |            value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          |        executables:
+          |          - path: bin/t2
+          |    - name: t3
+          |      kind: binary-tool
+          |      spec:
+          |        versionRef: mVer
+          |        installDir: /home/test/.apps/t3
+          |        download:
+          |          url: https://example.invalid/t3
+          |          filename: t3
+          |          checksum:
+          |            algorithm: sha256
+          |            value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          |        executables:
+          |          - path: bin/t3
+          |    - name: t4
+          |      kind: binary-tool
+          |      spec:
+          |        versionRef: bVer
+          |        installDir: /home/test/.apps/t4
+          |        download:
+          |          url: https://example.invalid/t4
+          |          filename: t4
+          |          checksum:
+          |            algorithm: sha256
+          |            value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          |        executables:
+          |          - path: bin/t4
+          |    - name: t5
+          |      kind: binary-tool
+          |      spec:
+          |        versionRef: yVer
+          |        installDir: /home/test/.apps/t5
+          |        download:
+          |          url: https://example.invalid/t5
+          |          filename: t5
+          |          checksum:
+          |            algorithm: sha256
+          |            value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          |        executables:
+          |          - path: bin/t5
+          |""".stripMargin
+      val profile = ConfigModule.loadString(yaml).toOption.get
+      val errors  = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64")),
+        FakeHttpTextClient("")
+      ) match
+        case Left(ResolvePlanError.ValidationFailed(errs)) => errs.map(_.path)
+        case Right(_)                                      => abort("expected validation errors")
+      val varErrorPaths = errors.filter(_.startsWith("spec.vars."))
+      val verErrorPaths = errors.filter(_.startsWith("spec.versions."))
+      assert(varErrorPaths == Vector(
+        "spec.vars.aVar",
+        "spec.vars.bVar",
+        "spec.vars.cVar",
+        "spec.vars.mVar",
+        "spec.vars.yVar",
+        "spec.vars.zVar"
+      ))
+      assert(verErrorPaths == Vector(
+        "spec.versions.aVer.dynamic.type",
+        "spec.versions.bVer.dynamic.type",
+        "spec.versions.mVer.dynamic.type",
+        "spec.versions.yVer.dynamic.type",
+        "spec.versions.zVer.dynamic.type"
+      ))

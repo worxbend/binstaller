@@ -2,6 +2,8 @@ package binstaller.core
 
 import binstaller.config.Sha256Digest
 
+import scala.collection.mutable
+
 private[core] object Sha256SumChecksumFile:
 
   /** Outcome of looking up a filename in a sha256sum-style checksum file. */
@@ -10,25 +12,45 @@ private[core] object Sha256SumChecksumFile:
     case NotFound
     case Ambiguous(paths: Vector[String])
 
+  /** Pre-indexed checksum file allowing O(1) lookups across multiple tools sharing one URL. */
+  final class Index private[Sha256SumChecksumFile] (
+      exact: Map[String, Vector[Sha256Digest]],
+      byBaseName: Map[String, Vector[(Sha256Digest, String)]]
+  ):
+
+    def find(file: String): Lookup = exact.get(file) match
+      case Some(Vector(hash)) => Lookup.Found(hash)
+      case Some(many)         =>
+        // Duplicate exact lines carrying the same digest are harmless; conflicting digests for the
+        // same requested path must never be silently disambiguated. Digests are normalized at
+        // construction, so `distinct` no longer depends on the file's letter case.
+        many.distinct match
+          case Vector(hash) => Lookup.Found(hash)
+          case _            => Lookup.Ambiguous(Vector.fill(many.size)(file))
+      case None => byBaseName.get(file) match
+          case Some(Vector((hash, _))) => Lookup.Found(hash)
+          case Some(many)              => Lookup.Ambiguous(many.map(_._2))
+          case None                    => Lookup.NotFound
+
+  /** Build an index of all valid entries in `content` in one O(L) pass. */
+  def index(content: String): Index =
+    val exact      = mutable.HashMap.empty[String, mutable.ArrayBuffer[Sha256Digest]]
+    val byBaseName = mutable.HashMap.empty[String, mutable.ArrayBuffer[(Sha256Digest, String)]]
+    content.linesIterator.foreach: line =>
+      parseLine(line).foreach: (digest, candidate) =>
+        val _ = exact.getOrElseUpdate(candidate, mutable.ArrayBuffer.empty) += digest
+        val _ = byBaseName
+          .getOrElseUpdate(fileName(candidate), mutable.ArrayBuffer.empty) += (digest -> candidate)
+    Index(
+      exact.view.mapValues(_.toVector).toMap,
+      byBaseName.view.mapValues(_.toVector).toMap
+    )
+
   // Prefer an exact path match so a checksum file listing several platforms (e.g. `linux/tool` and
   // `darwin/tool`) never silently resolves the wrong entry for a requested basename. Only when no
   // exact path matches do we fall back to basename matching, and any real collision is surfaced as
   // Ambiguous instead of quietly picking the first line.
-  def find(content: String, file: String): Lookup =
-    val entries = content.linesIterator.flatMap(parseLine).toVector
-    entries.filter((_, candidate) => candidate == file) match
-      case Vector((hash, _)) => Lookup.Found(hash)
-      case Vector()          => entries.filter((_, candidate) => fileName(candidate) == file) match
-          case Vector((hash, _)) => Lookup.Found(hash)
-          case Vector()          => Lookup.NotFound
-          case many              => Lookup.Ambiguous(many.map((_, candidate) => candidate))
-      case many =>
-        // Duplicate exact lines carrying the same digest are harmless; conflicting digests for the
-        // same requested path must never be silently disambiguated. Digests are normalized at
-        // construction, so `distinct` no longer depends on the file's letter case.
-        many.map((hash, _) => hash).distinct match
-          case Vector(hash) => Lookup.Found(hash)
-          case _            => Lookup.Ambiguous(many.map((_, candidate) => candidate))
+  def find(content: String, file: String): Lookup = index(content).find(file)
 
   private def parseLine(line: String): Option[(Sha256Digest, String)] =
     // Never trim the line: the filename is part of it and may legitimately end with spaces.
@@ -37,14 +59,21 @@ private[core] object Sha256SumChecksumFile:
       // GNU coreutils prefixes a line with `\` when the filename contains a backslash or newline,
       // escaping those characters in the filename token that follows the digest.
       val escaped = line.startsWith("\\")
-      val body    = if escaped then line.drop(1) else line
-      // A line whose first token is not a valid digest is skipped, exactly as the old regex
-      // rejection did -- checksum files routinely carry headers and comments.
-      body.split("\\s+", 2).toVector match
-        case Vector(hash, path) => Sha256Digest.fromString(hash).toOption.map: digest =>
-            val name = path.stripPrefix("*")
-            digest -> (if escaped then unescape(name) else name)
-        case _ => None
+      val body    = if escaped then line.substring(1) else line
+      // A line whose first token is not a valid 64-hex digest followed by whitespace is skipped --
+      // checksum files routinely carry headers and comments.
+      if body.length < 65 || !isRegexWhitespace(body.charAt(64)) then None
+      else
+        Sha256Digest.fromString(body.substring(0, 64)).toOption.map: digest =>
+          var pathStart = 64
+          while pathStart < body.length && isRegexWhitespace(body.charAt(pathStart)) do
+            pathStart += 1
+          val rawPath = body.substring(pathStart)
+          val name    = if rawPath.startsWith("*") then rawPath.substring(1) else rawPath
+          digest -> (if escaped then unescape(name) else name)
+
+  private def isRegexWhitespace(ch: Char): Boolean = ch == ' ' || ch == '\t' || ch == '\n' ||
+    ch == '\u000b' || ch == '\f' || ch == '\r'
 
   private def unescape(value: String): String =
     val builder = new java.lang.StringBuilder(value.length)
@@ -70,4 +99,11 @@ private[core] object Sha256SumChecksumFile:
     builder.toString
 
   private def fileName(path: String): String =
-    path.split('/').toVector.filter(_.nonEmpty).lastOption.getOrElse(path)
+    var end = path.length
+    while end > 0 && path.charAt(end - 1) == '/' do end -= 1
+    if end == 0 then path
+    else
+      val slash = path.lastIndexOf('/', end - 1)
+      if slash < 0 then
+        if end == path.length then path else path.substring(0, end)
+      else path.substring(slash + 1, end)

@@ -13,12 +13,6 @@ import scala.util.Try
 /** GitHub release metadata used to annotate `versions` output. */
 private[core] object GitHubReleaseVersions:
 
-  /** Whether a newer GitHub release exists for a tool, or the status could not be determined. */
-  enum LatestReleaseStatus:
-    case Newer(tag: String)
-    case UpToDate
-    case Unknown
-
   // Small bound: these are rate-limited GitHub API calls, not bulk transfers.
   private val maxParallelism = 4
 
@@ -26,13 +20,13 @@ private[core] object GitHubReleaseVersions:
   def versionStatusByTool(
       plan: ResolvedPlan,
       httpTextClient: HttpTextClient
-  ): Map[ToolName, LatestReleaseStatus] =
+  ): Map[ToolName, NewerVersionStatus] =
     val candidatesByTool = candidates(plan).map(candidate => candidate.toolName -> candidate).toMap
     val latestTags       = latestTagsByRepo(candidatesByTool.values.toVector, httpTextClient)
     plan.tools.map: tool =>
       val status = candidatesByTool.get(tool.name) match
         case Some(candidate) => latestStatus(candidate, latestTags.getOrElse(candidate.repo, None))
-        case None            => LatestReleaseStatus.Unknown
+        case None            => NewerVersionStatus.Unknown
       tool.name -> status
     .toMap
 
@@ -65,12 +59,12 @@ private[core] object GitHubReleaseVersions:
   private def latestStatus(
       candidate: GitHubReleaseCandidate,
       latestTag: Option[String]
-  ): LatestReleaseStatus = latestTag match
-    case None      => LatestReleaseStatus.Unknown
+  ): NewerVersionStatus = latestTag match
+    case None      => NewerVersionStatus.Unknown
     case Some(tag) => VersionOrdering.compare(tag, candidate.current) match
-        case VersionOrder.Greater                   => LatestReleaseStatus.Newer(tag)
-        case VersionOrder.Equal | VersionOrder.Less => LatestReleaseStatus.UpToDate
-        case VersionOrder.Unknown                   => LatestReleaseStatus.Unknown
+        case VersionOrder.Greater                   => NewerVersionStatus.Available(tag)
+        case VersionOrder.Equal | VersionOrder.Less => NewerVersionStatus.UpToDate
+        case VersionOrder.Unknown                   => NewerVersionStatus.Unknown
 
   private def latestTag(repo: GitHubRepo, httpTextClient: HttpTextClient): Either[String, String] =
     httpTextClient.getText(repo.latestReleaseApiUrl)

@@ -47,9 +47,16 @@ object BinaryMetadataClient:
    */
   def jdk: BinaryMetadataClient = jdk(BinaryDownloadLimits.default)
 
-  /** JDK HTTP metadata client configured with explicit body size and timeout limits. */
-  def jdk(limits: BinaryDownloadLimits): BinaryMetadataClient =
-    JdkBinaryMetadataClient(RuntimeHttpClient.create(), limits = limits)
+  /**
+   * JDK HTTP metadata client configured with explicit body size and timeout limits.
+   *
+   * Defers allocating the underlying `HttpClient` until the first request.
+   */
+  def jdk(limits: BinaryDownloadLimits): BinaryMetadataClient = new BinaryMetadataClient:
+    private lazy val delegate: BinaryMetadataClient =
+      JdkBinaryMetadataClient(RuntimeHttpClient.create(), limits = limits)
+
+    def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] = delegate.metadata(url)
 
   /** Use a JDK metadata client backed by an owned `HttpClient` closed after `use`. */
   def useJdk[A](use: BinaryMetadataClient => A): A = useJdk(BinaryDownloadLimits.default)(use)
@@ -81,25 +88,24 @@ private[core] final class JdkBinaryMetadataClient(
         case Some(message) =>
           RuntimeHttpBody.closeAfterFailure(result.response.body())
           Left(BinaryMetadataError(url, message, Some(result.provenance)))
-        case None => RuntimeHttpBody.contentLength(result.response) match
-            case Some(length) if length > limits.maxBytes =>
-              RuntimeHttpBody.closeAfterFailure(result.response.body())
-              Left(BinaryMetadataError(
+        case None => RuntimeHttpBody.readBoundedWithDeadline(
+            result.response,
+            limits.maxBytes,
+            limits.bodyTimeout,
+            onOversized = length =>
+              BinaryMetadataError(
                 url,
                 BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes),
                 Some(result.provenance)
-              ))
-            case _ => Try(RuntimeHttpBody.readWithDeadline(
-                result.response.body(),
-                limits.bodyTimeout,
-                BinaryMetadataError(
-                  url,
-                  s"metadata response body timed out after ${limits.bodyTimeout.toSeconds}s",
-                  Some(result.provenance)
-                )
-              )(inspectBody(url, _, result.provenance))).toEither.left.map(error =>
-                BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
-              ).flatten
+              ),
+            onTimeout = BinaryMetadataError(
+              url,
+              s"metadata response body timed out after ${limits.bodyTimeout.toSeconds}s",
+              Some(result.provenance)
+            ),
+            onFailure = error =>
+              BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
+          )((input, _) => inspectBody(url, input, result.provenance))
 
   private def inspectBody(
       url: String,

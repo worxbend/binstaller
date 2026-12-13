@@ -1,28 +1,13 @@
 package binstaller.core
 
-import binstaller.config.Diagnostics
 import binstaller.config.ExecutableMode
 import binstaller.config.Sha256Digest
 
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
-import java.nio.file.attribute.FileAttribute
-import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFilePermission
-import java.nio.file.attribute.PosixFilePermissions
-import java.time.Duration
-import java.time.Instant
-import java.util.UUID
-import scala.annotation.tailrec
-import scala.jdk.CollectionConverters.*
-import scala.util.Failure
-import scala.util.Success
 import scala.util.Try
-import scala.util.Using
 
 /** POSIX executable mode parsed from a validated four-digit octal string. */
 final case class ExecutableInstallMode private (octal: String, numeric: Int):
@@ -96,10 +81,10 @@ enum InstallFileSystemError:
  *
  * The concrete default methods on this trait delegate to host `java.nio.file.Files` operations so
  * existing implementations remain source-compatible. Non-NIO or in-memory implementations MUST
- * override every concrete default method (`isRegularFile`, `isSymbolicLink`, `symlinkTarget`,
- * `createLocalSymlink`, `writeInstalledMetadata`, `readInstalledMetadata`, `readInstalledVersion`,
- * `verifyInstalledChecksums`, and `hasInstalledMetadata`) together so no call falls through to the
- * local disk.
+ * override every concrete default method (`isRegularFile`, `isDirectory`, `isSymbolicLink`,
+ * `existsNonSymlink`, `symlinkTarget`, `createLocalSymlink`, `writeInstalledMetadata`,
+ * `readInstalledMetadata`, `readInstalledVersion`, `verifyInstalledChecksums`, and
+ * `hasInstalledMetadata`) together so no call falls through to the local disk.
  */
 trait InstallFileSystem:
 
@@ -133,6 +118,14 @@ trait InstallFileSystem:
   def isRegularFile(path: Path): Boolean = Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
 
   /**
+   * Whether the path is an existing directory (never following symbolic links).
+   *
+   * Default performs host NIO `java.nio.file.Files.isDirectory`; override in non-NIO/in-memory
+   * implementations.
+   */
+  def isDirectory(path: Path): Boolean = Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+
+  /**
    * Whether the path is a symbolic link (never following symbolic links).
    *
    * Default performs host NIO `java.nio.file.Files.isSymbolicLink` and falls back to
@@ -141,6 +134,17 @@ trait InstallFileSystem:
    */
   def isSymbolicLink(path: Path): Boolean = Files.isSymbolicLink(path) ||
     symlinkTarget(path).isDefined
+
+  /**
+   * Whether `path` exists on the filesystem as a non-symlink entry (never following symbolic
+   * links), returning `false` when the path is absent, unreadable, or a symbolic link.
+   *
+   * Default performs host NIO `java.nio.file.Files.exists` and `isSymbolicLink`; override in
+   * non-NIO/in-memory implementations.
+   */
+  def existsNonSymlink(path: Path): Boolean =
+    Try(Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path))
+      .getOrElse(false)
 
   /**
    * Raw target of a symbolic link, or `None` when the path is not a readable symlink.
@@ -238,344 +242,16 @@ trait InstallFileSystem:
 
 /** Filesystem boundary constructors. */
 object InstallFileSystem:
-  /** NIO-backed filesystem implementation. */
+
+  /** NIO-backed filesystem implementation that reports undeletable residue warnings to `stderr`. */
   def nio: InstallFileSystem = NioInstallFileSystem
 
-private[core] object StaleTempSweeper:
-  // Temp-dir infixes this filesystem creates next to an install; all are reclaimable orphans.
-  private val tempInfixes: Vector[String]  = Vector("stage", "backup", "corrupt")
-  private val staleTempThreshold: Duration = Duration.ofHours(1)
-
-  def installName(installDir: Path): String =
-    Option(installDir.getFileName).map(_.toString).getOrElse("install")
-
-  // Reclaim temp dirs left behind by a crashed earlier run of THIS tool. Age-guarded so a
-  // concurrently-running install of the same tool (whose temp dirs are fresh) is never swept.
-  def sweepStaleSiblings(parent: Path, name: String): Unit =
-    val _ = Try:
-      if Files.isDirectory(parent) then
-        Using.resource(Files.list(parent)): stream =>
-          stream.iterator().asScala.foreach: candidate =>
-            val candidateName = Option(candidate.getFileName).map(_.toString).getOrElse("")
-            val isTemp = tempInfixes.exists(infix => candidateName.startsWith(s".$name.$infix-"))
-            if isTemp && isStaleTemp(candidate) then
-              val _ = SafePaths.deleteRecursively(candidate)
-
-  private def isStaleTemp(path: Path): Boolean =
-    Try(Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toInstant)
-      .toOption
-      .exists(modified => modified.isBefore(Instant.now().minus(staleTempThreshold)))
-
-private[core] final class StagedReplacement(onWarning: String => Unit):
-  // Move `source` onto a fresh random sibling name without REPLACE_EXISTING: the move itself
-  // claims the name atomically, so a name claimed between naming and moving is retried with a new
-  // name instead of being blindly overwritten. This replaces the old create-temp-dir-then-delete
-  // dance, whose delete left a window for a third party to claim the name.
-  private val freshSiblingAttempts = 3
-
-  def replace(
-      stagedInstall: StagedInstall
-  ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
-    val installDir = stagedInstall.installDir
-    val parent     = Option(installDir.getParent).getOrElse(Path.of("").toAbsolutePath.normalize())
-    val backupPrefix = s".${StaleTempSweeper.installName(installDir)}.backup-"
-    replaceWithBackup(stagedInstall, installDir, parent, backupPrefix)
-
-  private def replaceWithBackup(
-      stagedInstall: StagedInstall,
-      installDir: Path,
-      parent: Path,
-      backupPrefix: String
-  ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
-    val hadExisting = Files.exists(installDir, LinkOption.NOFOLLOW_LINKS)
-    // Assigned before the staged move is attempted, so a failure of that move still knows where
-    // the old install was put.
-    var backupDir = Option.empty[Path]
-    val result    = Try:
-      if hadExisting then backupDir = Some(moveToFreshSibling(installDir, parent, backupPrefix))
-      val _ = Files.move(stagedInstall.stagingDir, installDir, StandardCopyOption.REPLACE_EXISTING)
-
-    result match
-      case Success(_) =>
-        backupDir.foreach: dir =>
-          warnOnResidue("backup directory", dir, SafePaths.deleteRecursively(dir))
-        Right(())
-      case Failure(error) =>
-        // If the final move fails after moving the old install aside, attempt to restore it so a
-        // failed upgrade does not silently leave the tool missing.
-        val restoreError = restoreBackup(installDir, backupDir)
-        val message      = restoreError match
-          case Some(restore) => s"${Diagnostics.describe(error)}; rollback failed: $restore"
-          case None          => Diagnostics.describe(error)
-        Left(InstallFileSystemError.ReplacementFailed(message))
-
-  @tailrec
-  private def moveToFreshSibling(
-      source: Path,
-      parent: Path,
-      prefix: String,
-      attemptsLeft: Int = freshSiblingAttempts
-  ): Path =
-    val candidate = parent.resolve(s"$prefix${UUID.randomUUID()}")
-    Try(Files.move(source, candidate)) match
-      case Success(moved) =>
-        resetAge(moved)
-        moved
-      case Failure(_: FileAlreadyExistsException) if attemptsLeft > 1 =>
-        moveToFreshSibling(source, parent, prefix, attemptsLeft - 1)
-      case Failure(error) => throw error
-
-  // A rename keeps the directory's modification time, so the backup of an install made last month
-  // would look a month stale to sweepStaleSiblings the moment it exists. Best effort on purpose:
-  // the directory is already moved, and a failure here must not turn into a rollback. Never touch
-  // symbolic links because Files.setLastModifiedTime follows them and would mutate an external
-  // target.
-  private def resetAge(moved: Path): Unit = if !Files.isSymbolicLink(moved) then
-    val _ = Try(Files.setLastModifiedTime(moved, FileTime.from(Instant.now())))
-
-  private def restoreBackup(
-      installDir: Path,
-      backupDir: Option[Path]
-  ): Option[String] = backupDir.filter(Files.exists(_, LinkOption.NOFOLLOW_LINKS)) match
-    case None         => None
-    case Some(backup) =>
-      val restored = Try:
-        if Files.exists(installDir, LinkOption.NOFOLLOW_LINKS) then
-          // Move the failed partial install aside instead of deleting it, so the backup is never
-          // the only surviving copy if the restore move below also fails. The aside is reclaimed
-          // by sweepStaleSiblings on the next run even if we crash here.
-          val parent =
-            Option(installDir.getParent).getOrElse(Path.of("").toAbsolutePath.normalize())
-          val corruptAside = moveToFreshSibling(
-            installDir,
-            parent,
-            s".${StaleTempSweeper.installName(installDir)}.corrupt-"
-          )
-          val _ = Files.move(backup, installDir, StandardCopyOption.REPLACE_EXISTING)
-          warnOnResidue("corrupt aside", corruptAside, SafePaths.deleteRecursively(corruptAside))
-        else
-          val _ = Files.move(backup, installDir, StandardCopyOption.REPLACE_EXISTING)
-      restored match
-        case Success(_)     => None
-        case Failure(error) => Some(Diagnostics.describe(error))
-
-  private def warnOnResidue(purpose: String, root: Path, residue: Vector[Path]): Unit =
-    if residue.nonEmpty then
-      val raw =
-        s"warning: could not fully remove $purpose $root; undeletable: ${residue.mkString(", ")}"
-      val _ = Try(onWarning(RenderSafety.display(raw)))
-
-private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends InstallFileSystem:
-  private val replacement = StagedReplacement(onWarning)
-
-  // createTempDirectory makes an owner-only directory by default, and the rename into place keeps
-  // that mode: every install would be closed to other accounts, whatever the umask. Requesting all
-  // bits hands the decision to the umask, exactly as a plain mkdir does.
-  private val umaskDecidedMode: FileAttribute[java.util.Set[PosixFilePermission]] =
-    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxrwxrwx"))
-
   /**
-   * Every staging entry point shares one lifecycle: create a staging directory next to the final
-   * install, pre-create the requested subdirectories, write the payload, and on ANY failure delete
-   * the staging directory again.
+   * NIO-backed filesystem implementation routing scrubbed residue warnings (such as undeletable
+   * backup or corrupt-aside directories after replacement) to `onWarning`.
    *
-   * That last step is the reason this is a function rather than a convention. A staging method that
-   * forgets it leaves an orphaned `.<name>.stage-*` directory beside every failed install, and
-   * nothing fails: the error the user sees is correct, the install is correctly not replaced, and
-   * the litter accumulates silently until someone looks at the apps directory.
+   * Messages delivered to `onWarning` are pre-scrubbed for terminal safety via `RenderSafety`.
+   * Non-fatal exceptions thrown by `onWarning` are swallowed so warning delivery never aborts an
+   * install or rollback.
    */
-  private def staged(installDir: Path, createDirectories: Vector[String])(
-      writePayload: StagedInstall => Either[InstallFileSystemError.StagingFailed, Unit]
-  ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
-    val normalizedInstallDir = installDir.toAbsolutePath.normalize()
-    createStagingDirectory(normalizedInstallDir).flatMap: stagedInstall =>
-      var succeeded = false
-      try
-        val result = stageCreateDirectories(stagedInstall, createDirectories)
-          .flatMap(_ => writePayload(stagedInstall))
-          .map(_ => stagedInstall)
-        succeeded = result.isRight
-        result
-      finally
-        // Clean up on both Left errors and abrupt exits (e.g. InterruptedException on cancellation)
-        // without masking the primary exception.
-        if !succeeded then
-          val _ = Try(discardStaged(stagedInstall))
-
-  override def stageDirectBinaryFromFile(
-      installDir: Path,
-      createDirectories: Vector[String],
-      executablePath: String,
-      artifact: Path
-  ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
-    staged(installDir, createDirectories): stagedInstall =>
-      resolveInside(stagedInstall.stagingDir, executablePath)
-        .flatMap(path => copyBinary(artifact, path))
-        .left.map(InstallFileSystemError.StagingFailed.apply)
-
-  override def stageArchiveFromFile(
-      installDir: Path,
-      createDirectories: Vector[String],
-      archive: ResolvedArchive,
-      artifact: Path
-  ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
-    staged(installDir, createDirectories): stagedInstall =>
-      ArchiveExtractor.extractFile(archive, artifact, stagedInstall.stagingDir)
-        .left.map(InstallFileSystemError.StagingFailed.apply)
-
-  override def isSymbolicLink(path: Path): Boolean = Files.isSymbolicLink(path)
-
-  override def createLocalSymlink(
-      installRoot: Path,
-      path: Path,
-      target: Path
-  ): Either[String, Unit] =
-    val normalizedRoot = installRoot.toAbsolutePath.normalize()
-    val normalizedPath = path.toAbsolutePath.normalize()
-    if normalizedPath == normalizedRoot || !normalizedPath.startsWith(normalizedRoot) then
-      Left("symlink path must resolve inside installDir")
-    else
-      val parent = Option(normalizedPath.getParent).getOrElse(normalizedRoot)
-      if Files.isDirectory(normalizedPath, LinkOption.NOFOLLOW_LINKS) then
-        Left("symlink path is an existing directory")
-      else if Files.isSymbolicLink(normalizedRoot) ||
-        SafePaths.hasSymlinkSegment(normalizedRoot, parent)
-      then Left("symlink parent traverses a symbolic link inside installDir")
-      else
-        Try:
-          var tempLink = Option.empty[Path]
-          try
-            val _ = Files.createDirectories(parent)
-            if Files.isSymbolicLink(normalizedRoot) ||
-              SafePaths.hasSymlinkSegment(normalizedRoot, parent)
-            then
-              throw IllegalStateException(
-                "symlink parent traverses a symbolic link inside installDir"
-              )
-            if Files.isDirectory(normalizedPath, LinkOption.NOFOLLOW_LINKS) then
-              throw IllegalStateException("symlink path is an existing directory")
-            val sibling =
-              parent.resolve(s".${normalizedPath.getFileName}.symlink-tmp-${UUID.randomUUID()}")
-            val _ = Files.createSymbolicLink(sibling, target)
-            tempLink = Some(sibling)
-            try
-              val _ = Files.move(
-                sibling,
-                normalizedPath,
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING
-              )
-            catch
-              case _: AtomicMoveNotSupportedException =>
-                val _ = Files.move(sibling, normalizedPath, StandardCopyOption.REPLACE_EXISTING)
-            tempLink = None
-          finally
-            tempLink.foreach: tmp =>
-              val _ = Try(Files.deleteIfExists(tmp))
-        match
-          case Success(_)     => Right(())
-          case Failure(error) => Left(Diagnostics.describe(error))
-
-  def applyExecutableModes(
-      stagedInstall: StagedInstall,
-      executables: Vector[ExecutableModeRequest]
-  ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] = executables.iterator
-    .map(applyExecutableMode(stagedInstall, _))
-    .collectFirst:
-      case Left(error) => error
-  match
-    case Some(error) =>
-      discardStaged(stagedInstall)
-      Left(error)
-    case None => Right(())
-
-  def replaceInstall(
-      stagedInstall: StagedInstall
-  ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
-    replacement.replace(stagedInstall) match
-      case Right(())   => Right(())
-      case Left(error) =>
-        discardStaged(stagedInstall)
-        Left(error)
-
-  def discardStaged(stagedInstall: StagedInstall): Unit =
-    val _ = SafePaths.deleteRecursively(stagedInstall.stagingDir)
-
-  private def createStagingDirectory(
-      installDir: Path
-  ): Either[InstallFileSystemError.StagingFailed, StagedInstall] = Try:
-    val parent = Option(installDir.getParent).getOrElse(Path.of("").toAbsolutePath.normalize())
-    val _      = Files.createDirectories(parent)
-    val name   = StaleTempSweeper.installName(installDir)
-    // Reclaim any stale stage/backup/corrupt orphans from a previously crashed install of this tool.
-    StaleTempSweeper.sweepStaleSiblings(parent, name)
-    // Staging lives next to the final install so the later move can be as atomic as the filesystem
-    // allows and avoids cross-filesystem replacement surprises.
-    StagedInstall(Files.createTempDirectory(parent, s".$name.stage-", umaskDecidedMode), installDir)
-  match
-    case Success(stagedInstall) => Right(stagedInstall)
-    case Failure(error) => Left(InstallFileSystemError.StagingFailed(Diagnostics.describe(error)))
-
-  private def stageCreateDirectories(
-      stagedInstall: StagedInstall,
-      createDirectories: Vector[String]
-  ): Either[InstallFileSystemError.StagingFailed, Unit] = createDirectories.iterator
-    .map: directory =>
-      resolveInside(stagedInstall.stagingDir, directory).flatMap: path =>
-        Try(Files.createDirectories(path)) match
-          case Success(_)     => Right(())
-          case Failure(error) => Left(Diagnostics.describe(error))
-    .collectFirst:
-      case Left(message) =>
-        InstallFileSystemError.StagingFailed(message): InstallFileSystemError.StagingFailed
-    .toLeft(())
-
-  private def applyExecutableMode(
-      stagedInstall: StagedInstall,
-      executable: ExecutableModeRequest
-  ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
-    val normalizedStaging = stagedInstall.stagingDir.toAbsolutePath.normalize()
-    // Mode changes are confined to regular files inside the staged tree, never the staging root
-    // itself, symlinks, or the previous live install.
-    resolveInside(normalizedStaging, executable.path)
-      .left.map[InstallFileSystemError.ModeApplicationFailed](message =>
-        InstallFileSystemError.ModeApplicationFailed(
-          executable.path,
-          executable.mode.octal,
-          message
-        )
-      )
-      .flatMap: executablePath =>
-        if SafePaths.hasSymlinkSegment(normalizedStaging, executablePath) ||
-          !Files.isRegularFile(executablePath, LinkOption.NOFOLLOW_LINKS)
-        then
-          Left(InstallFileSystemError.ModeApplicationFailed(
-            executable.path,
-            executable.mode.octal,
-            "executable path must be a regular file inside staging directory"
-          ))
-        else
-          Try(
-            Files.setPosixFilePermissions(executablePath, executable.mode.permissions.asJava)
-          ) match
-            case Success(_)     => Right(())
-            case Failure(error) => Left(
-                InstallFileSystemError.ModeApplicationFailed(
-                  executable.path,
-                  executable.mode.octal,
-                  Diagnostics.describe(error)
-                )
-              )
-
-  private def copyBinary(source: Path, target: Path): Either[String, Unit] = Try:
-    Option(target.getParent).foreach(Files.createDirectories(_))
-    val _ = Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
-  match
-    case Success(_)     => Right(())
-    case Failure(error) => Left(Diagnostics.describe(error))
-
-  private def resolveInside(root: Path, relative: String): Either[String, Path] =
-    SafePaths.resolveInside(root, relative)
-
-private[core] object NioInstallFileSystem
-    extends NioInstallFileSystemImpl(message => System.err.println(message))
+  def nio(onWarning: String => Unit): InstallFileSystem = NioInstallFileSystemImpl(onWarning)

@@ -5,142 +5,34 @@ import binstaller.config.Diagnostics
 import binstaller.config.Sha256Digest
 
 import java.nio.file.Path
-import java.time.Duration
-import ox.Ox
 
-private[core] final case class ApplyRunContext(
-    policy: ResolvedPolicy,
-    redactions: SensitiveValueRedactions,
+private[core] final case class ToolPrepareOptions(
     verboseOutput: VerboseOutput,
+    redactions: SensitiveValueRedactions,
     eventContext: InstallerEventContext,
-    applyParallelism: ApplyParallelism,
-    forceInstalled: ForceInstalled,
-    stateFilePath: Option[String],
-    terminalObserver: TerminalToolResult => Either[String, Unit],
-    onVerifiedSkip: ResolvedTool => Unit
-):
-  def withSerializedEvents(using Ox): ApplyRunContext = copy(eventContext = eventContext.serialized)
-
-private[core] final case class RecordedToolSkip(
-    line: String,
-    transition: VersionTransition
+    forceInstalled: ForceInstalled
 )
 
-private[core] object ApplyEventAdapter:
+private[core] enum PreparedToolResult:
 
-  def alreadyInstalledReason(tool: ResolvedTool): String =
-    s"already installed (${ResolvedVersion.render(tool.version)}, checksum unchanged)"
-
-  def recordSkippedTool(
+  case Ready(
       tool: ResolvedTool,
-      rawReason: String,
-      fileSystem: InstallFileSystem,
-      redactions: SensitiveValueRedactions,
-      stateFilePath: Option[String],
-      eventContext: InstallerEventContext
-  ): RecordedToolSkip =
-    val reason = RenderSafety.display(rawReason, redactions)
-    eventContext.emit(InstallerEvent.ToolSkipped(tool.name, reason, stateFilePath, _))
-    val line       = RenderSafety.display(s"skipped ${tool.name}: $reason", redactions)
-    val transition = VersionTransition.skipped(tool, fileSystem, redactions)
-    RecordedToolSkip(line, transition)
-
-  def verboseLines(
-      tool: ResolvedTool,
-      verboseOutput: VerboseOutput,
-      redactions: SensitiveValueRedactions
-  ): Vector[String] = verboseOutput match
-    case VerboseOutput.Disabled => Vector.empty
-    case VerboseOutput.Enabled  =>
-      val downloadLine   = s"verbose ${tool.name}: download ${tool.download.url}"
-      val extractionLine = tool.download.archive match
-        case Some(archive) => Some(
-            s"verbose ${tool.name}: extract ${archive.original.archiveType.value} ${tool.download.filename}"
-          )
-        case None => None
-      RenderSafety.displayLines(Vector(downloadLine) ++ extractionLine.toVector, redactions)
-
-  def terminalResult(
-      result: Either[ToolInstallError, TerminalToolResult.Completed],
-      redactions: SensitiveValueRedactions
-  ): TerminalToolResult = result.fold(
-    error =>
-      TerminalToolResult.Failed(
-        error.toolName,
-        ToolInstallError.render(error, redactions)
-      ),
-    identity
+      stagedInstall: StagedInstall,
+      download: UrlProvenance,
+      verboseLines: Vector[String]
   )
 
-  def toolResultEvent(
-      result: TerminalToolResult,
-      redactions: SensitiveValueRedactions
-  )(elapsedTime: Duration): InstallerEvent = result match
-    case TerminalToolResult.Completed(toolName, installDir, _) => InstallerEvent.ToolResult(
-        toolName,
-        ToolResultStatus.Completed,
-        Some(RenderSafety.display(installDir, redactions)),
-        None,
-        elapsedTime
-      )
-    case TerminalToolResult.Failed(toolName, message) => InstallerEvent.ToolResult(
-        toolName,
-        ToolResultStatus.Failed,
-        None,
-        Some(rootCauseSummary(message)),
-        elapsedTime
-      )
-
-  def transitionForOutcome(
+  case Skipped(
       tool: ResolvedTool,
-      previousVersion: Option[String],
-      outcome: Either[ToolInstallError, TerminalToolResult.Completed],
-      redactions: SensitiveValueRedactions
-  ): VersionTransition =
-    val targetVersion = VersionTransition.targetVersion(tool, redactions)
-    outcome match
-      case Right(_) => VersionTransition.forCompleted(tool.name, previousVersion, targetVersion)
-      case Left(_)  => VersionTransition(
-          tool.name,
-          previousVersion,
-          targetVersion,
-          VersionTransitionOutcome.Failed
-        )
+      reason: String,
+      verboseLines: Vector[String]
+  )
 
-  def downloadProgressObserver(
+  case Failed(
       tool: ResolvedTool,
-      eventContext: InstallerEventContext,
-      redactions: SensitiveValueRedactions
-  ): BinaryDownloadProgressObserver =
-    val version = Some(VersionTransition.targetVersion(tool, redactions))
-    new BinaryDownloadProgressObserver:
-      def onProgress(progress: BinaryDownloadProgress): Unit =
-        val (url, downloadedBytes, totalBytes, status) = progressSnapshot(progress)
-        eventContext.emit(elapsedTime =>
-          InstallerEvent.DownloadProgress(
-            tool.name,
-            RenderSafety.display(url, redactions),
-            downloadedBytes,
-            totalBytes,
-            status,
-            elapsedTime,
-            version
-          )
-        )
-
-  /** The one thing that actually differs between the three download progress stages. */
-  private def progressSnapshot(
-      progress: BinaryDownloadProgress
-  ): (String, Long, Option[Long], DownloadProgressStatus) = progress match
-    case BinaryDownloadProgress.Started(url, totalBytes) =>
-      (url, 0L, totalBytes, DownloadProgressStatus.Started)
-    case BinaryDownloadProgress.Advanced(url, downloadedBytes, totalBytes) =>
-      (url, downloadedBytes, totalBytes, DownloadProgressStatus.Advanced)
-    case BinaryDownloadProgress.Finished(url, downloadedBytes, totalBytes) =>
-      (url, downloadedBytes, totalBytes, DownloadProgressStatus.Finished)
-
-  private def rootCauseSummary(message: String): String =
-    message.linesIterator.nextOption().getOrElse(message)
+      error: ToolInstallError,
+      verboseLines: Vector[String]
+  )
 
 private[core] final class ToolInstallPipeline(
     downloadClient: BinaryDownloadClient,
@@ -148,6 +40,10 @@ private[core] final class ToolInstallPipeline(
     commandExecutor: CommandExecutor,
     sudoCredentials: SudoCredentialProvider
 ):
+
+  private enum PreparedArtifact:
+    case Staged(stagedInstall: StagedInstall, provenance: UrlProvenance)
+    case Skipped(reason: String)
 
   def discardOwnedStage(stagedInstall: StagedInstall): Unit =
     try fileSystem.discardStaged(stagedInstall)
@@ -171,22 +67,22 @@ private[core] final class ToolInstallPipeline(
 
   def prepareTool(
       tool: ResolvedTool,
-      context: ApplyRunContext,
+      options: ToolPrepareOptions,
       ownStage: StagedInstall => Unit
   ): PreparedToolResult =
-    val verbose = ApplyEventAdapter.verboseLines(tool, context.verboseOutput, context.redactions)
+    val verbose = ApplyEventAdapter.verboseLines(tool, options.verboseOutput, options.redactions)
     // Nonfatal per-tool failures remain data for continue-on-error and ordered reporting.
     // Cancellation escapes to the enclosing scope, which owns every staged install.
     try
       verbose.foreach(line =>
-        context.eventContext.emit(InstallerEvent.LogLine(Some(tool.name), line, _))
+        options.eventContext.emit(InstallerEvent.LogLine(Some(tool.name), line, _))
       )
-      context.eventContext.emit(InstallerEvent.ToolStarted(
+      options.eventContext.emit(InstallerEvent.ToolStarted(
         tool.name,
         InstallerPhase.Downloading,
         _
       ))
-      prepareDownloadedBinaryOrArchive(tool, context, ownStage) match
+      prepareDownloadedBinaryOrArchive(tool, options, ownStage) match
         case Right(PreparedArtifact.Staged(stagedInstall, provenance)) =>
           PreparedToolResult.Ready(tool, stagedInstall, provenance, verbose)
         case Right(PreparedArtifact.Skipped(reason)) =>
@@ -229,14 +125,14 @@ private[core] final class ToolInstallPipeline(
 
   private def prepareDownloadedBinaryOrArchive(
       tool: ResolvedTool,
-      context: ApplyRunContext,
+      options: ToolPrepareOptions,
       ownStage: StagedInstall => Unit
   ): Either[ToolInstallError, PreparedArtifact] =
-    downloadAndVerify(tool, context.eventContext, context.redactions): artifact =>
-      if shouldSkipPostDownload(tool, artifact.sha256, context.forceInstalled) then
+    downloadAndVerify(tool, options.eventContext, options.redactions): artifact =>
+      if shouldSkipPostDownload(tool, artifact.sha256, options.forceInstalled) then
         Right(PreparedArtifact.Skipped(ApplyEventAdapter.alreadyInstalledReason(tool)))
       else
-        stageAndPrepare(tool, artifact, context.eventContext, ownStage)
+        stageAndPrepare(tool, artifact, options.eventContext, ownStage)
           .map(staged => PreparedArtifact.Staged(staged, artifact.provenance))
 
   private def downloadAndVerify[A](

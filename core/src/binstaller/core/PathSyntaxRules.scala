@@ -1,9 +1,5 @@
 package binstaller.core
 
-import java.nio.file.Path
-import scala.jdk.CollectionConverters.*
-import scala.util.Try
-
 /** The one place every path boundary checks path syntax, reported as a typed violation. */
 private[core] object PathSyntaxRules:
 
@@ -34,7 +30,16 @@ private[core] object PathSyntaxRules:
       (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
     }
 
-  // Fail closed: a value the platform path parser cannot read is treated as traversal rather
-  // than waved through.
+  // Zero-allocation '/'-delimited segment scan: control characters (including NUL) and backslashes
+  // are already rejected before this runs.
   private def hasTraversalSegment(value: String): Boolean =
-    Try(Path.of(value).iterator().asScala.exists(_.toString == "..")).getOrElse(true)
+    val len   = value.length
+    var start = 0
+    var found = false
+    while start < len && !found do
+      var end = value.indexOf('/', start)
+      if end < 0 then end = len
+      if end - start == 2 && value.charAt(start) == '.' && value.charAt(start + 1) == '.' then
+        found = true
+      start = end + 1
+    found

@@ -13,6 +13,8 @@ import ox.forkCancellable
 import ox.unsupervised
 import scala.annotation.tailrec
 import scala.jdk.OptionConverters.*
+import scala.util.Failure
+import scala.util.Success
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -165,6 +167,32 @@ private[core] object RuntimeHttpBody:
   def clampPositiveNanos(timeout: Duration): Long =
     if timeout == null || timeout.isZero || timeout.isNegative then 0L
     else Try(timeout.toNanos).getOrElse(Long.MaxValue)
+
+  /**
+   * Shared bounded-body HTTP lifecycle: rejects responses whose declared `Content-Length` exceeds
+   * `maxBytes` (closing the body deterministically), otherwise reads under `readWithDeadline` and
+   * converts any `NonFatal` read or close failure via `onFailure`.
+   */
+  def readBoundedWithDeadline[E, A](
+      response: HttpResponse[InputStream],
+      maxBytes: Long,
+      bodyTimeout: Duration,
+      onOversized: Long => E,
+      onTimeout: => E,
+      onFailure: Throwable => E
+  )(read: (InputStream, Option[Long]) => Either[E, A]): Either[E, A] =
+    val declaredLength = contentLength(response)
+    declaredLength match
+      case Some(length) if length > maxBytes =>
+        closeAfterFailure(response.body())
+        Left(onOversized(length))
+      case _ => Try(readWithDeadline(
+          response.body(),
+          bodyTimeout,
+          onTimeout
+        )(read(_, declaredLength))) match
+          case Success(result) => result
+          case Failure(error)  => Left(onFailure(error))
 
   def readWithDeadline[E, A](
       body: InputStream,

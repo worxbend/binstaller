@@ -32,14 +32,19 @@ trait HttpTextClient:
 
 /** HTTP text client constructors. */
 object HttpTextClient:
+
   /**
    * JDK HTTP implementation with HTTPS and a timeout. The JDK client never follows a redirect on
    * its own: every hop goes through the guarded loop in `RuntimeHttpClient`.
    *
-   * Prefer [[useJdk]] or [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup
-   * matters.
+   * Defers allocating the underlying `HttpClient` until the first request. Prefer [[useJdk]] or
+   * [[BinaryInstaller.useDefault]] when deterministic `HttpClient` cleanup matters.
    */
-  def jdk: HttpTextClient = JdkHttpTextClient(RuntimeHttpClient.create())
+  def jdk: HttpTextClient = new HttpTextClient:
+    private lazy val delegate: HttpTextClient = JdkHttpTextClient(RuntimeHttpClient.create())
+
+    def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+      delegate.getTextWithProvenance(url)
 
   /** Use a JDK text client backed by an owned `HttpClient` closed after `use`. */
   def useJdk[A](use: HttpTextClient => A): A = Using.resource(RuntimeHttpClient.create()):
@@ -64,35 +69,38 @@ private[core] final class JdkHttpTextClient(
     hostGuard,
     (message, provenance) => HttpTextError(url, message, provenance)
   ): result =>
-    val declaredLength = RuntimeHttpBody.contentLength(result.response)
-    declaredLength match
-      case Some(length) if length > maxResponseBytes =>
-        RuntimeHttpBody.closeAfterFailure(result.response.body())
-        Left(HttpTextError(
-          url,
-          s"text response exceeds max allowed $maxResponseBytes bytes",
-          Some(result.provenance)
-        ))
-      case _ =>
-        if bodyTimeout == null then
-          RuntimeHttpBody.closeAfterFailure(result.response.body())
-          Left(HttpTextError(
+    if bodyTimeout == null then
+      RuntimeHttpBody.closeAfterFailure(result.response.body())
+      Left(HttpTextError(
+        url,
+        "text response body timeout must not be null",
+        Some(result.provenance)
+      ))
+    else
+      RuntimeHttpBody.readBoundedWithDeadline(
+        result.response,
+        maxResponseBytes,
+        bodyTimeout,
+        onOversized = _ =>
+          HttpTextError(
             url,
-            "text response body timeout must not be null",
+            s"text response exceeds max allowed $maxResponseBytes bytes",
             Some(result.provenance)
-          ))
-        else
-          val initialCapacity = declaredLength
-            .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
-            .getOrElse(defaultInitialBufBytes)
-          Try(RuntimeHttpBody.readWithDeadline(
-            result.response.body(),
-            bodyTimeout,
-            s"text response body timed out after ${bodyTimeout.toSeconds}s"
-          )(readBounded(_, maxResponseBytes, initialCapacity))).toEither
-            .left.map(Diagnostics.describe).flatten
-            .map(text => HttpTextResponse(text, result.provenance))
-            .left.map(message => HttpTextError(url, message, Some(result.provenance)))
+          ),
+        onTimeout = HttpTextError(
+          url,
+          s"text response body timed out after ${bodyTimeout.toSeconds}s",
+          Some(result.provenance)
+        ),
+        onFailure = error =>
+          HttpTextError(url, Diagnostics.describe(error), Some(result.provenance))
+      ): (input, declaredLength) =>
+        val initialCapacity = declaredLength
+          .map(length => math.min(length, maxInitialBufferBytes.toLong).toInt.max(256))
+          .getOrElse(defaultInitialBufBytes)
+        readBounded(input, maxResponseBytes, initialCapacity)
+          .map(text => HttpTextResponse(text, result.provenance))
+          .left.map(message => HttpTextError(url, message, Some(result.provenance)))
 
   private def readBounded(
       input: InputStream,

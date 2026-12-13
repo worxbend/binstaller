@@ -5,13 +5,11 @@ import binstaller.config.Diagnostics
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
-import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.OpenOption
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Collections
@@ -75,7 +73,7 @@ private[core] object PersistedJson:
       contents: String,
       temporaryPath: (Path, Path) => Path = uniqueTemporaryPath
   ): Either[String, Unit] =
-    val parent = Option(path.getParent).getOrElse(Path.of("").toAbsolutePath.normalize())
+    val parent = SafePaths.parentOrCwd(path)
     val temp   = temporaryPath(parent, path)
     Try:
       Files.createDirectories(parent)
@@ -85,20 +83,12 @@ private[core] object PersistedJson:
         StandardOpenOption.CREATE_NEW,
         StandardOpenOption.WRITE
       )
-      val _ = moveReplacing(temp, path)
+      val _ = SafePaths.moveReplacing(temp, path)
     match
       case Success(_)     => Right(())
       case Failure(error) =>
         val _ = Try(Files.deleteIfExists(temp))
         Left(Diagnostics.describe(error))
-
-  // Not every filesystem supports an atomic rename; there the move falls back to a plain
-  // replacing one, matching the "atomically where supported" contract of the state store.
-  private def moveReplacing(temp: Path, path: Path): Path =
-    try Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-    catch
-      case _: AtomicMoveNotSupportedException =>
-        Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING)
 
   private def uniqueTemporaryPath(parent: Path, target: Path): Path =
     parent.resolve(s".${target.getFileName}.tmp-${UUID.randomUUID()}")

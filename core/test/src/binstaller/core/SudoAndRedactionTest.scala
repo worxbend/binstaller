@@ -528,3 +528,84 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
       assert(bgRes == Right(()))
       assert(elapsedMs < 2000L)
+
+    test(
+      "SymlinkInstaller.createSudoSymlink routes directory and visibility checks through InstallFileSystem"
+    ):
+      val tempRoot   = tempDirectory("core-sudo-fs-port")
+      val installDir = tempRoot.resolve("apps/alpha")
+      val linkPath   = tempRoot.resolve("virtual-bin/alpha")
+      val tool       = directTool(installDir).copy(
+        symlinks = Vector(ResolvedSymlink(linkPath.toString, "bin/alpha", SymlinkPrivilege.Sudo))
+      )
+      val policy = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+        .copy(allowSudoSymlinks = PolicyOverride.Enabled)
+
+      // 1) Virtual filesystem reports path as directory -> rejected without invoking sudo or disk.
+      val dirFs = new InstallFileSystem:
+        def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ) = Left(InstallFileSystemError.StagingFailed("unused"))
+        def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ) = Left(InstallFileSystemError.StagingFailed("unused"))
+        def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        )                                                = Right(())
+        def replaceInstall(stagedInstall: StagedInstall) = Right(())
+        def discardStaged(stagedInstall: StagedInstall)  = ()
+        override def isDirectory(path: Path): Boolean = path == linkPath.toAbsolutePath.normalize()
+        override def existsNonSymlink(path: Path): Boolean = false
+
+      val executor1 = RecordingCommandExecutor()
+      val dirRes    = SymlinkInstaller.create(
+        policy,
+        tool,
+        executor1,
+        SudoCredentialProvider.unavailable,
+        dirFs
+      )
+      assert(dirRes.left.exists(_.toString.contains("existing directory")))
+      assert(executor1.commands.isEmpty)
+
+      // 2) Virtual filesystem reports non-symlink after sudo ln -> fails verification via port.
+      val nonLinkFs = new InstallFileSystem:
+        def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ) = Left(InstallFileSystemError.StagingFailed("unused"))
+        def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ) = Left(InstallFileSystemError.StagingFailed("unused"))
+        def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        )                                                  = Right(())
+        def replaceInstall(stagedInstall: StagedInstall)   = Right(())
+        def discardStaged(stagedInstall: StagedInstall)    = ()
+        override def isDirectory(path: Path): Boolean      = false
+        override def existsNonSymlink(path: Path): Boolean = path ==
+          linkPath.toAbsolutePath.normalize()
+
+      val executor2  = RecordingCommandExecutor()
+      val nonLinkRes = SymlinkInstaller.create(
+        policy,
+        tool,
+        executor2,
+        SudoCredentialProvider.unavailable,
+        nonLinkFs
+      )
+      assert(nonLinkRes.left.exists(_.toString.contains("not a symbolic link")))
+      assert(executor2.commands.nonEmpty)

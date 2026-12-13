@@ -3,12 +3,41 @@ package binstaller.core
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
+import ox.Fork
+import ox.Ox
 import ox.channels.BufferCapacity
+import ox.channels.Channel
+import ox.channels.ChannelClosed
 import ox.flow.Flow
+import ox.fork
 import ox.supervised
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
+
+private[core] final case class ApplyRunContext(
+    policy: ResolvedPolicy,
+    redactions: SensitiveValueRedactions,
+    verboseOutput: VerboseOutput,
+    eventContext: InstallerEventContext,
+    applyParallelism: ApplyParallelism,
+    forceInstalled: ForceInstalled,
+    stateFilePath: Option[String],
+    terminalObserver: TerminalToolResult => Either[String, Unit],
+    onVerifiedSkip: ResolvedTool => Unit
+):
+
+  def withSerializedEvents(using Ox, BufferCapacity): ApplyRunContext =
+    copy(eventContext = eventContext.serialized)
+
+  def prepareOptions: ToolPrepareOptions = ToolPrepareOptions(
+    verboseOutput = verboseOutput,
+    redactions = redactions,
+    eventContext = eventContext,
+    forceInstalled = forceInstalled
+  )
 
 private[core] final case class ObservedInstallResults(
     lines: Vector[String],
@@ -23,31 +52,6 @@ private[core] final case class FinalizedTool(
     outcome: Either[ToolInstallError, TerminalToolResult.Completed],
     transition: VersionTransition
 )
-
-private[core] enum PreparedArtifact:
-  case Staged(stagedInstall: StagedInstall, provenance: UrlProvenance)
-  case Skipped(reason: String)
-
-private[core] enum PreparedToolResult:
-
-  case Ready(
-      tool: ResolvedTool,
-      stagedInstall: StagedInstall,
-      download: UrlProvenance,
-      verboseLines: Vector[String]
-  )
-
-  case Skipped(
-      tool: ResolvedTool,
-      reason: String,
-      verboseLines: Vector[String]
-  )
-
-  case Failed(
-      tool: ResolvedTool,
-      error: ToolInstallError,
-      verboseLines: Vector[String]
-  )
 
 /** Installer that applies resolved direct-binary and archive-backed tools. */
 final class DirectBinaryInstaller(
@@ -178,41 +182,125 @@ final class DirectBinaryInstaller(
   ): ObservedInstallResults =
     if tools.isEmpty then ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
     else
-      val ownedStages = ConcurrentLinkedQueue[StagedInstall]()
+      val ownedStages = ConcurrentHashMap.newKeySet[StagedInstall]()
       try supervised:
           given BufferCapacity  = BufferCapacity(context.applyParallelism.value)
           val serializedContext = context.withSerializedEvents
-          val preparedResults   = Flow
-            .fromIterable(tools)
-            .mapPar(context.applyParallelism.value): tool =>
-              pipeline.prepareTool(
-                tool,
-                serializedContext,
-                staged => {
-                  val _ = ownedStages.add(staged)
-                }
-              )
-            .runToList()
-            .toVector
-          finalizePreparedResults(preparedResults, serializedContext)
+          if tools.exists(_.symlinks.exists(_.privilege == SymlinkPrivilege.Sudo)) then
+            // Keep the prepare-before-finalize barrier when sudo symlinks are present so
+            // interactive `/dev/tty` prompts never collide with active ANSI download bars.
+            installWithSudoBarrier(tools, serializedContext, ownedStages)
+          else
+            installStreaming(tools, serializedContext, ownedStages)
       finally
-        // Supervision has joined every preparation task before cleanup, including cancellation
-        // before runToList returns. Cleanup is best effort: an I/O error while walking one staged
-        // tree must not prevent attempts for the remaining trees or mask the original failure.
-        ownedStages.iterator().asScala.foreach(pipeline.discardOwnedStage)
+        // Supervision has joined every preparation task before cleanup, including cancellation or
+        // early fail-fast termination. Cleanup is best effort: an I/O error while walking one
+        // staged tree must not prevent attempts for the remaining trees or mask the original error.
+        ownedStages.asScala.foreach(pipeline.discardOwnedStage)
+
+  // Stream manifest-ordered prepared results incrementally so each staged directory is replaced or
+  // discarded as soon as it reaches the head of manifest order (bounding both in-flight downloads
+  // and live staged storage on disk strictly to `applyParallelism`) and fail-fast/persistence
+  // errors cancel remaining work promptly.
+  private def installStreaming(
+      tools: Vector[ResolvedTool],
+      context: ApplyRunContext,
+      ownedStages: java.util.Set[StagedInstall]
+  ): ObservedInstallResults =
+    val failFast         = context.policy.continueOnError == PolicyOverride.Disabled
+    val firstFailedIndex = AtomicInteger(Int.MaxValue)
+    val prepareOptions   = context.prepareOptions
+    val parallelism      = context.applyParallelism.value
+    supervised:
+      val slots    = Semaphore(parallelism)
+      val inFlight = Channel.withCapacity[(Int, Fork[Option[PreparedToolResult]])](parallelism)
+      val _        = fork:
+        try
+          tools.zipWithIndex.foreach: (tool, index) =>
+            slots.acquire()
+            val task = fork:
+              prepareOne(tool, index, prepareOptions, ownedStages, failFast, firstFailedIndex)
+            inFlight.send(index -> task)
+          inFlight.done()
+        catch
+          case scala.util.control.NonFatal(error) =>
+            val _ = inFlight.errorOrClosed(error)
+            throw error
+      var observed = ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
+      var stopped  = false
+      while !stopped do
+        inFlight.receiveOrClosed() match
+          case ChannelClosed.Done                                   => stopped = true
+          case ChannelClosed.Error(error)                           => throw error
+          case (index: Int, task: Fork[Option[PreparedToolResult]]) =>
+            val maybePrepared = task.join()
+            maybePrepared.foreach: prepared =>
+              observed = finalizeOnePreparedResult(observed, prepared, context)
+              discardPrepared(prepared, ownedStages)
+              if observed.persistenceError.nonEmpty ||
+                stoppedAfterFailure(context.policy, observed.results)
+              then
+                val _ = firstFailedIndex.accumulateAndGet(index, math.min)
+                stopped = true
+            if !stopped then slots.release()
+      observed
+
+  private def installWithSudoBarrier(
+      tools: Vector[ResolvedTool],
+      context: ApplyRunContext,
+      ownedStages: java.util.Set[StagedInstall]
+  )(using BufferCapacity): ObservedInstallResults =
+    val failFast         = context.policy.continueOnError == PolicyOverride.Disabled
+    val firstFailedIndex = AtomicInteger(Int.MaxValue)
+    val preparedResults  = Flow
+      .fromIterable(tools.zipWithIndex)
+      .mapPar(context.applyParallelism.value): (tool, index) =>
+        prepareOne(tool, index, context.prepareOptions, ownedStages, failFast, firstFailedIndex)
+      .runToList()
+      .flatten
+      .toVector
+    finalizePreparedResults(preparedResults, context, ownedStages)
+
+  private def prepareOne(
+      tool: ResolvedTool,
+      index: Int,
+      prepareOptions: ToolPrepareOptions,
+      ownedStages: java.util.Set[StagedInstall],
+      failFast: Boolean,
+      firstFailedIndex: AtomicInteger
+  ): Option[PreparedToolResult] =
+    if failFast && index > firstFailedIndex.get() then None
+    else
+      val prepared = pipeline.prepareTool(
+        tool,
+        prepareOptions,
+        staged => {
+          val _ = ownedStages.add(staged)
+        }
+      )
+      if failFast then
+        prepared match
+          case _: PreparedToolResult.Failed =>
+            val _ = firstFailedIndex.accumulateAndGet(index, math.min)
+          case _ => ()
+      Some(prepared)
 
   private def finalizePreparedResults(
       preparedResults: Vector[PreparedToolResult],
-      context: ApplyRunContext
+      context: ApplyRunContext,
+      ownedStages: java.util.Set[StagedInstall]
   ): ObservedInstallResults =
     val initial = ObservedInstallResults(Vector.empty, Vector.empty, 0, None, Vector.empty)
     preparedResults.foldLeft(initial): (observed, prepared) =>
       if observed.persistenceError.nonEmpty ||
         stoppedAfterFailure(context.policy, observed.results)
       then
-        discardPrepared(prepared)
+        discardPrepared(prepared, ownedStages)
         observed
-      else finalizeOnePreparedResult(observed, prepared, context)
+      else
+        val updated = finalizeOnePreparedResult(observed, prepared, context)
+        discardPrepared(prepared, ownedStages)
+        updated
 
   private def finalizeOnePreparedResult(
       observed: ObservedInstallResults,
@@ -262,9 +350,13 @@ final class DirectBinaryInstaller(
   ): Boolean = policy.continueOnError == PolicyOverride.Disabled &&
     results.exists(_.isFailed)
 
-  private def discardPrepared(prepared: PreparedToolResult): Unit = prepared match
+  private def discardPrepared(
+      prepared: PreparedToolResult,
+      ownedStages: java.util.Set[StagedInstall]
+  ): Unit = prepared match
     case PreparedToolResult.Ready(_, stagedInstall, _, _) =>
       pipeline.discardOwnedStage(stagedInstall)
+      val _ = ownedStages.remove(stagedInstall)
     case PreparedToolResult.Skipped(_, _, _) => ()
     case PreparedToolResult.Failed(_, _, _)  => ()
 

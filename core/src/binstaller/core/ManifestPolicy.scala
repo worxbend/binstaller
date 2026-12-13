@@ -44,7 +44,7 @@ private[core] object StrictPolicyValidator:
         if profile.spec.policy.allowDynamicLatestUrls.isDefined then
           "spec.policy.allowDynamicLatestUrls: false"
         else s"policy.mode=${policy.mode.value}"
-      profile.spec.versions.toVector.collect:
+      profile.spec.versions.toVector.sortBy(_._1).collect:
         case (name, VersionSource.Dynamic(DynamicVersionKind.LatestUrl, _))
             if activeVersionRefs(name) =>
           strictError(

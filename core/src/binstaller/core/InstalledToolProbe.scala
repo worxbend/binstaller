@@ -4,6 +4,7 @@ import binstaller.config.Sha256Digest
 import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Path
+import scala.collection.mutable
 
 /**
  * Shared probe for verifying installed executables, symlinks, and persisted metadata.
@@ -115,13 +116,23 @@ private[core] object InstalledToolProbe:
       tool: ResolvedTool,
       installed: InstalledMetadata
   ): Boolean =
-    val covered = installed.fileChecksums.flatMap: entry =>
-      InstalledMetadata.normalizeRelativePathString(entry.relativePath)
-    .toSet
-    val declaredPaths = tool.executables.map(_.path) ++
-      tool.download.archive.toVector.flatMap(_.files).map(_.to)
-    declaredPaths.forall: path =>
-      InstalledMetadata.normalizeRelativePathString(path).exists(covered.contains)
+    val declaredPaths = tool.executables.iterator.map(_.path) ++
+      tool.download.archive.iterator.flatMap(_.files.iterator).map(_.to)
+    val remaining = mutable.HashSet.empty[String]
+    var allValid  = true
+    while declaredPaths.hasNext && allValid do
+      InstalledMetadata.normalizeRelativePathString(declaredPaths.next()) match
+        case Some(normalized) => val _ = remaining.add(normalized)
+        case None             => allValid = false
+    if !allValid then false
+    else if remaining.isEmpty then true
+    else
+      val iter = installed.fileChecksums.iterator
+      while iter.hasNext && remaining.nonEmpty do
+        val raw = iter.next().relativePath
+        if !remaining.remove(raw) && !ArchivePathSyntax.isAlreadyNormalized(raw) then
+          InstalledMetadata.normalizeRelativePathString(raw).foreach(remaining.remove)
+      remaining.isEmpty
 
   private def preDownloadVersionMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.version match

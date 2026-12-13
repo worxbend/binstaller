@@ -963,6 +963,69 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(f2.get(2, TimeUnit.SECONDS).isFailure)
       assert(registry.registeredCount == 0)
 
+    test("BoundedBinaryBodyReader coalesces Advanced progress events by byte and time thresholds"):
+      // 40 chunks of 16 KiB = 640 KiB total. With constant clock, only chunk 1 (immediate),
+      // chunk 17 (+256 KiB), and chunk 33 (+512 KiB) should emit Advanced.
+      val chunkSize   = 16 * 1024
+      val chunkCount  = 40
+      val chunkStream = new InputStream:
+        private var remainingChunks                                = chunkCount
+        override def read(): Int                                   = -1
+        override def read(b: Array[Byte], off: Int, len: Int): Int =
+          if remainingChunks <= 0 then -1
+          else
+            remainingChunks -= 1
+            val toWrite = math.min(len, chunkSize)
+            java.util.Arrays.fill(b, off, off + toWrite, 'x'.toByte)
+            toWrite
+      val events = scala.collection.mutable.ArrayBuffer.empty[BinaryDownloadProgress]
+      var now    = 1_000_000_000L
+      val res    = BoundedBinaryBodyReader.write(
+        "https://example.invalid/large",
+        chunkStream,
+        ByteArrayOutputStream(),
+        Some((chunkSize * chunkCount).toLong),
+        BinaryDownloadLimits(maxBytes = 2L * 1024L * 1024L, bodyTimeout = Duration.ofSeconds(30)),
+        event => { val _ = events += event },
+        nowNanos = () => now
+      )
+      assert(res.isRight)
+      val advanced = events.collect { case a: BinaryDownloadProgress.Advanced => a.downloadedBytes }
+      assert(events.headOption.exists(_.isInstanceOf[BinaryDownloadProgress.Started]))
+      assert(events.lastOption.exists(_.isInstanceOf[BinaryDownloadProgress.Finished]))
+      assert(advanced == Vector(
+        chunkSize.toLong,
+        chunkSize.toLong + 256L * 1024L,
+        chunkSize.toLong + 512L * 1024L
+      ))
+
+      // When >= 50 ms elapses between tiny chunks, coalescing also emits by time.
+      val tinyStream = new InputStream:
+        private var remaining                                      = 3
+        override def read(): Int                                   = -1
+        override def read(b: Array[Byte], off: Int, len: Int): Int =
+          if remaining <= 0 then -1
+          else
+            remaining -= 1
+            b(off) = 'a'.toByte
+            1
+      val timedEvents = scala.collection.mutable.ArrayBuffer.empty[BinaryDownloadProgress]
+      val stepNanos   = Duration.ofMillis(60).toNanos
+      val timedRes    = BoundedBinaryBodyReader.write(
+        "https://example.invalid/slow",
+        tinyStream,
+        ByteArrayOutputStream(),
+        Some(3L),
+        BinaryDownloadLimits(maxBytes = 1024L, bodyTimeout = Duration.ofSeconds(30)),
+        event => { val _ = timedEvents += event },
+        nowNanos = () =>
+          now += stepNanos
+          now
+      )
+      assert(timedRes.isRight)
+      assert(timedEvents.collect { case a: BinaryDownloadProgress.Advanced => a.downloadedBytes } ==
+        Vector(1L, 2L, 3L))
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()

@@ -41,13 +41,15 @@ private[core] object InstallDirectoryValidator:
       comparablePath: Option[Path]
   )
 
+  private def installDirPath(index: Int): String = s"spec.plan[$index].spec.installDir"
+
   private def normalizeActiveTools(
       policy: ResolvedPolicy,
       indexedTools: Vector[(ResolvedTool, Int)]
   ): (Either[Vector[ValidationError], Path], Vector[NormalizedActiveTool]) =
     val appsDir = normalizedPath(policy.appsDir, "spec.policy.appsDir", "appsDir")
     val entries = indexedTools.map: (tool, index) =>
-      val path       = s"spec.plan[$index].spec.installDir"
+      val path       = installDirPath(index)
       val validated  = normalizedPath(tool.installDir, path, "installDir")
       val comparable = validated match
         case Right(resolved) => Some(resolved)
@@ -65,7 +67,7 @@ private[core] object InstallDirectoryValidator:
       entry: NormalizedActiveTool,
       appsDir: Path
   ): Vector[ValidationError] =
-    val path = s"spec.plan[${entry.index}].spec.installDir"
+    val path = installDirPath(entry.index)
     entry.validatedPath match
       case Left(errors)                               => errors
       case Right(installDir) if installDir == appsDir =>
@@ -79,23 +81,34 @@ private[core] object InstallDirectoryValidator:
   ): Vector[ValidationError] =
     val comparable = entries.flatMap: entry =>
       entry.comparablePath.map(path => (entry.tool, entry.index, path))
+    val byPath = indexOwnersByPath(comparable)
+    comparable.flatMap: (tool, index, installDir) =>
+      nestedErrorsForTool(tool.name, index, installDir, byPath)
+
+  private def indexOwnersByPath(
+      comparable: Vector[(ResolvedTool, Int, Path)]
+  ): Map[Path, Vector[(ToolName, Int)]] =
     val byPath = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
     comparable.foreach: (tool, index, path) =>
       val _ = byPath.getOrElseUpdate(path, mutable.ArrayBuffer.empty) += (tool.name -> index)
+    byPath.view.mapValues(_.toVector).toMap
 
-    comparable.flatMap: (tool, index, installDir) =>
-      val matched = mutable.ArrayBuffer.empty[(ToolName, Int)]
-      ancestors(installDir).foreach: ancestor =>
-        byPath.get(ancestor).foreach: owners =>
-          owners.foreach: owner =>
-            if owner._1 != tool.name then
-              val _ = matched += owner
-      matched.sortInPlaceBy(_._2)
-      matched.iterator.map: (otherName, _) =>
-        ValidationError(
-          s"spec.plan[$index].spec.installDir",
-          s"installDir must not be nested inside tool '$otherName' installDir"
-        )
+  private def nestedErrorsForTool(
+      toolName: ToolName,
+      index: Int,
+      installDir: Path,
+      byPath: Map[Path, Vector[(ToolName, Int)]]
+  ): Vector[ValidationError] =
+    val matched = ancestors(installDir)
+      .flatMap(ancestor => byPath.getOrElse(ancestor, Vector.empty).iterator)
+      .filter(_._1 != toolName)
+      .toVector
+      .sortBy(_._2)
+    matched.map: (otherName, _) =>
+      ValidationError(
+        installDirPath(index),
+        s"installDir must not be nested inside tool '$otherName' installDir"
+      )
 
   // Placed from the manifest alone, without a request: a pinned version stands as written, any
   // other source takes the stand-in. A bystander whose installDir does not come out as a clean path
@@ -106,7 +119,7 @@ private[core] object InstallDirectoryValidator:
       profile: BinaryDistributionProfile,
       unresolvedVersionStandIn: String
   ): Vector[(ToolName, Path)] = bystanders.flatMap: (entry, index) =>
-    val path = s"spec.plan[$index].spec.installDir"
+    val path = installDirPath(index)
     val vars = baseVars +
       ("version" ->
         offlineVersion(entry.spec.versionRef, baseVars, profile, unresolvedVersionStandIn)) +
@@ -129,7 +142,8 @@ private[core] object InstallDirectoryValidator:
         else PlanTemplates.concreteVersionErrors(resolved.value, path, versionRef)
       if resolved.errors.isEmpty && valueErrors.isEmpty then resolved.value
       else unresolvedVersionStandIn
-    case _ => unresolvedVersionStandIn
+    case Some(VersionSource.Dynamic(_, _) | VersionSource.Resolver(_, _)) | None =>
+      unresolvedVersionStandIn
 
   // Only a selected tool can be installed by this run, so only a pair with one in it is reported,
   // and at the selected tool's own path. Both directions destroy an install: the selected tool's
@@ -140,38 +154,47 @@ private[core] object InstallDirectoryValidator:
   ): Vector[ValidationError] =
     if bystanders.isEmpty then Vector.empty
     else
-      val bystandersByPath = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-      val bystandersUnderAncestor =
-        mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
-      bystanders.zipWithIndex.foreach:
-        case ((name, bystanderDir), bystanderIndex) =>
-          val _ = bystandersByPath
-            .getOrElseUpdate(bystanderDir, mutable.ArrayBuffer.empty) += (name -> bystanderIndex)
-          strictAncestors(bystanderDir).foreach: ancestor =>
-            val _ = bystandersUnderAncestor
-              .getOrElseUpdate(ancestor, mutable.ArrayBuffer.empty) += (name -> bystanderIndex)
-
+      val (bystandersByPath, bystandersUnderAncestor) = indexBystanders(bystanders)
       entries.flatMap: entry =>
-        entry.comparablePath match
-          case None             => Vector.empty
-          case Some(installDir) =>
-            val matches = mutable.ArrayBuffer.empty[(Int, String)]
-            ancestors(installDir).foreach: ancestor =>
-              bystandersByPath.get(ancestor).foreach: owners =>
-                owners.foreach: (name, bystanderIndex) =>
-                  val _ = matches += (
-                    bystanderIndex ->
-                      s"installDir must not be nested inside tool '${name.value}' installDir"
-                  )
-            bystandersUnderAncestor.get(installDir).foreach: children =>
-              children.foreach: (name, bystanderIndex) =>
-                val _ = matches += (
-                  bystanderIndex ->
-                    s"installDir must not contain the installDir of tool '${name.value}'"
-                )
-            matches.sortInPlaceBy(_._1)
-            matches.iterator.map: (_, message) =>
-              ValidationError(s"spec.plan[${entry.index}].spec.installDir", message)
+        overlapsForTool(entry, bystandersByPath, bystandersUnderAncestor)
+
+  private def indexBystanders(
+      bystanders: Vector[(ToolName, Path)]
+  ): (Map[Path, Vector[(ToolName, Int)]], Map[Path, Vector[(ToolName, Int)]]) =
+    val bystandersByPath        = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
+    val bystandersUnderAncestor = mutable.HashMap.empty[Path, mutable.ArrayBuffer[(ToolName, Int)]]
+    bystanders.zipWithIndex.foreach:
+      case ((name, bystanderDir), bystanderIndex) =>
+        val _ = bystandersByPath
+          .getOrElseUpdate(bystanderDir, mutable.ArrayBuffer.empty) += (name -> bystanderIndex)
+        strictAncestors(bystanderDir).foreach: ancestor =>
+          val _ = bystandersUnderAncestor
+            .getOrElseUpdate(ancestor, mutable.ArrayBuffer.empty) += (name -> bystanderIndex)
+    (
+      bystandersByPath.view.mapValues(_.toVector).toMap,
+      bystandersUnderAncestor.view.mapValues(_.toVector).toMap
+    )
+
+  private def overlapsForTool(
+      entry: NormalizedActiveTool,
+      bystandersByPath: Map[Path, Vector[(ToolName, Int)]],
+      bystandersUnderAncestor: Map[Path, Vector[(ToolName, Int)]]
+  ): Vector[ValidationError] = entry.comparablePath match
+    case None             => Vector.empty
+    case Some(installDir) =>
+      val nestedMatches = ancestors(installDir)
+        .flatMap(ancestor => bystandersByPath.getOrElse(ancestor, Vector.empty).iterator)
+        .map: (name, bystanderIndex) =>
+          bystanderIndex -> s"installDir must not be nested inside tool '${name.value}' installDir"
+      val containingMatches = bystandersUnderAncestor
+        .getOrElse(installDir, Vector.empty)
+        .iterator
+        .map: (name, bystanderIndex) =>
+          bystanderIndex -> s"installDir must not contain the installDir of tool '${name.value}'"
+      (nestedMatches ++ containingMatches)
+        .toVector
+        .sortBy(_._1)
+        .map((_, message) => ValidationError(installDirPath(entry.index), message))
 
   private def ancestors(path: Path): Iterator[Path] =
     Iterator.iterate(path)(_.getParent).takeWhile(_ != null)

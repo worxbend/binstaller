@@ -3,10 +3,7 @@ package binstaller.core
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
-import java.nio.file.Files
-import java.nio.file.LinkOption
 import java.nio.file.Path
-import scala.util.Try
 
 private[core] object SymlinkInstaller:
 
@@ -26,8 +23,15 @@ private[core] object SymlinkInstaller:
       .map: symlink =>
         symlink.privilege match
           case SymlinkPrivilege.User => createLocalSymlink(tool, symlink, fileSystem)
-          case SymlinkPrivilege.Sudo =>
-            createSudoSymlink(policy, tool, symlink, commandExecutor, sudoCredentials, redactions)
+          case SymlinkPrivilege.Sudo => createSudoSymlink(
+              policy,
+              tool,
+              symlink,
+              commandExecutor,
+              sudoCredentials,
+              fileSystem,
+              redactions
+            )
       .collectFirst:
         case Left(error) => error
       .toLeft(())
@@ -50,9 +54,10 @@ private[core] object SymlinkInstaller:
   private def rejectExistingDirectory(
       tool: ResolvedTool,
       path: Path,
-      target: Path
+      target: Path,
+      fileSystem: InstallFileSystem
   ): Either[ToolInstallError, Unit] =
-    if Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) then
+    if fileSystem.isDirectory(path) then
       Left(ToolInstallError.SymlinkFailed(
         tool.name,
         path.toString,
@@ -67,6 +72,7 @@ private[core] object SymlinkInstaller:
       symlink: ResolvedSymlink,
       commandExecutor: CommandExecutor,
       sudoCredentials: SudoCredentialProvider,
+      fileSystem: InstallFileSystem,
       redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, Unit] = policy.allowSudoSymlinks match
     case PolicyOverride.Disabled => Left(ToolInstallError.SudoSymlinkNotAllowed(tool.name))
@@ -78,20 +84,18 @@ private[core] object SymlinkInstaller:
         _      <- distinctEnds(tool, symlink, path, target)
         // GNU and BSD `ln -sfn <target> <path>` create `<path>/<basename(target)>` when `<path>`
         // is an existing directory instead of failing; refuse before invoking sudo.
-        _ <- rejectExistingDirectory(tool, path, target)
+        _ <- rejectExistingDirectory(tool, path, target, fileSystem)
         _ <- runSudoSymlink(tool, path, target, commandExecutor, sudoCredentials, redactions)
-        _ <- verifySudoSymlinkIfVisible(tool, path, target)
+        _ <- verifySudoSymlinkIfVisible(tool, path, target, fileSystem)
       yield ()
 
   private def verifySudoSymlinkIfVisible(
       tool: ResolvedTool,
       path: Path,
-      target: Path
+      target: Path,
+      fileSystem: InstallFileSystem
   ): Either[ToolInstallError, Unit] =
-    val existsButNotSymlink = Try:
-      Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path)
-    .getOrElse(false)
-    if existsButNotSymlink then
+    if fileSystem.existsNonSymlink(path) then
       Left(ToolInstallError.SymlinkFailed(
         tool.name,
         path.toString,
