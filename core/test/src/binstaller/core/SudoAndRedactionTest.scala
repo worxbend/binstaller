@@ -982,20 +982,43 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         val _ = Thread.interrupted()
       assert(!Files.exists(markerFile))
 
-      // 2) Destroyed secret triggers abnormal exit during joinRedactedOutput; inner finally must
-      // collapse the 2s post-exit drain deadline immediately rather than waiting 2s.
+      // 2) Destroyed secret triggers abnormal exit during joinRedactedOutput while a reparented
+      // grandchild continuously writes to stdout; inner finally must collapse the 2s post-exit
+      // drain deadline and close pipes immediately rather than draining for 2s.
+      val pidFile    = tempRoot.resolve("writer.pid")
+      val tmpPidFile = tempRoot.resolve("writer.pid.tmp")
+      val script     = s"""(
+                          |  ( while printf 'x\\n' 2>/dev/null; do :; done ) </dev/null &
+                          |  child=$$!
+                          |  printf '%s\\n' "$$child" > '${tmpPidFile.toAbsolutePath}' &&
+                          |    mv '${tmpPidFile.toAbsolutePath}' '${pidFile.toAbsolutePath}'
+                          |) &
+                          |subshell=$$!
+                          |wait "$$subshell"
+                          |""".stripMargin
       val destroyedSecret = SecretText.fromString("ephemeral-secret")
       destroyedSecret.destroy()
-      val start = System.nanoTime()
-      val res   = executor.run(CommandSpec(
-        Vector("/bin/sh", "-c", "sleep 0.01"),
-        tempRoot,
-        CommandEnvironment.baseline,
-        CommandInput.SecretLine(destroyedSecret)
-      ))
-      val elapsedMillis = java.time.Duration.ofNanos(System.nanoTime() - start).toMillis
-      assert(res.isLeft)
-      assert(elapsedMillis < 1500L)
+      try
+        val start = System.nanoTime()
+        val res   = executor.run(CommandSpec(
+          Vector("/bin/sh", "-c", script),
+          tempRoot,
+          CommandEnvironment.baseline,
+          CommandInput.SecretLine(destroyedSecret)
+        ))
+        val elapsedMillis = java.time.Duration.ofNanos(System.nanoTime() - start).toMillis
+        assert(res.left.exists(_.message.contains("secret has been destroyed")))
+        assert(elapsedMillis < 1500L)
+        assert(Files.exists(pidFile))
+        val pid = scala.util.Try(Files.readString(pidFile).trim.toLong).toOption
+        assert(pid.exists(_ > 0L))
+      finally
+        // Clean up the background writer grandchild in case SIGPIPE did not already terminate it.
+        Vector(pidFile, tmpPidFile).foreach: candidate =>
+          if Files.exists(candidate) then
+            scala.util.Try(Files.readString(candidate).trim.toLong).toOption.foreach: pid =>
+              ProcessHandle.of(pid).ifPresent: handle =>
+                val _ = handle.destroyForcibly()
 
     test(
       "SudoCredentialError.Unavailable renders redacted/scrubbed diagnostics and respects continueOnError"

@@ -16,6 +16,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
 import ox.forkCancellable
 import ox.unsupervised
 import scala.jdk.CollectionConverters.*
@@ -1459,22 +1461,36 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
     test(
       "binary and text HTTP body read loops stop promptly on thread interruption even for non-closing streams"
     ):
-      // A stream that ignores close() and produces endless bytes (simulating buffered HTTP/2 frames).
+      // A stream that ignores close() and produces endless bytes without throwing on interrupt
+      // (LockSupport.parkNanos returns immediately on interrupt while preserving the interrupt
+      // flag, faithfully modeling buffered non-interruptible streams).
       class NonClosingInfiniteStream extends InputStream:
-        override def read(): Int                                   = 'a'.toInt
+        private val firstRead         = CountDownLatch(1)
+        private val reads             = AtomicInteger(0)
+        def readCount: Int            = reads.get()
+        def awaitFirstRead(): Boolean = firstRead.await(5, TimeUnit.SECONDS)
+        override def read(): Int      =
+          val _ = reads.incrementAndGet()
+          firstRead.countDown()
+          LockSupport.parkNanos(5_000_000L)
+          'a'.toInt
         override def read(b: Array[Byte], off: Int, len: Int): Int =
+          val _ = reads.incrementAndGet()
+          firstRead.countDown()
           val count = len.min(1024)
           java.util.Arrays.fill(b, off, off + count, 'a'.toByte)
-          Thread.sleep(5L)
+          LockSupport.parkNanos(5_000_000L)
           count
         override def close(): Unit = ()
 
+      // 1) Binary download timeout cancellation stops promptly well below the 512 MiB cap.
+      val dlStream    = NonClosingInfiniteStream()
       val dlArtifacts = ScopedArtifacts("core-http-nonclosing-dl")
       val dlClient    = JdkBinaryDownloadClient(
         StaticHttpClient(FakeHttpResponse[InputStream](
           "https://example.invalid/infinite-bin",
           200,
-          NonClosingInfiniteStream()
+          dlStream
         )),
         limits = BinaryDownloadLimits(512L * 1024L * 1024L, Duration.ofMillis(50)),
         hostGuard = _ => Right(()),
@@ -1485,13 +1501,74 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       val dlMs    = Duration.ofNanos(System.nanoTime() - dlStart).toMillis
       assert(dlRes.left.exists(_.message.contains("timed out")))
       assert(dlMs < 5000L)
+      assert(dlStream.readCount > 0 && dlStream.readCount < 500)
       assert(dlArtifacts.allDiscarded)
 
+      // 2) External thread interruption with a long body timeout exercises the cooperative
+      // `Thread.currentThread().isInterrupted` loop check in BoundedBinaryBodyReader (without
+      // `isPastDeadline` masking it); removing the check spins to the 4 MiB cap (4097 reads).
+      val dlIntStream    = NonClosingInfiniteStream()
+      val dlIntArtifacts = ScopedArtifacts("core-http-nonclosing-dl-interrupt")
+      val dlIntClient    = JdkBinaryDownloadClient(
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/infinite-bin-int",
+          200,
+          dlIntStream
+        )),
+        limits = BinaryDownloadLimits(4L * 1024L * 1024L, Duration.ofSeconds(30)),
+        hostGuard = _ => Right(()),
+        artifactFiles = dlIntArtifacts.files
+      )
+      val interrupted = AtomicBoolean(false)
+      val dlIntStart  = System.nanoTime()
+      val worker      = new Thread(() =>
+        try
+          val _ =
+            dlIntClient.downloadArtifactWithProvenance("https://example.invalid/infinite-bin-int")
+        catch case _: InterruptedException => interrupted.set(true)
+      )
+      worker.start()
+      try
+        assert(dlIntStream.awaitFirstRead())
+        worker.interrupt()
+        worker.join(5000L)
+      finally
+        if worker.isAlive then
+          worker.interrupt()
+          worker.join(5000L)
+      val dlIntMs = Duration.ofNanos(System.nanoTime() - dlIntStart).toMillis
+      assert(!worker.isAlive)
+      assert(interrupted.get())
+      assert(dlIntMs < 5000L)
+      assert(dlIntStream.readCount > 0 && dlIntStream.readCount < 500)
+      assert(dlIntArtifacts.allDiscarded)
+
+      // 3) Pre-interrupted thread fails before issuing any read in BoundedBinaryBodyReader.
+      val preIntStream = NonClosingInfiniteStream()
+      Thread.currentThread().interrupt()
+      try
+        val _ = assertThrows[InterruptedException]:
+          val _ = BoundedBinaryBodyReader.write(
+            "https://example.invalid/pre-int",
+            preIntStream,
+            ByteArrayOutputStream(),
+            None,
+            BinaryDownloadLimits(4L * 1024L * 1024L, Duration.ofSeconds(30)),
+            BinaryDownloadProgressObserver.none
+          )
+      finally
+        val _ = Thread.interrupted()
+      assert(preIntStream.readCount == 0)
+
+      // 4) Text response timeout cancellation exercises `Thread.currentThread().isInterrupted` in
+      // JdkHttpTextClient.readBounded (which has no internal deadline); removing the check spins
+      // to the 4 MiB cap (4097 reads).
+      val textStream = NonClosingInfiniteStream()
       val textClient = JdkHttpTextClient(
         StaticHttpClient(FakeHttpResponse[InputStream](
           "https://example.invalid/infinite-text",
           200,
-          NonClosingInfiniteStream()
+          textStream
         )),
         hostGuard = _ => Right(()),
         bodyTimeout = Duration.ofMillis(50)
@@ -1501,14 +1578,20 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       val textMs    = Duration.ofNanos(System.nanoTime() - textStart).toMillis
       assert(textRes.left.exists(_.message.contains("timed out")))
       assert(textMs < 5000L)
+      assert(textStream.readCount > 0 && textStream.readCount < 500)
 
     test("DownloadArtifactFiles.discard deletes the file and deregisters exit-deletion cleanup"):
-      val files    = DownloadArtifactFiles.systemTemp
+      val files = DownloadArtifactFiles(
+        tempDirectory("core-download-discard"),
+        DownloadArtifactFiles.exitDeletion,
+        () => Instant.now()
+      )
       val before   = DownloadArtifactFiles.registeredExitDeletionCount
       val artifact = files.create()
-      assert(Files.exists(artifact))
-      assert(DownloadArtifactFiles.registeredExitDeletionCount >= before + 1)
-      DownloadArtifactFiles.discard(artifact)
+      try
+        assert(Files.exists(artifact))
+        assert(DownloadArtifactFiles.registeredExitDeletionCount >= before + 1)
+      finally DownloadArtifactFiles.discard(artifact)
       assert(!Files.exists(artifact))
       assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
 
