@@ -287,7 +287,9 @@ fi
 mkdir -p -- "${INSTALL_DIR}"
 install_tmp="$(mktemp "${INSTALL_DIR}/.binstaller.XXXXXX")"
 cp -- "${binary_path}" "${install_tmp}"
-chmod 0755 -- "${install_tmp}"
+# INSTALL_DIR is anchored to an absolute path above, so install_tmp never starts with '-'.
+# BSD chmod treats '--' after the mode operand as a filename.
+chmod 0755 "${install_tmp}"
 mv -f -- "${install_tmp}" "${INSTALL_DIR}/binstaller"
 install_tmp=""
 
