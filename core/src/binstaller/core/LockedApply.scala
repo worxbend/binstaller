@@ -32,14 +32,32 @@ final case class LockedApplyProvenance(path: Path, tools: Map[ToolName, LockFile
   private def lockedChecksum(tool: ResolvedTool): Option[ResolvedChecksum] =
     if tool.download.checksum.nonEmpty then None
     else
-      tools.get(tool.name).flatMap(_.checksum).map: checksum =>
-        ResolvedChecksum(
-          ChecksumAlgorithm.Sha256,
-          // Lock validation already rejected a malformed locked digest, so no parse is repeated
-          // here. A value that still got through matches no artifact, and apply refuses the tool.
-          Sha256Digest.trusted(checksum.value),
-          ResolvedChecksumSource.Locked(path)
-        )
+      for
+        checksum <- tools.get(tool.name).flatMap(_.checksum)
+        digest   <- Sha256Digest.fromString(checksum.value).toOption
+      yield ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digest,
+        ResolvedChecksumSource.Locked(path)
+      )
+
+/** Validated lock provenance paired with the parsed SHA-256 digests produced during validation. */
+private[core] final case class ValidatedLockApply(
+    provenance: LockedApplyProvenance,
+    digests: Map[ToolName, Sha256Digest]
+):
+
+  def applyTo(prepared: PreparedPlan): PreparedPlan =
+    prepared.copy(plan = prepared.plan.copy(tools = prepared.plan.tools.map: tool =>
+      if tool.download.checksum.nonEmpty then tool
+      else
+        digests.get(tool.name).fold(tool): digest =>
+          val checksum = ResolvedChecksum(
+            ChecksumAlgorithm.Sha256,
+            digest,
+            ResolvedChecksumSource.Locked(provenance.path)
+          )
+          tool.copy(download = tool.download.copy(checksum = Some(checksum)))))
 
 /** Expected locked-apply gate failure. */
 enum LockedApplyError:
@@ -79,12 +97,18 @@ private[core] object LockedApplyValidator:
 
   private final case class ValidatedLockedEntry(tool: LockFileTool, version: LockedVersion)
 
+  private final case class LocallyValidatedTool(
+      tool: ResolvedTool,
+      lockedTool: LockFileTool,
+      lockedDigest: Sha256Digest
+  )
+
   def validate(
       prepared: PreparedPlan,
       lockPath: Path,
       lockFileStore: LockFileStore,
       metadataClient: BinaryMetadataClient
-  ): Either[LockedApplyError, LockedApplyProvenance] =
+  ): Either[LockedApplyError, ValidatedLockApply] =
     val normalized = lockPath.toAbsolutePath.normalize()
     lockFileStore.load(normalized) match
       case Left(error)     => Left(LockedApplyError.LockFile(error))
@@ -95,22 +119,26 @@ private[core] object LockedApplyValidator:
       path: Path,
       lockFile: LockFile,
       metadataClient: BinaryMetadataClient
-  ): Either[LockedApplyError, LockedApplyProvenance] =
+  ): Either[LockedApplyError, ValidatedLockApply] =
     validateLockEntries(prepared, lockFile, metadataClient)
       .left.map(LockedApplyError.Incompatible(path, _))
-      .map(entries => LockedApplyProvenance(path, entries.view.mapValues(_.tool).toMap))
+      .map: (entries, digests) =>
+        ValidatedLockApply(
+          LockedApplyProvenance(path, entries.view.mapValues(_.tool).toMap),
+          digests
+        )
 
   private def validateLockEntries(
       prepared: PreparedPlan,
       lockFile: LockFile,
       metadataClient: BinaryMetadataClient
-  ): Either[String, Map[ToolName, ValidatedLockedEntry]] =
+  ): Either[String, (Map[ToolName, ValidatedLockedEntry], Map[ToolName, Sha256Digest])] =
     for
       _       <- checkHeader(prepared, lockFile)
       _       <- checkDuplicateTools(lockFile)
       entries <- parseLockedEntries(lockFile)
-      _       <- validateSelectedTools(prepared.plan.tools, entries, metadataClient)
-    yield entries
+      digests <- validateSelectedTools(prepared.plan.tools, entries, metadataClient)
+    yield entries -> digests
 
   private def checkHeader(prepared: PreparedPlan, lockFile: LockFile): Either[String, Unit] =
     schemaProblem(lockFile)
@@ -158,28 +186,54 @@ private[core] object LockedApplyValidator:
       tools: Vector[ResolvedTool],
       entries: Map[ToolName, ValidatedLockedEntry],
       metadataClient: BinaryMetadataClient
-  ): Either[String, Unit] = tools.iterator
-    .map: tool =>
-      entries.get(tool.name) match
-        case None        => Left(s"missing lock entry for tool '${tool.name}'")
-        case Some(entry) => validateTool(tool, entry, metadataClient)
-    .collectFirst:
-      case Left(message) => message
-    .toLeft(())
+  ): Either[String, Map[ToolName, Sha256Digest]] =
+    for
+      // Stage 1: pure local checks for every selected tool before any network GET, so a missing
+      // entry or version/URL/checksum mismatch in a later tool fails without downloading earlier
+      // multi-hundred-MiB artifacts.
+      locallyValidated <- validateSelectedToolsLocally(tools, entries)
+      // Stage 2: verify remote download provenance, size, and SHA-256 against the lock file.
+      _ <- verifySelectedToolsMetadata(locallyValidated, metadataClient)
+    yield locallyValidated.map(item => item.tool.name -> item.lockedDigest).toMap
 
-  private def validateTool(
+  private def validateSelectedToolsLocally(
+      tools: Vector[ResolvedTool],
+      entries: Map[ToolName, ValidatedLockedEntry]
+  ): Either[String, Vector[LocallyValidatedTool]] =
+    val builder = Vector.newBuilder[LocallyValidatedTool]
+    var failure = Option.empty[String]
+    val iter    = tools.iterator
+    while iter.hasNext && failure.isEmpty do
+      val tool = iter.next()
+      val step = entries.get(tool.name) match
+        case None        => Left(s"missing lock entry for tool '${tool.name}'")
+        case Some(entry) => validateToolLocally(tool, entry)
+      step match
+        case Right(validated) => val _ = builder += validated
+        case Left(message)    => failure = Some(message)
+    failure.toLeft(builder.result())
+
+  private def validateToolLocally(
       tool: ResolvedTool,
-      entry: ValidatedLockedEntry,
-      metadataClient: BinaryMetadataClient
-  ): Either[String, Unit] =
+      entry: ValidatedLockedEntry
+  ): Either[String, LocallyValidatedTool] =
     for
       lockedChecksum <- requireCompleteProvenance(tool, entry.tool)
       _              <- versionProblem(tool, entry.version).toLeft(())
       lockedDigest   <- parseLockedChecksum(tool, lockedChecksum)
       _              <- checksumMatchProblem(tool, lockedChecksum, lockedDigest).toLeft(())
       _              <- downloadUrlProblem(tool, entry.tool).toLeft(())
-      _              <- downloadMetadataProblem(tool, entry.tool, lockedDigest, metadataClient)
-    yield ()
+    yield LocallyValidatedTool(tool, entry.tool, lockedDigest)
+
+  private def verifySelectedToolsMetadata(
+      validatedTools: Vector[LocallyValidatedTool],
+      metadataClient: BinaryMetadataClient
+  ): Either[String, Unit] = validatedTools.iterator
+    .map: item =>
+      downloadMetadataProblem(item.tool, item.lockedTool, item.lockedDigest, metadataClient)
+    .collectFirst:
+      case Left(message) => message
+    .toLeft(())
 
   private def requireCompleteProvenance(
       tool: ResolvedTool,

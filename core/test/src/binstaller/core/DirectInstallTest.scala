@@ -361,11 +361,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         SensitiveValueRedactions.empty
       )
 
-      val result = installer.installPlanWithObserver(
+      val result = installer.installPlanWithContext(
         plan,
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(observer)
+        ApplyRunContext(
+          policy = plan.policy,
+          redactions = plan.redactions,
+          eventContext = InstallerEventContext.start(observer)
+        )
       )
 
       // Reporting must never fail the operation it reports on.
@@ -398,12 +400,14 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         SensitiveValueRedactions.empty
       )
 
-      val result = installer.installPlanWithObserver(
+      val result = installer.installPlanWithContext(
         plan,
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(observer),
-        parallelism(2)
+        ApplyRunContext(
+          policy = plan.policy,
+          redactions = plan.redactions,
+          eventContext = InstallerEventContext.start(observer),
+          applyParallelism = parallelism(2)
+        )
       )
 
       assert(result.status == InstallerRunStatus.Succeeded)
@@ -436,12 +440,14 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         SensitiveValueRedactions.empty
       )
 
-      val result = installer.installPlanWithObserver(
+      val result = installer.installPlanWithContext(
         plan,
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(observer),
-        parallelism(2)
+        ApplyRunContext(
+          policy = plan.policy,
+          redactions = plan.redactions,
+          eventContext = InstallerEventContext.start(observer),
+          applyParallelism = parallelism(2)
+        )
       )
 
       assert(result.status == InstallerRunStatus.Succeeded)
@@ -488,12 +494,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       )
 
       val cancelled = unsupervised:
-        val running = forkCancellable(installer.installPlanWithObserver(
+        val running = forkCancellable(installer.installPlanWithContext(
           plan,
-          VerboseOutput.Disabled,
-          _ => Right(()),
-          InstallerEventContext.start(InstallerEventObserver.none),
-          parallelism(2)
+          ApplyRunContext(
+            policy = plan.policy,
+            redactions = plan.redactions,
+            applyParallelism = parallelism(2)
+          )
         ))
         assert(alphaStarted.await(2, TimeUnit.SECONDS))
         // Artifact disposal happens after beta has finished verification and mode application,
@@ -915,15 +922,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
     ):
       val tempRoot       = tempDirectory("core-meta-cancel")
       val installDir     = tempRoot.resolve("alpha")
-      val interruptingFs = new InstallFileSystem:
-        private val delegate = InstallFileSystem.nio
-        export delegate.{
-          applyExecutableModes,
-          discardStaged,
-          replaceInstall,
-          stageArchiveFromFile,
-          stageDirectBinaryFromFile
-        }
+      val interruptingFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
         override def writeInstalledMetadata(
             stagedInstall: StagedInstall,
             version: String,
@@ -947,29 +946,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val tempRoot                             = tempDirectory("core-symlink-port")
       val installDir                           = tempRoot.resolve("apps/alpha")
       var recorded: Option[(Path, Path, Path)] = None
-      val stubFs                               = new InstallFileSystem:
-        def stageDirectBinaryFromFile(
-            installDir: Path,
-            createDirectories: Vector[String],
-            executablePath: String,
-            artifact: Path
-        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
-          Left(InstallFileSystemError.StagingFailed("unused"))
-        def stageArchiveFromFile(
-            installDir: Path,
-            createDirectories: Vector[String],
-            archive: ResolvedArchive,
-            artifact: Path
-        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
-          Left(InstallFileSystemError.StagingFailed("unused"))
-        def applyExecutableModes(
-            stagedInstall: StagedInstall,
-            executables: Vector[ExecutableModeRequest]
-        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] = Right(())
-        def replaceInstall(
-            stagedInstall: StagedInstall
-        ): Either[InstallFileSystemError.ReplacementFailed, Unit] = Right(())
-        def discardStaged(stagedInstall: StagedInstall): Unit     = ()
+      val stubFs                               = new InstallPathProbe with LocalSymlinkPort:
         override def createLocalSymlink(
             installRoot: Path,
             path: Path,
@@ -1063,12 +1040,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         SensitiveValueRedactions.empty
       )
 
-      val result = installer.installPlanWithObserver(
+      val result = installer.installPlanWithContext(
         plan,
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(InstallerEventObserver.none),
-        parallelism(1)
+        ApplyRunContext(
+          policy = plan.policy,
+          redactions = plan.redactions,
+          applyParallelism = parallelism(1)
+        )
       )
 
       assert(result.status == InstallerRunStatus.Failed)
@@ -1113,17 +1091,19 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
               UrlProvenance.direct(url)
             ))
       val startedAt = System.nanoTime()
-      val failRes   = DirectBinaryInstaller(failFastClient, InstallFileSystem.nio)
-        .installPlanWithObserver(
-          ResolvedPlan(
-            ResolvedPolicy.restricted(tempRoot.toString),
-            tools,
-            SensitiveValueRedactions.empty
-          ),
-          VerboseOutput.Disabled,
-          _ => Right(()),
-          InstallerEventContext.start(InstallerEventObserver.none),
-          parallelism(2)
+      val failPlan  = ResolvedPlan(
+        ResolvedPolicy.restricted(tempRoot.toString),
+        tools,
+        SensitiveValueRedactions.empty
+      )
+      val failRes = DirectBinaryInstaller(failFastClient, InstallFileSystem.nio)
+        .installPlanWithContext(
+          failPlan,
+          ApplyRunContext(
+            policy = failPlan.policy,
+            redactions = failPlan.redactions,
+            applyParallelism = parallelism(2)
+          )
         )
       val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
 
@@ -1135,8 +1115,7 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       val boundRoot  = tempDirectory("core-stream-stage-bound")
       val liveStages = java.util.concurrent.atomic.AtomicInteger(0)
       val peakStages = java.util.concurrent.atomic.AtomicInteger(0)
-      val trackingFs = new InstallFileSystem:
-        private val delegate = InstallFileSystem.nio
+      val trackingFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
         private def trackStage(res: Either[InstallFileSystemError.StagingFailed, StagedInstall]) =
           res.foreach: _ =>
             val current = liveStages.incrementAndGet()
@@ -1166,11 +1145,6 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
             archive,
             artifact
           ))
-        override def applyExecutableModes(
-            stagedInstall: StagedInstall,
-            executables: Vector[ExecutableModeRequest]
-        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
-          delegate.applyExecutableModes(stagedInstall, executables)
         override def replaceInstall(
             stagedInstall: StagedInstall
         ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
@@ -1178,8 +1152,6 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           if res.isRight then
             val _ = liveStages.decrementAndGet()
           res
-        override def discardStaged(stagedInstall: StagedInstall): Unit =
-          delegate.discardStaged(stagedInstall)
       val sixTools = (1 to 6).toVector.map: idx =>
         val name = s"tool-$idx"
         directTool(boundRoot.resolve(name)).copy(
@@ -1192,19 +1164,21 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           ),
           executables = Vector(ResolvedExecutable(s"bin/$name", None))
         )
+      val boundPlan = ResolvedPlan(
+        ResolvedPolicy.restricted(boundRoot.toString),
+        sixTools,
+        SensitiveValueRedactions.empty
+      )
       val boundRes = DirectBinaryInstaller(
         FakeBinaryDownloadClient.success("payload".getBytes(StandardCharsets.UTF_8)),
         trackingFs
-      ).installPlanWithObserver(
-        ResolvedPlan(
-          ResolvedPolicy.restricted(boundRoot.toString),
-          sixTools,
-          SensitiveValueRedactions.empty
-        ),
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(InstallerEventObserver.none),
-        parallelism(2)
+      ).installPlanWithContext(
+        boundPlan,
+        ApplyRunContext(
+          policy = boundPlan.policy,
+          redactions = boundPlan.redactions,
+          applyParallelism = parallelism(2)
+        )
       )
       assert(boundRes.status == InstallerRunStatus.Succeeded)
       assert(liveStages.get() == 0)
@@ -1271,6 +1245,213 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         toolName("alpha"),
         "bin/alpha"
       )))
+
+    test(
+      "sudo-barrier mode cancels in-flight preparations on fail-fast failure and streams non-sudo prefix tools"
+    ):
+      val tempRoot   = tempDirectory("core-sudo-barrier-failfast")
+      val betaStuck  = CountDownLatch(1)
+      val downloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val alpha      = directTool(tempRoot.resolve("alpha")).copy(
+        name = toolName("alpha"),
+        download = ResolvedDownload("https://example.invalid/alpha", "alpha", None, None),
+        symlinks = Vector(ResolvedSymlink(
+          tempRoot.resolve("sudo-bin/alpha").toString,
+          "bin/alpha",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      val beta = directTool(tempRoot.resolve("beta")).copy(
+        name = toolName("beta"),
+        download = ResolvedDownload("https://example.invalid/beta", "beta", None, None),
+        executables = Vector(ResolvedExecutable("bin/beta", None)),
+        symlinks = Vector(ResolvedSymlink(
+          tempRoot.resolve("sudo-bin/beta").toString,
+          "bin/beta",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      val gamma = directTool(tempRoot.resolve("gamma")).copy(
+        name = toolName("gamma"),
+        download = ResolvedDownload("https://example.invalid/gamma", "gamma", None, None),
+        executables = Vector(ResolvedExecutable("bin/gamma", None)),
+        symlinks = Vector(ResolvedSymlink(
+          tempRoot.resolve("sudo-bin/gamma").toString,
+          "bin/gamma",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      val client = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          val _ = downloaded.add(url)
+          if url.endsWith("/alpha") then
+            val _ = betaStuck.await(2, TimeUnit.SECONDS)
+            Left(BinaryDownloadError(url, "alpha download failed"))
+          else if url.endsWith("/beta") then
+            betaStuck.countDown()
+            Thread.sleep(30_000L)
+            Right(BinaryDownloadResult(
+              "beta".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+          else
+            Right(BinaryDownloadResult(
+              "gamma".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+      val policy = ResolvedPolicy.restricted(tempRoot.toString).copy(
+        allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled
+      )
+      val plan      = ResolvedPlan(policy, Vector(alpha, beta, gamma))
+      val startedAt = System.nanoTime()
+      val result    = DirectBinaryInstaller(client, InstallFileSystem.nio).installPlanWithContext(
+        plan,
+        ApplyRunContext(
+          policy = plan.policy,
+          redactions = plan.redactions,
+          applyParallelism = parallelism(2)
+        )
+      )
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+
+      assert(result.status == InstallerRunStatus.Failed)
+      assert(elapsedMs < 3000L)
+      assert(!downloaded.iterator().asScala.exists(_.endsWith("/gamma")))
+      assert(!hasStagedInstall(tempRoot, "alpha"))
+      assert(!hasStagedInstall(tempRoot, "beta"))
+
+      // Non-sudo prefix failure stops before touching the sudo tail at all.
+      val prefixRoot       = tempDirectory("core-sudo-prefix-failfast")
+      val prefixDownloaded = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val nonSudoFirst     = directTool(prefixRoot.resolve("first")).copy(
+        name = toolName("first"),
+        download = ResolvedDownload("https://example.invalid/first", "first", None, None)
+      )
+      val sudoSecond = directTool(prefixRoot.resolve("second")).copy(
+        name = toolName("second"),
+        download = ResolvedDownload("https://example.invalid/second", "second", None, None),
+        executables = Vector(ResolvedExecutable("bin/second", None)),
+        symlinks = Vector(ResolvedSymlink(
+          prefixRoot.resolve("sudo-bin/second").toString,
+          "bin/second",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      val prefixClient = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          val _ = prefixDownloaded.add(url)
+          Left(BinaryDownloadError(url, "prefix boom"))
+      val prefixPolicy = ResolvedPolicy.restricted(prefixRoot.toString).copy(
+        allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled
+      )
+      val prefixPlan = ResolvedPlan(prefixPolicy, Vector(nonSudoFirst, sudoSecond))
+      val prefixRes  = DirectBinaryInstaller(prefixClient, InstallFileSystem.nio)
+        .installPlanWithContext(
+          prefixPlan,
+          ApplyRunContext(
+            policy = prefixPlan.policy,
+            redactions = prefixPlan.redactions,
+            applyParallelism = parallelism(2)
+          )
+        )
+      assert(prefixRes.status == InstallerRunStatus.Failed)
+      assert(prefixDownloaded.iterator().asScala.toVector ==
+        Vector("https://example.invalid/first"))
+
+    test("DelegatingInstallFileSystem forwards every InstallFileSystem port method to delegate"):
+      val called      = scala.collection.mutable.ArrayBuffer.empty[String]
+      val target      = Path.of("/virtual/install")
+      val stage       = StagedInstall(Path.of("/virtual/stage"), target)
+      val digestValue = digest("a" * 64)
+      val meta        = InstalledMetadata("1.0.0", digestValue, Vector.empty)
+      val archive     = ResolvedArchive(
+        binstaller.config.ArchiveSpec(
+          binstaller.config.ArchiveType.TarGz,
+          binstaller.config.ArchiveExtract(Vector.empty, Vector.empty)
+        ),
+        Vector.empty,
+        Vector.empty
+      )
+      val inner = new InstallFileSystem:
+        override def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ) = { val _ = called += "stageDirectBinaryFromFile"; Right(stage) }
+        override def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ) = { val _ = called += "stageArchiveFromFile"; Right(stage) }
+        override def isRegularFile(path: Path)    = { val _ = called += "isRegularFile"; true }
+        override def isDirectory(path: Path)      = { val _ = called += "isDirectory"; true }
+        override def isSymbolicLink(path: Path)   = { val _ = called += "isSymbolicLink"; true }
+        override def existsNonSymlink(path: Path) = { val _ = called += "existsNonSymlink"; true }
+        override def symlinkTarget(path: Path) = { val _ = called += "symlinkTarget"; Some(target) }
+        override def createLocalSymlink(installRoot: Path, path: Path, target: Path) = {
+          val _ = called += "createLocalSymlink"
+          Right(())
+        }
+        override def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        ) = { val _ = called += "applyExecutableModes"; Right(()) }
+        override def replaceInstall(stagedInstall: StagedInstall) = {
+          val _ = called += "replaceInstall"
+          Right(())
+        }
+        override def discardStaged(stagedInstall: StagedInstall): Unit = {
+          val _ = called += "discardStaged"
+        }
+        override def writeInstalledMetadata(
+            stagedInstall: StagedInstall,
+            version: String,
+            artifactSha256: binstaller.config.Sha256Digest
+        ) = { val _ = called += "writeInstalledMetadata"; Right(meta) }
+        override def readInstalledMetadata(installDir: Path) = {
+          val _ = called += "readInstalledMetadata"
+          Some(meta)
+        }
+        override def readInstalledVersion(installDir: Path) = {
+          val _ = called += "readInstalledVersion"
+          Some("1.0.0")
+        }
+        override def verifyInstalledChecksums(installDir: Path, metadata: InstalledMetadata) = {
+          val _ = called += "verifyInstalledChecksums"
+          true
+        }
+        override def hasInstalledMetadata(installDir: Path) = {
+          val _ = called += "hasInstalledMetadata"
+          true
+        }
+
+      val decorator = new DelegatingInstallFileSystem(inner) {}
+      assert(decorator.stageDirectBinaryFromFile(target, Vector.empty, "bin/a", target) ==
+        Right(stage))
+      assert(decorator.stageArchiveFromFile(target, Vector.empty, archive, target) == Right(stage))
+      assert(decorator.isRegularFile(target))
+      assert(decorator.isDirectory(target))
+      assert(decorator.isSymbolicLink(target))
+      assert(decorator.existsNonSymlink(target))
+      assert(decorator.symlinkTarget(target).contains(target))
+      assert(decorator.createLocalSymlink(target, target, target).isRight)
+      assert(decorator.applyExecutableModes(stage, Vector.empty).isRight)
+      assert(decorator.replaceInstall(stage).isRight)
+      decorator.discardStaged(stage)
+      assert(decorator.writeInstalledMetadata(stage, "1.0.0", digestValue) == Right(meta))
+      assert(decorator.readInstalledMetadata(target).contains(meta))
+      assert(decorator.readInstalledVersion(target).contains("1.0.0"))
+      assert(decorator.verifyInstalledChecksums(target, meta))
+      assert(decorator.hasInstalledMetadata(target))
+      assert(called.size == 16)
 
   // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
   // there. Printing that keeps a green run from claiming a check it did not make.

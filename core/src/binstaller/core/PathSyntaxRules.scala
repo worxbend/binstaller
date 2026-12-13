@@ -24,6 +24,24 @@ private[core] object PathSyntaxRules:
     else if hasTraversalSegment(value) then Left(Violation.TraversalSegments)
     else Right(())
 
+  /**
+   * Whether `value` is already a canonical relative POSIX path (no leading/trailing slash, no empty
+   * `//` segments, and no `.` segments).
+   */
+  def isNormalizedRelativePosix(value: String): Boolean =
+    val len = value.length
+    if len == 0 || value.charAt(0) == '/' || value.charAt(len - 1) == '/' then false
+    else
+      var start = 0
+      var clean = true
+      while start < len && clean do
+        var end = value.indexOf('/', start)
+        if end < 0 then end = len
+        val segLen = end - start
+        if segLen == 0 || (segLen == 1 && value.charAt(start) == '.') then clean = false
+        start = end + 1
+      clean
+
   private def isDrivePrefixed(value: String): Boolean = value.length >= 2 &&
     value.charAt(1) == ':' && {
       val first = value.charAt(0)

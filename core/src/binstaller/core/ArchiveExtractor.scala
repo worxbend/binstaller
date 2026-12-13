@@ -139,30 +139,46 @@ private[core] object ArchiveExtractor:
       StandardOpenOption.WRITE
     ))(body)
 
-  // Shared streaming loop for unknown-length streams (zip members): copies to `sink` when present
-  // (charging extracted + inflated) or drains to /dev/null (charging inflated only).
+  // Shared streaming loop for unknown-length streams (zip members): accumulates reads into the
+  // run-owned 64 KiB `copyBuffer` before flushing to `sink` (eliminating unbuffered small writes
+  // from ZipInputStream's 512-byte inflater buffer without allocating per-file BufferedOutputStreams)
+  // or drains to /dev/null (charging inflated only).
   private def streamToEof(
       input: InputStream,
       sink: Option[OutputStream],
       run: ExtractionRun
   ): Unit =
     val buffer = run.copyBuffer
-    var count  = input.read(buffer)
+    val output = sink.orNull
     var chunks = 0
-    while count != -1 do
-      sink match
-        case Some(output) =>
-          run.budget.extract(count.toLong)
-          output.write(buffer, 0, count)
-        case None => run.budget.inflate(count.toLong)
-      chunks += 1
-      if chunks == deadlineCheckIntervalChunks then
-        run.checkDeadline()
-        chunks = 0
-      count = input.read(buffer)
+    if output == null then
+      var count = input.read(buffer)
+      while count != -1 do
+        run.budget.inflate(count.toLong)
+        chunks += 1
+        if chunks == deadlineCheckIntervalChunks then
+          run.checkDeadline()
+          chunks = 0
+        count = input.read(buffer)
+    else
+      var offset = 0
+      var count  = input.read(buffer, 0, buffer.length)
+      while count != -1 do
+        run.budget.extract(count.toLong)
+        offset += count
+        if offset == buffer.length then
+          output.write(buffer, 0, offset)
+          offset = 0
+        chunks += 1
+        if chunks == deadlineCheckIntervalChunks then
+          run.checkDeadline()
+          chunks = 0
+        count = input.read(buffer, offset, buffer.length - offset)
+      if offset > 0 then output.write(buffer, 0, offset)
 
-  // Shared streaming loop for known-length streams (tar members): copies to `sink` or skips,
-  // failing loudly on premature EOF and sampling the time budget every 8 MiB.
+  // Shared streaming loop for known-length streams (tar members): accumulates into `run.copyBuffer`
+  // when writing to `sink` (coalescing partial LZMA2/gzip reads into 64 KiB writes) or drains
+  // without copying, failing loudly on premature EOF and sampling the time budget periodically.
   private def streamBounded(
       input: InputStream,
       sink: Option[OutputStream],
@@ -173,18 +189,36 @@ private[core] object ArchiveExtractor:
     if !preCharged then run.budget.inflate(bytes)
     if bytes > 0L then
       val buffer    = run.copyBuffer
+      val output    = sink.orNull
       var remaining = bytes
       var chunks    = 0
-      while remaining > 0 do
-        val count = input.read(buffer, 0, math.min(buffer.length.toLong, remaining).toInt)
-        if count == -1 then
-          throw IllegalArgumentException(TarStreamReader.unexpectedEndOfTarEntry)
-        sink.foreach(_.write(buffer, 0, count))
-        remaining -= count
-        chunks += 1
-        if chunks == deadlineCheckIntervalChunks then
-          run.checkDeadline()
-          chunks = 0
+      if output == null then
+        while remaining > 0L do
+          val count = input.read(buffer, 0, math.min(buffer.length.toLong, remaining).toInt)
+          if count == -1 then
+            throw IllegalArgumentException(TarStreamReader.unexpectedEndOfTarEntry)
+          remaining -= count
+          chunks += 1
+          if chunks == deadlineCheckIntervalChunks then
+            run.checkDeadline()
+            chunks = 0
+      else
+        var offset = 0
+        while remaining > 0L do
+          val toRead = math.min((buffer.length - offset).toLong, remaining).toInt
+          val count  = input.read(buffer, offset, toRead)
+          if count == -1 then
+            throw IllegalArgumentException(TarStreamReader.unexpectedEndOfTarEntry)
+          offset += count
+          remaining -= count
+          if offset == buffer.length then
+            output.write(buffer, 0, offset)
+            offset = 0
+          chunks += 1
+          if chunks == deadlineCheckIntervalChunks then
+            run.checkDeadline()
+            chunks = 0
+        if offset > 0 then output.write(buffer, 0, offset)
 
   // A disk-to-disk duplicate does not inflate the archive again, but it is additional extracted
   // output and must consume the on-disk byte budget.

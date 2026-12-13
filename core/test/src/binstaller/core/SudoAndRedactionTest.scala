@@ -543,25 +543,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
         .copy(allowSudoSymlinks = PolicyOverride.Enabled)
 
       // 1) Virtual filesystem reports path as directory -> rejected without invoking sudo or disk.
-      val dirFs = new InstallFileSystem:
-        def stageDirectBinaryFromFile(
-            installDir: Path,
-            createDirectories: Vector[String],
-            executablePath: String,
-            artifact: Path
-        ) = Left(InstallFileSystemError.StagingFailed("unused"))
-        def stageArchiveFromFile(
-            installDir: Path,
-            createDirectories: Vector[String],
-            archive: ResolvedArchive,
-            artifact: Path
-        ) = Left(InstallFileSystemError.StagingFailed("unused"))
-        def applyExecutableModes(
-            stagedInstall: StagedInstall,
-            executables: Vector[ExecutableModeRequest]
-        )                                                = Right(())
-        def replaceInstall(stagedInstall: StagedInstall) = Right(())
-        def discardStaged(stagedInstall: StagedInstall)  = ()
+      val dirFs = new InstallPathProbe with LocalSymlinkPort:
         override def isDirectory(path: Path): Boolean = path == linkPath.toAbsolutePath.normalize()
         override def existsNonSymlink(path: Path): Boolean = false
 
@@ -577,25 +559,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(executor1.commands.isEmpty)
 
       // 2) Virtual filesystem reports non-symlink after sudo ln -> fails verification via port.
-      val nonLinkFs = new InstallFileSystem:
-        def stageDirectBinaryFromFile(
-            installDir: Path,
-            createDirectories: Vector[String],
-            executablePath: String,
-            artifact: Path
-        ) = Left(InstallFileSystemError.StagingFailed("unused"))
-        def stageArchiveFromFile(
-            installDir: Path,
-            createDirectories: Vector[String],
-            archive: ResolvedArchive,
-            artifact: Path
-        ) = Left(InstallFileSystemError.StagingFailed("unused"))
-        def applyExecutableModes(
-            stagedInstall: StagedInstall,
-            executables: Vector[ExecutableModeRequest]
-        )                                                  = Right(())
-        def replaceInstall(stagedInstall: StagedInstall)   = Right(())
-        def discardStaged(stagedInstall: StagedInstall)    = ()
+      val nonLinkFs = new InstallPathProbe with LocalSymlinkPort:
         override def isDirectory(path: Path): Boolean      = false
         override def existsNonSymlink(path: Path): Boolean = path ==
           linkPath.toAbsolutePath.normalize()

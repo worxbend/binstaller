@@ -89,122 +89,102 @@ enum ToolInstallError(val toolName: ToolName):
 /** Rendering and inspection helpers for install failures. */
 object ToolInstallError:
 
+  private val messageKey: String    = "message"
+  private val pathKey: String       = "path"
+  private val targetKey: String     = "target"
+  private val credentialKey: String = "credential"
+
+  private val appsDirPermissionsSuggestion: String =
+    "check free space and write permissions on the appsDir parent directory"
+
   /** Render an install failure with terminal safety and redaction applied. */
   def render(
       error: ToolInstallError,
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): String = error match
     case ToolInstallError.DownloadFailed(toolName, url, message, provenance) => detailBlock(
-        s"download: $url: $message",
-        Vector("tool" -> toolName.value, "url" -> url, "message" -> message) ++
-          redirectDetailPairs("download", provenance) ++
-          Vector("suggestion" ->
-            ("check the URL resolves and the release asset exists; " +
-              "run `binstaller plan` to see the resolved URL")),
-        redactions
+        summary = s"download: $url: $message",
+        toolName = toolName,
+        details = Vector("url" -> url, messageKey -> message) ++
+          redirectDetailPairs("download", provenance),
+        suggestion = "check the URL resolves and the release asset exists; " +
+          "run `binstaller plan` to see the resolved URL",
+        redactions = redactions
       )
     case ToolInstallError.ChecksumMismatch(toolName, expected, actual, source, suggestion) =>
       detailBlock(
-        s"checksum: sha256 expected $expected, got $actual",
-        Vector(
-          "tool"            -> toolName.value,
+        summary = s"checksum: sha256 expected $expected, got $actual",
+        toolName = toolName,
+        details = Vector(
           "expected sha256" -> expected,
           "actual sha256"   -> actual,
-          "checksum source" -> source,
-          "suggestion"      -> suggestion
+          "checksum source" -> source
         ),
-        redactions
+        suggestion = suggestion,
+        redactions = redactions
       )
     case ToolInstallError.StagingFailed(toolName, message) => detailBlock(
-        s"staging: $message",
-        Vector(
-          "tool"       -> toolName.value,
-          "message"    -> message,
-          "suggestion" -> "check free space and write permissions on the appsDir parent directory"
-        ),
-        redactions
+        summary = s"staging: $message",
+        toolName = toolName,
+        details = Vector(messageKey -> message),
+        suggestion = appsDirPermissionsSuggestion,
+        redactions = redactions
       )
     case ToolInstallError.ModeApplicationFailed(toolName, path, mode, message) => detailBlock(
-        s"mode: $mode for $path: $message",
-        Vector(
-          "tool"       -> toolName.value,
-          "path"       -> path,
-          "mode"       -> mode,
-          "message"    -> message,
-          "suggestion" -> "check the mode is a four-digit octal string and the staged file exists"
-        ),
-        redactions
+        summary = s"mode: $mode for $path: $message",
+        toolName = toolName,
+        details = Vector(pathKey -> path, "mode" -> mode, messageKey -> message),
+        suggestion = "check the mode is a four-digit octal string and the staged file exists",
+        redactions = redactions
       )
     case ToolInstallError.ReplacementFailed(toolName, message) => detailBlock(
-        s"replacement: $message",
-        Vector(
-          "tool"       -> toolName.value,
-          "message"    -> message,
-          "suggestion" -> "check free space and write permissions on the appsDir parent directory"
-        ),
-        redactions
+        summary = s"replacement: $message",
+        toolName = toolName,
+        details = Vector(messageKey -> message),
+        suggestion = appsDirPermissionsSuggestion,
+        redactions = redactions
       )
     case ToolInstallError.ArchiveExtractionFailed(toolName, message) => detailBlock(
-        s"archive extraction: $message",
-        Vector(
-          "tool"       -> toolName.value,
-          "message"    -> message,
-          "suggestion" ->
-            ("check spec.plan[].spec.download.archive.type matches the artifact " +
-              "and that its file and directory mappings exist inside it")
-        ),
-        redactions
+        summary = s"archive extraction: $message",
+        toolName = toolName,
+        details = Vector(messageKey -> message),
+        suggestion = "check spec.plan[].spec.download.archive.type matches the artifact " +
+          "and that its file and directory mappings exist inside it",
+        redactions = redactions
       )
     case ToolInstallError.MissingExecutable(toolName, path) => detailBlock(
-        s"verify executable: missing $path",
-        Vector(
-          "tool"          -> toolName.value,
-          "expected path" -> path,
-          "suggestion"    ->
-            ("check spec.plan[].spec.executables[].path matches the layout inside " +
-              "the downloaded artifact")
-        ),
-        redactions
+        summary = s"verify executable: missing $path",
+        toolName = toolName,
+        details = Vector("expected path" -> path),
+        suggestion = "check spec.plan[].spec.executables[].path matches the layout inside " +
+          "the downloaded artifact",
+        redactions = redactions
       )
     case ToolInstallError.SymlinkFailed(toolName, path, target, message) => detailBlock(
-        s"symlink: $path -> $target: $message",
-        Vector(
-          "tool"       -> toolName.value,
-          "path"       -> path,
-          "target"     -> target,
-          "message"    -> message,
-          "suggestion" ->
-            ("check the symlink destination directory exists and is writable, " +
-              "or set sudo: true with spec.policy.allowSudoSymlinks: true")
-        ),
-        redactions
+        summary = s"symlink: $path -> $target: $message",
+        toolName = toolName,
+        details = Vector(pathKey -> path, targetKey -> target, messageKey -> message),
+        suggestion = "check the symlink destination directory exists and is writable, " +
+          "or set sudo: true with spec.policy.allowSudoSymlinks: true",
+        redactions = redactions
       )
     case ToolInstallError.SudoSymlinkNotAllowed(_) =>
       RenderSafety.display(sudoSymlinkNotAllowedReason, redactions)
     case ToolInstallError.SudoCredentialCanceled(toolName, path, target) => detailBlock(
-        s"sudo credentials canceled for $path -> $target",
-        Vector(
-          "tool"       -> toolName.value,
-          "path"       -> path,
-          "target"     -> target,
-          "credential" -> "canceled",
-          "suggestion" -> "re-run in an interactive terminal and enter the sudo password"
-        ),
-        redactions
+        summary = s"sudo credentials canceled for $path -> $target",
+        toolName = toolName,
+        details = Vector(pathKey -> path, targetKey -> target, credentialKey -> "canceled"),
+        suggestion = "re-run in an interactive terminal and enter the sudo password",
+        redactions = redactions
       )
     case ToolInstallError.SudoCredentialsUnavailable(toolName, path, target, message) =>
       detailBlock(
-        s"sudo credentials unavailable for $path -> $target",
-        Vector(
-          "tool"       -> toolName.value,
-          "path"       -> path,
-          "target"     -> target,
-          "credential" -> message,
-          "suggestion" ->
-            ("re-run from an interactive terminal, or pre-authorize sudo before " +
-              "running binstaller")
-        ),
-        redactions
+        summary = s"sudo credentials unavailable for $path -> $target",
+        toolName = toolName,
+        details = Vector(pathKey -> path, targetKey -> target, credentialKey -> message),
+        suggestion = "re-run from an interactive terminal, or pre-authorize sudo before " +
+          "running binstaller",
+        redactions = redactions
       )
 
   private val sudoSymlinkNotAllowedReason: String =
@@ -216,10 +196,13 @@ object ToolInstallError:
 
   private def detailBlock(
       summary: String,
+      toolName: ToolName,
       details: Vector[(String, String)],
+      suggestion: String,
       redactions: SensitiveValueRedactions
   ): String =
-    val lines = summary +: details.map((name, value) => s"  $name: $value")
+    val entries = ("tool" -> toolName.value) +: details :+ ("suggestion" -> suggestion)
+    val lines   = summary +: entries.map((name, value) => s"  $name: $value")
     RenderSafety.displayLines(lines, redactions).mkString("\n")
 
   private def redirectDetailPairs(

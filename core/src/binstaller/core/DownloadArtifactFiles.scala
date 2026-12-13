@@ -6,6 +6,7 @@ import java.nio.file.Path
 import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.Using
@@ -24,9 +25,10 @@ private[core] final class DownloadArtifactFiles(
     val deleteAtExit: Path => Unit,
     now: () => Instant
 ):
+  private val lastSweep = new AtomicReference[Instant](null)
 
   def create(): Path =
-    sweepStale()
+    sweepStaleIfDue()
     val artifact =
       Files.createTempFile(directory, DownloadArtifactFiles.prefix, DownloadArtifactFiles.suffix)
     var registered = false
@@ -38,13 +40,20 @@ private[core] final class DownloadArtifactFiles(
       if !registered then
         val _ = Try(Files.deleteIfExists(artifact))
 
-  // Best effort: a sweep that cannot list or delete must not fail the download it precedes.
-  private def sweepStale(): Unit =
-    val staleBefore = now().minus(DownloadArtifactFiles.staleAfter)
-    val _           = Try:
-      Using.resource(Files.newDirectoryStream(directory, DownloadArtifactFiles.glob)): artifacts =>
-        artifacts.iterator().asScala.filter(isOlderThan(_, staleBefore)).foreach: stale =>
-          val _ = Try(Files.deleteIfExists(stale))
+  // Best effort, throttled to at most once per `staleAfter` window on this instance so parallel
+  // downloads do not repeatedly scan the entire temp directory or race deleting the same orphans.
+  private def sweepStaleIfDue(): Unit =
+    val current     = now()
+    val previous    = lastSweep.get()
+    val shouldSweep = previous == null ||
+      !current.isBefore(previous.plus(DownloadArtifactFiles.staleAfter))
+    if shouldSweep && lastSweep.compareAndSet(previous, current) then
+      val staleBefore = current.minus(DownloadArtifactFiles.staleAfter)
+      val _           = Try:
+        Using.resource(Files.newDirectoryStream(directory, DownloadArtifactFiles.glob)):
+          artifacts =>
+            artifacts.iterator().asScala.filter(isOlderThan(_, staleBefore)).foreach: stale =>
+              val _ = Try(Files.deleteIfExists(stale))
 
   private def isOlderThan(artifact: Path, staleBefore: Instant): Boolean =
     Try(Files.getLastModifiedTime(artifact, LinkOption.NOFOLLOW_LINKS).toInstant).toOption

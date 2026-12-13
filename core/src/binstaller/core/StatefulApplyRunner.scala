@@ -1,7 +1,5 @@
 package binstaller.core
 
-import binstaller.config.ToolName
-
 import java.nio.file.Path
 
 private[core] object StatefulApplyRunner:
@@ -13,14 +11,17 @@ private[core] object StatefulApplyRunner:
       stateStore: ApplyStateStore,
       eventContext: InstallerEventContext
   ): InstallerResult = StatePathResolver.selected(options, prepared.plan) match
-    case None => installer.installPlanWithObserver(
+    case None => installer.installPlanWithContext(
         prepared.plan,
-        options.verboseOutput,
-        _ => Right(()),
-        eventContext,
-        options.applyParallelism,
-        options.forceInstalled,
-        stateFilePath = None
+        ApplyRunContext(
+          policy = prepared.plan.policy,
+          redactions = prepared.plan.redactions,
+          verboseOutput = options.verboseOutput,
+          eventContext = eventContext,
+          applyParallelism = options.applyParallelism,
+          forceInstalled = options.forceInstalled,
+          hooks = ApplyLifecycleHooks.stateless
+        )
       )
     case Some(path) =>
       val safePath = RenderSafety.display(path, prepared.plan.redactions)
@@ -95,71 +96,41 @@ private[core] object StatefulApplyRunner:
       session: StatefulRunSession,
       installer: DirectBinaryInstaller,
       eventContext: InstallerEventContext
-  ): InstallerResult = DirectBinaryInstaller.preflight(session.prepared.plan) match
-    // Run preflight on the full plan before skipping already-completed tools so preflight failure
-    // is atomic across stateful and stateless runs and never emits partial ToolSkipped events.
-    case Some(error) =>
-      InstallerResult(Vector(ApplyPreflightError.render(error)), InstallerRunStatus.Failed)
-    case None =>
-      val plan       = session.prepared.plan
-      val fileSystem = installer.fileSystem
-      val completed  = session.options.forceInstalled match
-        case ForceInstalled.Enabled  => Set.empty[ToolName]
-        case ForceInstalled.Disabled => plan.tools
-            .filter(tool => completedAndPresent(session.initialState, tool, fileSystem))
-            .map(_.name)
-            .toSet
-      val (skippedTools, pendingTools) = plan.tools.partition(tool => completed(tool.name))
-      val safeStatePath = RenderSafety.display(session.path.toString, plan.redactions)
-      val skipped       = skippedTools.map: tool =>
-        ApplyEventAdapter.recordSkippedTool(
-          tool,
-          "already completed in state",
-          fileSystem,
-          plan.redactions,
-          Some(safeStatePath),
-          eventContext
-        )
-      val pendingPlan = plan.copy(tools = pendingTools)
-      val tracker     = StatefulRunTracker(session, plan.redactions)
-      val context     = ApplyRunContext(
-        policy = pendingPlan.policy,
-        redactions = pendingPlan.redactions,
-        verboseOutput = session.options.verboseOutput,
-        eventContext = eventContext,
-        applyParallelism = session.options.applyParallelism,
-        forceInstalled = session.options.forceInstalled,
-        stateFilePath = Some(safeStatePath),
-        terminalObserver = tracker.onTerminal,
-        onVerifiedSkip = tracker.recordVerifiedSkip
-      )
-      val result = installer.installPlanWithContext(pendingPlan, context)
+  ): InstallerResult =
+    val plan          = session.prepared.plan
+    val safeStatePath = RenderSafety.display(session.path.toString, plan.redactions)
+    val hooks         = StatefulLifecycleHooks(session, safeStatePath, plan.redactions)
+    val context       = ApplyRunContext(
+      policy = plan.policy,
+      redactions = plan.redactions,
+      verboseOutput = session.options.verboseOutput,
+      eventContext = eventContext,
+      applyParallelism = session.options.applyParallelism,
+      forceInstalled = session.options.forceInstalled,
+      hooks = hooks
+    )
+    installer.installPlanWithContext(plan, context)
 
-      // Persist state when --reset-state was requested or when on-disk skips verified tools as
-      // already installed (including after an earlier tool failed under continueOnError) unless a
-      // prior state-store save already failed.
-      val flushError  = tracker.flushIfDirty()
-      val finalStatus = if flushError.isDefined then InstallerRunStatus.Failed else result.status
-
-      result.copy(
-        lines = skipped.map(_.line) ++ result.lines ++ flushError.toVector,
-        status = finalStatus,
-        skippedTools = skipped.size + result.skippedTools,
-        versionTransitions = VersionTransition.orderByManifest(
-          plan.tools,
-          skipped.map(_.transition) ++ result.versionTransitions
-        )
-      )
-
-  private final class StatefulRunTracker(
+  private final class StatefulLifecycleHooks(
       session: StatefulRunSession,
+      safeStatePath: String,
       redactions: SensitiveValueRedactions
-  ):
+  ) extends ApplyLifecycleHooks:
     private var currentState      = session.initialState
     private var stateDirty        = session.options.resetState == ResetState.Enabled
     private var persistenceFailed = false
 
-    def recordVerifiedSkip(tool: ResolvedTool): Unit =
+    val stateFilePath: Option[String] = Some(safeStatePath)
+
+    override def preSkipReason(
+        tool: ResolvedTool,
+        fileSystem: InstallPathProbe & InstalledMetadataPort
+    ): Option[String] =
+      if completedAndPresent(session.initialState, tool, fileSystem) then
+        Some("already completed in state")
+      else None
+
+    override def onVerifiedSkip(tool: ResolvedTool): Unit =
       val existing         = currentState.tools.find(_.name == tool.name)
       val alreadyCompleted = existing.exists: saved =>
         saved.status == ApplyStateToolStatus.Completed &&
@@ -176,7 +147,7 @@ private[core] object StatefulApplyRunner:
         )
         stateDirty = true
 
-    def onTerminal(
+    override def onTerminal(
         terminal: TerminalToolResult,
         activeEventContext: InstallerEventContext
     ): Either[String, Unit] =
@@ -193,24 +164,25 @@ private[core] object StatefulApplyRunner:
           persistenceFailed = true
           Left(RenderSafety.display(ApplyStateError.render(error), redactions))
 
-    def flushIfDirty(): Option[String] =
+    // Persist state when --reset-state was requested or when on-disk skips verified tools as
+    // already installed (including after an earlier tool failed under continueOnError) unless a
+    // prior state-store save already failed.
+    override def finish(): Option[String] =
       if stateDirty && !persistenceFailed then
         session.stateStore.save(session.path, currentState).left.toOption.map: error =>
-          s"state write failed: ${RenderSafety.display(ApplyStateError.render(error), redactions)}"
+          RenderSafety.display(ApplyStateError.render(error), redactions)
       else None
 
   /**
    * Whether a tool recorded as completed is still actually installed.
    *
-   * This is a business rule — "may apply skip this tool?" — so it asks the injected
-   * [[InstallFileSystem]] rather than `java.nio.file.Files` directly. Probing the real disk here
-   * meant a test supplying an in-memory filesystem still had its skip decision made by whatever
-   * happened to exist on the machine running the test.
+   * This is a business rule — "may apply skip this tool?" — so it asks the injected filesystem
+   * ports rather than `java.nio.file.Files` directly.
    */
   private def completedAndPresent(
       state: ApplyState,
       tool: ResolvedTool,
-      fileSystem: InstallFileSystem
+      fileSystem: InstallPathProbe & InstalledMetadataPort
   ): Boolean = state.tools
     .find(_.name == tool.name)
     .exists: saved =>

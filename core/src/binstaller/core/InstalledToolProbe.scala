@@ -23,7 +23,7 @@ private[core] object InstalledToolProbe:
   def verifyExecutablesUnder(
       tool: ResolvedTool,
       root: Path,
-      fileSystem: InstallFileSystem
+      fileSystem: InstallPathProbe
   ): Either[ToolInstallError, Unit] =
     val normalizedRoot = root.toAbsolutePath.normalize()
     if fileSystem.isSymbolicLink(normalizedRoot) then
@@ -51,11 +51,11 @@ private[core] object InstalledToolProbe:
         .toLeft(())
 
   /** Whether every declared executable exists as a regular file under `tool.installDir`. */
-  def executablesPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+  def executablesPresent(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
     verifyExecutablesUnder(tool, Path.of(tool.installDir), fileSystem).isRight
 
   /** Whether every declared `createDirectories` entry exists as a non-symlink directory. */
-  def createDirectoriesPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+  def createDirectoriesPresent(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
     if tool.createDirectories.isEmpty then true
     else
       val normalizedRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
@@ -67,7 +67,7 @@ private[core] object InstalledToolProbe:
               fileSystem.isDirectory(dir)
 
   /** Whether every declared symlink resolves to its expected target under `tool.installDir`. */
-  def symlinksMatch(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+  def symlinksMatch(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
     val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
     tool.symlinks.forall(installedSymlinkMatches(installRoot, _, fileSystem))
 
@@ -77,14 +77,18 @@ private[core] object InstalledToolProbe:
    * Unchecksummed dynamic latest-URL tools cannot be proven unchanged before download and return
    * `false` here so they are checked via [[isPostDownloadUpToDate]] after download.
    */
-  def isPreDownloadUpToDate(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+  def isPreDownloadUpToDate(
+      tool: ResolvedTool,
+      fileSystem: InstallPathProbe & InstalledMetadataPort
+  ): Boolean = preDownloadExpectedVersion(tool).exists: expectedVersion =>
     val installDir = Path.of(tool.installDir)
+    fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
+    artifactsAndLinksPresent(tool, fileSystem) &&
     fileSystem.readInstalledMetadata(installDir).exists: installed =>
-      preDownloadVersionMatches(tool, installed) &&
+      installed.version == expectedVersion &&
         configuredChecksumMatches(tool, installed) &&
         declaredFilesCoveredByMetadata(tool, installed) &&
-        fileSystem.verifyInstalledChecksums(installDir, installed) &&
-        artifactsAndLinksPresent(tool, fileSystem)
+        fileSystem.verifyInstalledChecksums(installDir, installed)
 
   /**
    * Whether `tool` is already installed and matches a freshly downloaded artifact digest.
@@ -95,15 +99,17 @@ private[core] object InstalledToolProbe:
   def isPostDownloadUpToDate(
       tool: ResolvedTool,
       artifactSha256: Sha256Digest,
-      fileSystem: InstallFileSystem
+      fileSystem: InstallPathProbe & InstalledMetadataPort
   ): Boolean =
-    val installDir = Path.of(tool.installDir)
+    val expectedVersion = ResolvedVersion.render(tool.version)
+    val installDir      = Path.of(tool.installDir)
+    fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
+    artifactsAndLinksPresent(tool, fileSystem) &&
     fileSystem.readInstalledMetadata(installDir).exists: installed =>
-      installed.version == ResolvedVersion.render(tool.version) &&
+      installed.version == expectedVersion &&
         installed.artifactSha256 == artifactSha256 &&
         declaredFilesCoveredByMetadata(tool, installed) &&
-        fileSystem.verifyInstalledChecksums(installDir, installed) &&
-        artifactsAndLinksPresent(tool, fileSystem)
+        fileSystem.verifyInstalledChecksums(installDir, installed)
 
   /**
    * Whether on-disk metadata agrees with `tool` when any metadata file is present.
@@ -113,13 +119,18 @@ private[core] object InstalledToolProbe:
    * at its path) is present, both files must be valid, match the planned version and any configured
    * checksum, and pass full file checksum verification.
    */
-  def metadataConsistentIfPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+  def metadataConsistentIfPresent(
+      tool: ResolvedTool,
+      fileSystem: InstallPathProbe & InstalledMetadataPort
+  ): Boolean =
     val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
     if fileSystem.isSymbolicLink(installDir) then false
     else if !fileSystem.hasInstalledMetadata(installDir) then true
     else
+      val expectedVersion = ResolvedVersion.render(tool.version)
+      fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
       fileSystem.readInstalledMetadata(installDir).exists: installed =>
-        installed.version == ResolvedVersion.render(tool.version) &&
+        installed.version == expectedVersion &&
           configuredChecksumMatches(tool, installed) &&
           declaredFilesCoveredByMetadata(tool, installed) &&
           fileSystem.verifyInstalledChecksums(installDir, installed)
@@ -157,7 +168,7 @@ private[core] object InstalledToolProbe:
       while iter.hasNext && (remainingFiles.nonEmpty || remainingDirPrefix.nonEmpty) do
         val raw        = iter.next().relativePath
         val normalized =
-          if ArchivePathSyntax.isAlreadyNormalized(raw) then Some(raw)
+          if PathSyntaxRules.isNormalizedRelativePosix(raw) then Some(raw)
           else InstalledMetadata.normalizeRelativePathString(raw)
         normalized.foreach: path =>
           val _ = remainingFiles.remove(path)
@@ -165,17 +176,15 @@ private[core] object InstalledToolProbe:
             remainingDirPrefix.filterInPlace(prefix => !path.startsWith(prefix))
       remainingFiles.isEmpty && remainingDirPrefix.isEmpty
 
-  private def preDownloadVersionMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
-    tool.version match
-      case ResolvedVersion.Concrete(value, _)  => installed.version == value
-      case ResolvedVersion.DynamicLatestUrl(_) =>
-        installed.version == ResolvedVersion.render(tool.version) &&
-        tool.download.checksum.isDefined
+  private def preDownloadExpectedVersion(tool: ResolvedTool): Option[String] = tool.version match
+    case ResolvedVersion.Concrete(value, _)  => Some(value)
+    case ResolvedVersion.DynamicLatestUrl(_) =>
+      Option.when(tool.download.checksum.isDefined)(ResolvedVersion.render(tool.version))
 
   private def configuredChecksumMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.download.checksum.forall(expected => installed.artifactSha256 == expected.value)
 
-  private def artifactsAndLinksPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+  private def artifactsAndLinksPresent(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
     executablesPresent(tool, fileSystem) &&
       createDirectoriesPresent(tool, fileSystem) &&
       symlinksMatch(tool, fileSystem)
@@ -183,7 +192,7 @@ private[core] object InstalledToolProbe:
   private def installedSymlinkMatches(
       installRoot: Path,
       symlink: ResolvedSymlink,
-      fileSystem: InstallFileSystem
+      fileSystem: InstallPathProbe
   ): Boolean =
     // A link that apply would refuse to create cannot be in place, so a `Left` never matches.
     val expectedEnds =

@@ -2,11 +2,15 @@ package binstaller.core
 
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
-import scala.collection.mutable
 
 private[core] final case class TarEntry(name: String, kind: ArchiveEntryKind, size: Long)
 
 private[core] object TarStreamReader:
+
+  private final case class PaxOverrides(path: Option[String], size: Option[String])
+
+  private val paxPathKeyBytes: Array[Byte] = "path".getBytes(StandardCharsets.US_ASCII)
+  private val paxSizeKeyBytes: Array[Byte] = "size".getBytes(StandardCharsets.US_ASCII)
 
   private val blockSize: Int      = 512
   private val nameOffset: Int     = 0
@@ -48,9 +52,9 @@ private[core] object TarStreamReader:
           // below; consume the payload so that rejection reports the link, not stray bytes.
           val _ = readMetadata(input, declared, budget, headerBuffer)
         case 'x' =>
-          val records = paxRecords(readMetadata(input, declared, budget, headerBuffer))
-          records.get("path").foreach(value => pendingName = Some(value))
-          records.get("size").foreach(value => pendingSize = Some(paxSize(value, budget)))
+          val overrides = parsePaxOverrides(readMetadata(input, declared, budget, headerBuffer))
+          overrides.path.foreach(value => pendingName = Some(value))
+          overrides.size.foreach(value => pendingSize = Some(paxSize(value, budget)))
         case 'g' => val _ = readMetadata(input, declared, budget, headerBuffer)
         case _   =>
           val effectiveSize = pendingSize.getOrElse(declared)
@@ -82,9 +86,12 @@ private[core] object TarStreamReader:
 
   private def gnuLongName(payload: Array[Byte]): String = tarStringRaw(payload, 0, payload.length)
 
-  private def paxRecords(payload: Array[Byte]): Map[String, String] =
-    val records = mutable.Map.empty[String, String]
-    var offset  = 0
+  // Single-pass PAX parser: validates framing of every extended-header record identically while
+  // decoding UTF-8 values only for the two keys (`path` and `size`) that tar extraction consults.
+  private def parsePaxOverrides(payload: Array[Byte]): PaxOverrides =
+    var path   = Option.empty[String]
+    var size   = Option.empty[String]
+    var offset = 0
     while offset < payload.length do
       val space = indexOfByte(payload, ' '.toByte, offset, payload.length)
       if space < 0 then throw malformedPaxRecord
@@ -96,16 +103,38 @@ private[core] object TarStreamReader:
       val bodyEnd   = end - 1
       val equals    = indexOfByte(payload, '='.toByte, bodyStart, bodyEnd)
       if equals < 0 then throw malformedPaxRecord
-      val key   = new String(payload, bodyStart, equals - bodyStart, StandardCharsets.UTF_8)
-      val value = new String(
-        payload,
-        equals + 1,
-        bodyEnd - equals - 1,
-        StandardCharsets.UTF_8
-      )
-      val _ = records.put(key, value)
+      val keyLen = equals - bodyStart
+      if bytesMatch(payload, bodyStart, keyLen, paxPathKeyBytes) then
+        path = Some(new String(
+          payload,
+          equals + 1,
+          bodyEnd - equals - 1,
+          StandardCharsets.UTF_8
+        ))
+      else if bytesMatch(payload, bodyStart, keyLen, paxSizeKeyBytes) then
+        size = Some(new String(
+          payload,
+          equals + 1,
+          bodyEnd - equals - 1,
+          StandardCharsets.UTF_8
+        ))
       offset = end
-    records.toMap
+    PaxOverrides(path, size)
+
+  private def bytesMatch(
+      bytes: Array[Byte],
+      offset: Int,
+      length: Int,
+      expected: Array[Byte]
+  ): Boolean =
+    if length != expected.length then false
+    else
+      var index   = 0
+      var matches = true
+      while index < length && matches do
+        if bytes(offset + index) != expected(index) then matches = false
+        index += 1
+      matches
 
   private def paxRecordLength(payload: Array[Byte], offset: Int, space: Int): Int =
     if space == offset then throw malformedPaxRecord

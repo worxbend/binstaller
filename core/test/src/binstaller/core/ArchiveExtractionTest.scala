@@ -781,6 +781,54 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       val result = ArchiveExtractor.extractFile(archive, zipFile, stage)
       assert(result == Left("archive member not found: z-member"))
 
+    test(
+      "TarStreamReader single-pass PAX parser handles ignored attributes, last-wins path/size, and rejects malformed framing"
+    ):
+      def paxRecord(key: String, value: String): Array[Byte] =
+        val body = s"$key=$value\n".getBytes(StandardCharsets.UTF_8)
+        var len  = body.length + 2
+        while s"$len ".getBytes(StandardCharsets.US_ASCII).length + body.length != len do
+          len = s"$len ".getBytes(StandardCharsets.US_ASCII).length + body.length
+        s"$len ".getBytes(StandardCharsets.US_ASCII) ++ body
+
+      def rawTarEntry(name: String, typeFlag: Char, payload: Array[Byte]): Array[Byte] =
+        val header    = Array.ofDim[Byte](512)
+        val nameBytes = name.getBytes(StandardCharsets.UTF_8)
+        System.arraycopy(nameBytes, 0, header, 0, math.min(nameBytes.length, 100))
+        val octal = f"${payload.length.toLong}%011o\u0000".getBytes(StandardCharsets.US_ASCII)
+        System.arraycopy(octal, 0, header, 124, 12)
+        header(156) = typeFlag.toByte
+        val pad = if payload.length % 512 == 0 then 0 else 512 - (payload.length % 512)
+        header ++ payload ++ Array.ofDim[Byte](pad)
+
+      val payload  = "pax-hello".getBytes(StandardCharsets.UTF_8)
+      val validPax = paxRecord("mtime", "1700000000.123") ++
+        paxRecord("LIBARCHIVE.xattr.user.test", "ignored-value") ++
+        paxRecord("path", "old/name") ++
+        paxRecord("path", "pkg/final-bin") ++
+        paxRecord("size", payload.length.toString)
+      val tarBytes = rawTarEntry("PaxHeaders/entry", 'x', validPax) ++
+        rawTarEntry("placeholder", '0', payload) ++
+        Array.ofDim[Byte](1024)
+
+      val budget  = ExtractedByteBudget(ArchiveExtractionLimits(1024L, 4096L, 64, 10_000L))
+      val entries = scala.collection.mutable.ArrayBuffer.empty[(String, Long, String)]
+      TarStreamReader.readEntries(java.io.ByteArrayInputStream(tarBytes), budget, () => ()):
+        (entry, stream) =>
+          val content = String(stream.readNBytes(entry.size.toInt), StandardCharsets.UTF_8)
+          val _       = entries += ((entry.name, entry.size, content))
+      assert(entries.toVector == Vector(("pkg/final-bin", payload.length.toLong, "pax-hello")))
+
+      // Malformed ignored record (missing '=') must still be rejected.
+      val badPax   = "14 mtime_no_eq\n".getBytes(StandardCharsets.US_ASCII)
+      val badBytes = rawTarEntry("PaxHeaders/bad", 'x', badPax) ++ Array.ofDim[Byte](1024)
+      val badErr   = scala.util.Try(
+        TarStreamReader.readEntries(java.io.ByteArrayInputStream(badBytes), budget, () => ())(
+          (_, _) => ()
+        )
+      )
+      assert(badErr.isFailure)
+
   /**
    * Install one tar.gz whose single member is named `evilName`, asserting the extraction failure
    * message and that a pre-existing install is untouched. Mirrors the zip-slip test above across

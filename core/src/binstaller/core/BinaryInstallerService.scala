@@ -19,10 +19,11 @@ package binstaller.core
  * install logic. [[applyWithProgress]] is a narrower convenience for callers that only care about
  * download progress.
  *
- * For production embedded use, start with [[BinaryInstaller.useDefault]] or
- * [[BinaryInstaller.useWith]], which share one JDK HTTP client across resolution, download, and
- * lock inspection and close it deterministically when the callback finishes. Use
- * [[BinaryInstaller.useWith]] when substituting non-HTTP boundaries (state store, lock-file store,
+ * For production embedded use, start with [[BinaryInstaller.useDefault]], [[BinaryInstaller.use]],
+ * or [[BinaryInstaller.useWith]], which share one lazily-allocated JDK HTTP client across
+ * resolution, download, and lock inspection and close it deterministically when the callback
+ * finishes. Use [[BinaryInstaller.use]] with [[BinaryInstallerConfig]] (or
+ * [[BinaryInstaller.useWith]]) when substituting non-HTTP boundaries (state store, lock-file store,
  * resolution options, profile source, filesystem, command executor, sudo credentials, or download
  * limits) with managed HTTP lifecycle. Use `BinaryInstallerService.resolving(...)` when supplying
  * custom HTTP clients or an injected [[DirectBinaryInstaller]] (for example in tests).

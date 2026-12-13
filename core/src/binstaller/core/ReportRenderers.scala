@@ -19,7 +19,7 @@ private[core] object VersionsReportRenderer:
         newer = row.newer match
           case NewerVersionStatus.Available(tag) =>
             NewerVersionStatus.Available(RenderSafety.display(tag, prepared.plan.redactions))
-          case other => other
+          case status @ (NewerVersionStatus.UpToDate | NewerVersionStatus.Unknown) => status
       )
     // Compute table layout from the already-redacted and scrubbed `safeRows` so column widths
     // stay aligned when redactions trigger and never leak original secret lengths via padding.

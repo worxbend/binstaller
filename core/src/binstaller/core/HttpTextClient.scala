@@ -47,14 +47,14 @@ object HttpTextClient:
       delegate.getTextWithProvenance(url)
 
   /** Use a JDK text client backed by an owned `HttpClient` closed after `use`. */
-  def useJdk[A](use: HttpTextClient => A): A = Using.resource(RuntimeHttpClient.create()):
-    httpClient =>
-      use(JdkHttpTextClient(httpClient))
+  def useJdk[A](use: HttpTextClient => A): A = Using.resource(LazyManagedHttpClient()):
+    managedClient =>
+      use(JdkHttpTextClient.lazyClient(() => managedClient.acquire()))
 
-private[core] final class JdkHttpTextClient(
-    client: HttpClient,
-    hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
-    bodyTimeout: Duration = RuntimeHttpClient.requestTimeout
+private[core] final class JdkHttpTextClient private (
+    clientProvider: () => HttpClient,
+    hostGuard: String => Either[String, Unit],
+    bodyTimeout: Duration
 ) extends HttpTextClient:
 
   private val maxResponseBytes       = 4L * 1024L * 1024L
@@ -64,7 +64,7 @@ private[core] final class JdkHttpTextClient(
   def getTextWithProvenance(
       url: String
   ): Either[HttpTextError, HttpTextResponse] = RuntimeHttpClient.withSuccessfulStream(
-    client,
+    clientProvider,
     url,
     hostGuard,
     (message, provenance) => HttpTextError(url, message, provenance)
@@ -89,7 +89,7 @@ private[core] final class JdkHttpTextClient(
           ),
         onTimeout = HttpTextError(
           url,
-          s"text response body timed out after ${bodyTimeout.toSeconds}s",
+          s"text response body timed out after ${RuntimeHttpBody.formatTimeout(bodyTimeout)}",
           Some(result.provenance)
         ),
         onFailure = error =>
@@ -121,3 +121,17 @@ private[core] final class JdkHttpTextClient(
   match
     case Success(text)  => Right(text)
     case Failure(error) => Left(Diagnostics.describe(error))
+
+private[core] object JdkHttpTextClient:
+
+  def apply(
+      client: HttpClient,
+      hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
+      bodyTimeout: Duration = RuntimeHttpClient.requestTimeout
+  ): JdkHttpTextClient = new JdkHttpTextClient(() => client, hostGuard, bodyTimeout)
+
+  def lazyClient(
+      clientProvider: () => HttpClient,
+      hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
+      bodyTimeout: Duration = RuntimeHttpClient.requestTimeout
+  ): JdkHttpTextClient = new JdkHttpTextClient(clientProvider, hostGuard, bodyTimeout)

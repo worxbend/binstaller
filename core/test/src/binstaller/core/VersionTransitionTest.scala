@@ -219,11 +219,13 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
         ProgressingBinaryDownloadClient("secret-binary".getBytes(StandardCharsets.UTF_8)),
         InstallFileSystem.nio
       )
-      val secretResult = secretInstaller.installPlanWithObserver(
+      val secretResult = secretInstaller.installPlanWithContext(
         secretPlan,
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(secretObserver)
+        ApplyRunContext(
+          policy = secretPlan.policy,
+          redactions = secretPlan.redactions,
+          eventContext = InstallerEventContext.start(secretObserver)
+        )
       )
       val secretEvents = secretObserver.events.collect:
         case progress: InstallerEvent.DownloadProgress => progress
@@ -381,11 +383,10 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
       )
       val policy = ResolvedPolicy.restricted(appsDir.toString)
 
-      val v1Result = installer.installPlanWithObserver(
-        ResolvedPlan(policy, Vector(directTool(installDir))),
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(InstallerEventObserver.none)
+      val v1Plan   = ResolvedPlan(policy, Vector(directTool(installDir)))
+      val v1Result = installer.installPlanWithContext(
+        v1Plan,
+        ApplyRunContext(policy = v1Plan.policy, redactions = v1Plan.redactions)
       )
       assert(v1Result.status == InstallerRunStatus.Succeeded)
 
@@ -399,11 +400,10 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
         createDirectories = Vector("bin", "blocker")
       )
 
-      val v2Result = installer.installPlanWithObserver(
-        ResolvedPlan(policy, Vector(v2Tool)),
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(InstallerEventObserver.none)
+      val v2Plan   = ResolvedPlan(policy, Vector(v2Tool))
+      val v2Result = installer.installPlanWithContext(
+        v2Plan,
+        ApplyRunContext(policy = v2Plan.policy, redactions = v2Plan.redactions)
       )
 
       assert(v2Result.status == InstallerRunStatus.Failed)
@@ -548,11 +548,14 @@ object VersionTransitionTest extends TestSuite with CoreTestSupport:
 
       val upgradeTool = directTool(installDir).copy(version = ResolvedVersion.Concrete("2.0.0"))
       val observer    = RecordingInstallerEventObserver()
-      val result      = installer.installPlanWithObserver(
-        ResolvedPlan(policy, Vector(upgradeTool), redactions),
-        VerboseOutput.Disabled,
-        _ => Right(()),
-        InstallerEventContext.start(observer)
+      val upgradePlan = ResolvedPlan(policy, Vector(upgradeTool), redactions)
+      val result      = installer.installPlanWithContext(
+        upgradePlan,
+        ApplyRunContext(
+          policy = upgradePlan.policy,
+          redactions = upgradePlan.redactions,
+          eventContext = InstallerEventContext.start(observer)
+        )
       )
       val expected = Vector(
         VersionTransition(

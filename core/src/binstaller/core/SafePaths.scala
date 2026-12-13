@@ -64,21 +64,6 @@ private[core] object SafePaths:
       found
 
   /**
-   * Like [[hasSymlinkSegment(root, resolved)]], memoizing verified non-symlink parent directories
-   * across a batch of paths under the same already-normalized `normalizedRoot`.
-   */
-  def hasSymlinkSegment(
-      normalizedRoot: Path,
-      resolved: Path,
-      verifiedNonSymlinkDirs: mutable.HashSet[Path]
-  ): Boolean =
-    val normalizedResolved = resolved.toAbsolutePath.normalize()
-    if !normalizedResolved.startsWith(normalizedRoot) then true
-    else if normalizedResolved == normalizedRoot then false
-    else if Files.isSymbolicLink(normalizedResolved) then true
-    else hasSymlinkParent(normalizedRoot, normalizedResolved, verifiedNonSymlinkDirs)
-
-  /**
    * Whether any parent directory strictly between `normalizedRoot` and already-normalized
    * `normalizedResolved` is a symbolic link, memoizing verified non-symlink parents.
    *
@@ -94,20 +79,23 @@ private[core] object SafePaths:
     if !normalizedResolved.startsWith(normalizedRoot) then true
     else if normalizedResolved == normalizedRoot then false
     else
-      var parent  = normalizedResolved.getParent
-      val pending = Vector.newBuilder[Path]
-      var found   = false
-      while parent != null && parent != normalizedRoot && parent.startsWith(normalizedRoot) &&
-        !verifiedNonSymlinkDirs.contains(parent) && !found
-      do
-        if Files.isSymbolicLink(parent) then found = true
-        else
-          val _ = pending += parent
-          parent = parent.getParent
-      if found then true
-      else
-        verifiedNonSymlinkDirs ++= pending.result()
+      var parent = normalizedResolved.getParent
+      if parent == null || parent == normalizedRoot || verifiedNonSymlinkDirs.contains(parent) then
         false
+      else
+        val pending = Vector.newBuilder[Path]
+        var found   = false
+        while parent != null && parent != normalizedRoot && parent.startsWith(normalizedRoot) &&
+          !verifiedNonSymlinkDirs.contains(parent) && !found
+        do
+          if Files.isSymbolicLink(parent) then found = true
+          else
+            val _ = pending += parent
+            parent = parent.getParent
+        if found then true
+        else
+          verifiedNonSymlinkDirs ++= pending.result()
+          false
 
   /** Parent directory of `path`, or the normalized current working directory when it has none. */
   def parentOrCwd(path: Path): Path =

@@ -63,23 +63,23 @@ object BinaryMetadataClient:
 
   /** Use a JDK metadata client with explicit limits and deterministic `HttpClient` close. */
   def useJdk[A](limits: BinaryDownloadLimits)(use: BinaryMetadataClient => A): A =
-    Using.resource(RuntimeHttpClient.create()): httpClient =>
-      use(JdkBinaryMetadataClient(httpClient, limits = limits))
+    Using.resource(LazyManagedHttpClient()): managedClient =>
+      use(JdkBinaryMetadataClient.lazyClient(() => managedClient.acquire(), limits = limits))
 
   // Lazy per-call managed client used as the default for BinaryInstallerService.resolving so
   // callers who do not run `lock` or `--locked` never allocate or leak an HttpClient.
   private[core] val lazyScopedJdk: BinaryMetadataClient = url =>
     useJdk(_.metadata(url))
 
-private[core] final class JdkBinaryMetadataClient(
-    client: HttpClient,
-    hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
-    limits: BinaryDownloadLimits = BinaryDownloadLimits.default
+private[core] final class JdkBinaryMetadataClient private (
+    clientProvider: () => HttpClient,
+    hostGuard: String => Either[String, Unit],
+    limits: BinaryDownloadLimits
 ) extends BinaryMetadataClient:
 
   def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
     RuntimeHttpClient.withSuccessfulStream(
-      client,
+      clientProvider,
       url,
       hostGuard,
       (message, provenance) => BinaryMetadataError(url, message, provenance)
@@ -100,7 +100,7 @@ private[core] final class JdkBinaryMetadataClient(
               ),
             onTimeout = BinaryMetadataError(
               url,
-              s"metadata response body timed out after ${limits.bodyTimeout.toSeconds}s",
+              s"metadata response body timed out after ${RuntimeHttpBody.formatTimeout(limits.bodyTimeout)}",
               Some(result.provenance)
             ),
             onFailure = error =>
@@ -119,3 +119,17 @@ private[core] final class JdkBinaryMetadataClient(
     case Success(Left(message))         => Left(BinaryMetadataError(url, message, Some(provenance)))
     case Success(Right((digest, size))) =>
       Right(BinaryMetadata(Some(size), provenance, Some(digest)))
+
+private[core] object JdkBinaryMetadataClient:
+
+  def apply(
+      client: HttpClient,
+      hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
+      limits: BinaryDownloadLimits = BinaryDownloadLimits.default
+  ): JdkBinaryMetadataClient = new JdkBinaryMetadataClient(() => client, hostGuard, limits)
+
+  def lazyClient(
+      clientProvider: () => HttpClient,
+      hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
+      limits: BinaryDownloadLimits = BinaryDownloadLimits.default
+  ): JdkBinaryMetadataClient = new JdkBinaryMetadataClient(clientProvider, hostGuard, limits)

@@ -32,7 +32,7 @@ object SensitiveValueRedactions:
   def apply(values: Vector[String]): SensitiveValueRedactions =
     new SensitiveValueRedactions(values.filter(_.nonEmpty).distinct.sortBy(value => -value.length))
 
-  /** Extractor matching [[values]] for pattern-matching compatibility. */
+  /** Extractor matching [[SensitiveValueRedactions.values]] for pattern-matching compatibility. */
   def unapply(redactions: SensitiveValueRedactions): Some[Vector[String]] = Some(redactions.values)
 
   /**

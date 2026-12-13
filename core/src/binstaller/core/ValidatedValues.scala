@@ -13,8 +13,13 @@ import scala.util.Try
 /** Validated HTTPS URL used at the network boundary. */
 final case class HttpsUrl private (value: String, uri: URI)
 
+/** Smart constructors for validated [[HttpsUrl]] values. */
 object HttpsUrl:
 
+  /**
+   * Parse and validate an HTTPS URL, rejecting non-HTTPS schemes, empty hosts, userinfo, and
+   * private, local, link-local, multicast, or metadata targets.
+   */
   def fromString(value: String): Either[String, HttpsUrl] = Try(URI.create(value)).toEither
     .left.map(error => s"invalid URL: ${Diagnostics.describe(error)}")
     .flatMap:
@@ -266,8 +271,14 @@ private[core] object NetworkTargetGuard:
 /** A syntactically safe relative path that cannot traverse above its root. */
 final case class RelativeInstallPath private (value: String, path: Path)
 
+/** Smart constructors for validated [[RelativeInstallPath]] values. */
 object RelativeInstallPath:
 
+  /**
+   * Validate and normalize a relative install path, rejecting empty values, control characters,
+   * backslashes, drive prefixes, absolute paths, traversal segments, and (unless
+   * `allowCurrentDirectory` is `true`) paths normalizing to `.`.
+   */
   def fromString(
       value: String,
       allowCurrentDirectory: Boolean = false

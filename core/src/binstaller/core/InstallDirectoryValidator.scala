@@ -1,11 +1,8 @@
 package binstaller.core
 
-import binstaller.config.BinaryDistributionProfile
 import binstaller.config.Diagnostics
-import binstaller.config.PlanEntry
 import binstaller.config.ToolName
 import binstaller.config.ValidationError
-import binstaller.config.VersionSource
 
 import java.nio.file.Path
 import scala.collection.mutable
@@ -18,10 +15,7 @@ private[core] object InstallDirectoryValidator:
   def validate(
       policy: ResolvedPolicy,
       indexedTools: Vector[(ResolvedTool, Int)],
-      bystanders: Vector[(PlanEntry, Int)],
-      baseVars: Map[String, String],
-      profile: BinaryDistributionProfile,
-      unresolvedVersionStandIn: String
+      bystanderRawDirs: Vector[(ToolName, String)]
   ): Vector[ValidationError] =
     val (appsDirResult, normalizedActive) = normalizeActiveTools(policy, indexedTools)
     val containmentAndNesting             = appsDirResult match
@@ -30,8 +24,7 @@ private[core] object InstallDirectoryValidator:
         val containment = normalizedActive.flatMap: entry =>
           containmentErrors(entry, appsDir)
         containment ++ nestedInstallDirectoryErrors(normalizedActive)
-    val bystanderDirs =
-      bystanderInstallDirs(bystanders, baseVars, profile, unresolvedVersionStandIn)
+    val bystanderDirs = normalizeBystanderDirs(bystanderRawDirs)
     containmentAndNesting ++ bystanderOverlapErrors(normalizedActive, bystanderDirs)
 
   private final case class NormalizedActiveTool(
@@ -110,40 +103,12 @@ private[core] object InstallDirectoryValidator:
         s"installDir must not be nested inside tool '$otherName' installDir"
       )
 
-  // Placed from the manifest alone, without a request: a pinned version stands as written, any
-  // other source takes the stand-in. A bystander whose installDir does not come out as a clean path
-  // is left out, because it is not part of this run and must not fail it.
-  private def bystanderInstallDirs(
-      bystanders: Vector[(PlanEntry, Int)],
-      baseVars: Map[String, String],
-      profile: BinaryDistributionProfile,
-      unresolvedVersionStandIn: String
-  ): Vector[(ToolName, Path)] = bystanders.flatMap: (entry, index) =>
-    val path = installDirPath(index)
-    val vars = baseVars +
-      ("version" ->
-        offlineVersion(entry.spec.versionRef, baseVars, profile, unresolvedVersionStandIn)) +
-      ("tool" -> entry.name.value)
-    val installDir = TemplateInterpolator.interpolate(entry.spec.installDir, path, vars)
-    if installDir.errors.nonEmpty then None
-    else normalizedPath(installDir.value, path, "installDir").toOption.map(entry.name -> _)
-
-  private def offlineVersion(
-      versionRef: String,
-      vars: Map[String, String],
-      profile: BinaryDistributionProfile,
-      unresolvedVersionStandIn: String
-  ): String = profile.spec.versions.get(versionRef) match
-    case Some(VersionSource.Pinned(rawValue)) =>
-      val path        = s"spec.versions.$versionRef"
-      val resolved    = TemplateInterpolator.interpolate(rawValue, path, vars)
-      val valueErrors =
-        if resolved.errors.nonEmpty then resolved.errors
-        else PlanTemplates.concreteVersionErrors(resolved.value, path, versionRef)
-      if resolved.errors.isEmpty && valueErrors.isEmpty then resolved.value
-      else unresolvedVersionStandIn
-    case Some(VersionSource.Dynamic(_, _) | VersionSource.Resolver(_, _)) | None =>
-      unresolvedVersionStandIn
+  // A bystander whose installDir does not come out as a clean path is left out, because it is not
+  // part of this run and must not fail it.
+  private def normalizeBystanderDirs(
+      bystanderRawDirs: Vector[(ToolName, String)]
+  ): Vector[(ToolName, Path)] = bystanderRawDirs.flatMap: (name, rawInstallDir) =>
+    normalizedPath(rawInstallDir, "installDir", "installDir").toOption.map(name -> _)
 
   // Only a selected tool can be installed by this run, so only a pair with one in it is reported,
   // and at the selected tool's own path. Both directions destroy an install: the selected tool's

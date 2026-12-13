@@ -1210,3 +1210,87 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(!rawState.contains("secret-sig-123"))
       assert(!rawState.contains("azure-sas-456"))
       assert(rawState.contains("https://objects.example.invalid/bin"))
+
+    test(
+      "stateful apply records interleaved on-disk skips and state-resume skips in manifest order"
+    ):
+      val tempRoot  = tempDirectory("core-stateful-interleaved-skips")
+      val stateFile = "interleaved.state.json"
+      val alphaDir  = tempRoot.resolve("apps/alpha")
+      val betaDir   = tempRoot.resolve("apps/beta")
+      val alphaBin  = alphaDir.resolve("bin/alpha")
+      val betaBin   = betaDir.resolve("bin/beta")
+      Files.createDirectories(alphaBin.getParent)
+      Files.createDirectories(betaBin.getParent)
+      Files.writeString(alphaBin, "alpha-payload")
+      Files.writeString(betaBin, "beta-payload")
+      val alphaSha = digest(sha256("alpha-payload".getBytes(StandardCharsets.UTF_8)))
+      assert(InstalledMetadata.writeToStagingDir(alphaDir, "1.0.0", alphaSha).isRight)
+
+      val alphaTool = directTool(alphaDir).copy(
+        name = binstaller.config.ToolName.trusted("alpha"),
+        download = ResolvedDownload(
+          url = "https://example.invalid/alpha",
+          filename = "alpha",
+          checksum = Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            alphaSha,
+            ResolvedChecksumSource.Configured
+          )),
+          archive = None
+        )
+      )
+      val betaTool = directTool(betaDir).copy(
+        name = binstaller.config.ToolName.trusted("beta"),
+        download = ResolvedDownload("https://example.invalid/beta", "beta", None, None),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val plan = ResolvedPlan(
+        policy = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+          .copy(stateFile = Some(stateFile)),
+        tools = Vector(alphaTool, betaTool)
+      )
+      val profile =
+        binstaller.config.ConfigModule.loadString(twoToolYaml(tempRoot, stateFile)) match
+          case Right(value) => value
+          case Left(error)  => abort(s"unexpected config error: $error")
+      val prepared = PreparedPlan(profile, "interleaved", "fp-interleaved", plan)
+      val store    = ApplyStateStore.nio(tempRoot)
+      // Only beta is recorded in state; alpha is up-to-date on disk. Manifest order is [alpha, beta].
+      assert(store.save(
+        tempRoot.resolve(stateFile),
+        ApplyState(
+          ApplyState.schemaVersion,
+          "interleaved",
+          "fp-interleaved",
+          Vector(ApplyStateTool(
+            betaTool.name,
+            ApplyStateToolStatus.Completed,
+            Some(betaDir.toString),
+            None,
+            Some(UrlProvenance.direct(betaTool.download.url))
+          ))
+        )
+      ).isRight)
+
+      val observer  = RecordingInstallerEventObserver()
+      val installer =
+        DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio)
+      val result = StatefulApplyRunner.run(
+        InstallerOptions(
+          configPath = "unused.yaml",
+          statePath = Some(stateFile),
+          resetState = ResetState.Disabled,
+          verboseOutput = VerboseOutput.Disabled
+        ),
+        prepared,
+        installer,
+        store,
+        InstallerEventContext.start(observer)
+      )
+      val skippedEventNames = observer.events.collect:
+        case InstallerEvent.ToolSkipped(name, _, _, _) => name.value
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(result.skippedTools == 2)
+      assert(skippedEventNames == Vector("alpha", "beta"))
+      assert(result.lines.map(_.takeWhile(_ != ':')) == Vector("skipped alpha", "skipped beta"))

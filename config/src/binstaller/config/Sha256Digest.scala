@@ -21,14 +21,17 @@ final case class Sha256Digest private (value: String):
 /** SHA-256 digest validation and construction. */
 object Sha256Digest:
 
+  /** Fixed length of a hexadecimal-encoded SHA-256 digest. */
+  private[binstaller] val hexLength: Int = 64
+
   /** Parse 64 hexadecimal characters, in either case, into a lowercase digest. */
   def fromString(value: String): Either[String, Sha256Digest] =
-    if value == null || value.length != 64 then Left(invalidMessage)
+    if value == null || value.length != hexLength then Left(invalidMessage)
     else
       var index        = 0
       var hasUppercase = false
       var valid        = true
-      while index < 64 && valid do
+      while index < hexLength && valid do
         val ch = value.charAt(index)
         if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') then ()
         else if ch >= 'A' && ch <= 'F' then hasUppercase = true

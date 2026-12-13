@@ -1069,6 +1069,184 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
           finally artifact.close()
         case Left(error) => abort(s"expected successful download, got $error")
 
+    test(
+      "BinaryInstaller.use and DirectBinaryInstaller.useDefault lazily allocate HttpClient and fail closed after scope exit"
+    ):
+      val tempRoot = tempDirectory("http-lazy-managed")
+      val yaml     = s"""apiVersion: binstaller.io/v1alpha1
+                        |kind: BinaryDistributionProfile
+                        |metadata:
+                        |  name: offline-lazy
+                        |spec:
+                        |  policy:
+                        |    appsDir: "$tempRoot/apps"
+                        |  vars: {}
+                        |  versions:
+                        |    alpha: "1.0.0"
+                        |  plan:
+                        |    - name: alpha
+                        |      kind: binary-tool
+                        |      spec:
+                        |        versionRef: alpha
+                        |        installDir: "$tempRoot/apps/alpha"
+                        |        download:
+                        |          url: https://example.invalid/alpha
+                        |          filename: alpha
+                        |          checksum:
+                        |            algorithm: sha256
+                        |            value: ${"a" * 64}
+                        |        executables:
+                        |          - path: bin/alpha
+                        |""".stripMargin
+      val allocations  = java.util.concurrent.atomic.AtomicInteger(0)
+      val customConfig = BinaryInstallerConfig.default
+        .withResolutionOptions(ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")))
+        .withDownloadLimits(BinaryDownloadLimits(
+          maxBytes = 1024L,
+          bodyTimeout = Duration.ofSeconds(5)
+        ))
+      assert(customConfig.downloadLimits.maxBytes == 1024L)
+      assert(BinaryInstallerConfig.default.downloadLimits == BinaryDownloadLimits.default)
+
+      val planned = BinaryInstaller.useWithHttpClientFactory(
+        customConfig,
+        () =>
+          val _ = allocations.incrementAndGet()
+          StaticHttpClient(FakeHttpResponse[InputStream](
+            "https://example.invalid/unused",
+            200,
+            ByteArrayInputStream(Array.emptyByteArray)
+          ))
+      ): installer =>
+        installer.plan(PlanRequest(ProfileInput.Yaml(yaml)))
+      assert(planned.isRight)
+      assert(allocations.get() == 0)
+
+      // Post-scope use of a retained LazyManagedHttpClient fails closed as a typed Left.
+      val managed = LazyManagedHttpClient(() =>
+        val _ = allocations.incrementAndGet()
+        StaticHttpClient(FakeHttpResponse[InputStream](
+          "https://example.invalid/alpha",
+          200,
+          ByteArrayInputStream("ok".getBytes(StandardCharsets.UTF_8))
+        ))
+      )
+      assert(!managed.isInitialized)
+      managed.close()
+      assert(allocations.get() == 0)
+      val postCloseClient = JdkHttpTextClient.lazyClient(
+        () => managed.acquire(),
+        hostGuard = _ => Right(())
+      )
+      val postCloseResult = postCloseClient.getTextWithProvenance("https://example.invalid/alpha")
+      assert(postCloseResult.left.exists(_.message.contains("HTTP client scope has been closed")))
+      assert(allocations.get() == 0)
+
+      // DirectBinaryInstaller.useWithHttpClientFactory also allocates zero HttpClients when unused.
+      val directResult = DirectBinaryInstaller.useWithHttpClientFactory(
+        SudoCredentialProvider.unavailable,
+        () =>
+          val _ = allocations.incrementAndGet()
+          RuntimeHttpClient.create()
+      ): _ =>
+        "unused"
+      assert(directResult == "unused")
+      assert(allocations.get() == 0)
+
+    test(
+      "RuntimeHttpClient enforces a cumulative redirect deadline across hops instead of resetting per hop"
+    ):
+      val hop1      = "https://example.invalid/hop1"
+      val hop2      = "https://example.invalid/hop2"
+      val hop3      = "https://example.invalid/hop3"
+      val redirect1 = FakeHttpResponse[InputStream](
+        hop1,
+        302,
+        ByteArrayInputStream(Array.emptyByteArray),
+        Map("Location" -> Vector(hop2))
+      )
+      val redirect2 = FakeHttpResponse[InputStream](
+        hop2,
+        302,
+        ByteArrayInputStream(Array.emptyByteArray),
+        Map("Location" -> Vector(hop3))
+      )
+      val finalOk = FakeHttpResponse[InputStream](
+        hop3,
+        200,
+        ByteArrayInputStream("done".getBytes(StandardCharsets.UTF_8))
+      )
+      var nowNanos              = 1_000_000_000L
+      val tickNanos: () => Long = () =>
+        val current = nowNanos
+        // Advance 300ms on each clock query so two hops exceed a 500ms cumulative deadline.
+        nowNanos += Duration.ofMillis(300).toNanos
+        current
+      val result = RuntimeHttpClient.withSuccessfulStream[String, String](
+        () => RoutingHttpClient(redirect1, redirect2, finalOk),
+        hop1,
+        hostGuard = _ => Right(()),
+        error = (message, _) => message,
+        timeout = Duration.ofMillis(500),
+        nanoTime = tickNanos
+      )(_ => Right("ok"))
+      assert(result == Left("HTTP request timed out after 500ms"))
+
+    test(
+      "RuntimeHttpBody keeps onTimeout lazy on happy paths and formats sub-second timeouts accurately"
+    ):
+      var timeoutEvaluations = 0
+      val response           = FakeHttpResponse[InputStream](
+        "https://example.invalid/alpha",
+        200,
+        ByteArrayInputStream("ok".getBytes(StandardCharsets.UTF_8))
+      )
+      val ok = RuntimeHttpBody.readBoundedWithDeadline[String, String](
+        response,
+        maxBytes = 1024L,
+        bodyTimeout = Duration.ofMillis(500),
+        onOversized = n => s"oversized $n",
+        onTimeout = {
+          timeoutEvaluations += 1
+          "timed out"
+        },
+        onFailure = _.getMessage
+      )((in, _) => Right(String(in.readAllBytes(), StandardCharsets.UTF_8)))
+      assert(ok == Right("ok"))
+      assert(timeoutEvaluations == 0)
+
+      assert(RuntimeHttpBody.formatTimeout(Duration.ofSeconds(30)) == "30s")
+      assert(RuntimeHttpBody.formatTimeout(Duration.ofMinutes(30)) == "1800s")
+      assert(RuntimeHttpBody.formatTimeout(Duration.ofMillis(500)) == "500ms")
+      assert(RuntimeHttpBody.formatTimeout(Duration.ofMillis(1500)) == "1500ms")
+      assert(RuntimeHttpBody.formatTimeout(Duration.ofNanos(250)) == "250ns")
+      assert(RuntimeHttpBody.formatTimeout(Duration.ZERO) == "0s")
+
+    test("DownloadArtifactFiles throttles stale sweeps per instance until staleAfter elapses"):
+      val directory = tempDirectory("core-download-throttle")
+      var clock     = Instant.parse("2026-01-01T12:00:00Z")
+
+      def createStale(name: String): Path = Files.setLastModifiedTime(
+        Files.createFile(directory.resolve(name)),
+        FileTime.from(clock.minus(Duration.ofHours(2)))
+      )
+
+      val firstStale = createStale("binstaller-download-stale-1.artifact")
+      val files      = DownloadArtifactFiles(directory, _ => (), () => clock)
+      val _          = files.create()
+      assert(!Files.exists(firstStale))
+
+      // A stale file appearing within the same staleAfter window is NOT swept on immediate create().
+      val secondStale = createStale("binstaller-download-stale-2.artifact")
+      clock = clock.plus(Duration.ofMinutes(10))
+      val _ = files.create()
+      assert(Files.exists(secondStale))
+
+      // Once clock advances >= staleAfter from the first sweep, the next create() sweeps again.
+      clock = Instant.parse("2026-01-01T13:00:00Z")
+      val _ = files.create()
+      assert(!Files.exists(secondStale))
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()

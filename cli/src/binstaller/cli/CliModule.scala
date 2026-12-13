@@ -63,7 +63,12 @@ object CliModule:
       scope: ManagedServiceScope
   ): Int = commandLine(ManagedInstallerService(scope), out, err, outputStyle).execute(args*)
 
-  /** Build the root command with an injectable core service. */
+  /**
+   * Build a single-use root Picocli `CommandLine` wired to an injectable core service.
+   *
+   * The returned `CommandLine` holds mutable per-invocation Picocli command instances and is
+   * intended for one `execute(...)` call; construct a fresh instance for each invocation.
+   */
   def commandLine(
       service: BinaryInstallerService,
       out: PrintWriter,

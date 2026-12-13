@@ -104,17 +104,22 @@ private[core] final class ResolvingBinaryInstallerService(
         .left.map(error => failed(renderError(error), eventContext))
       statePath <- validatedStatePath(options, prepared.plan)
         .left.map(error => failed(renderStateError(error), eventContext))
-      lockedProvenance <- validateLockIfRequested(options, prepared)
+      validatedLock <- validateLockIfRequested(options, prepared)
         .left.map(error => failed(renderLegacyLockValidationError(error), eventContext))
     yield
-      val lockedPrepared = lockedProvenance.fold(prepared)(_.applyTo(prepared))
+      val lockedPrepared = validatedLock.fold(prepared)(_.applyTo(prepared))
       val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
       eventContext.emit(InstallerEvent.PlanReady(
         lockedPrepared.plan.tools.map(_.name),
         safeStatePath,
         _
       ))
-      PreparedEventedRun(lockedPrepared, statePath, safeStatePath, lockedProvenance)
+      PreparedEventedRun(
+        lockedPrepared,
+        statePath,
+        safeStatePath,
+        validatedLock.map(_.provenance)
+      )
 
   private def resolveSelectedPreparedPlan(
       options: InstallerOptions
@@ -221,7 +226,7 @@ private[core] final class ResolvingBinaryInstallerService(
   private def validateLockIfRequested(
       options: InstallerOptions,
       prepared: PreparedPlan
-  ): Either[LegacyLockValidationError, Option[LockedApplyProvenance]] = options.lockedApply match
+  ): Either[LegacyLockValidationError, Option[ValidatedLockApply]] = options.lockedApply match
     case LockedApplyMode.Disabled => Right(None)
     case LockedApplyMode.Enabled  => LegacyPathParser
         .parse(options.lockPath)

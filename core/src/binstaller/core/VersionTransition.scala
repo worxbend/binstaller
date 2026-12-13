@@ -60,7 +60,7 @@ object VersionTransition:
 
   private[core] def readPreviousVersion(
       tool: ResolvedTool,
-      fileSystem: InstallFileSystem,
+      fileSystem: InstalledMetadataPort,
       redactions: SensitiveValueRedactions
   ): Option[String] =
     fileSystem.readInstalledVersion(Path.of(tool.installDir)).map(RenderSafety.display(
@@ -70,7 +70,7 @@ object VersionTransition:
 
   private[core] def skipped(
       tool: ResolvedTool,
-      fileSystem: InstallFileSystem,
+      fileSystem: InstalledMetadataPort,
       redactions: SensitiveValueRedactions
   ): VersionTransition = VersionTransition(
     tool.name,

@@ -868,7 +868,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(InstalledMetadata.read(installDir).isDefined)
 
     test(
-      "SafePaths memoized hasSymlinkSegment never walks above normalizedRoot when resolved == root"
+      "SafePaths memoized hasSymlinkParent never walks above normalizedRoot when resolved == root"
     ):
       val tempRoot = tempDirectory("safe-paths-root-eq")
       val realDir  = Files.createDirectory(tempRoot.resolve("real"))
@@ -876,7 +876,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val root  = Files.createDirectory(linkDir.resolve("install-root")).toAbsolutePath.normalize()
       val cache = scala.collection.mutable.HashSet.empty[Path]
       assert(!SafePaths.hasSymlinkSegment(root, root))
-      assert(!SafePaths.hasSymlinkSegment(root, root, cache))
+      assert(!SafePaths.hasSymlinkParent(root, root, cache))
       assert(cache.isEmpty)
 
     test(
@@ -1254,3 +1254,56 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(resReinstall.skippedTools == 0)
       assert(downloads.downloadCount == 4)
       assert(Files.isDirectory(cacheDir))
+
+    test(
+      "InstalledToolProbe short-circuits dynamic tools, version mismatches, and missing artifacts before reading or hashing checksums"
+    ):
+      val tempRoot   = tempDirectory("probe-short-circuit")
+      val installDir = tempRoot.resolve("apps/alpha")
+
+      var metadataReads  = 0
+      var checksumChecks = 0
+      var versionReads   = 0
+      var installedVer   = Option("1.0.0")
+      var fileExists     = true
+
+      val probeFs = new InstallPathProbe with InstalledMetadataPort:
+        override def isRegularFile(path: Path): Boolean              = fileExists
+        override def isDirectory(path: Path): Boolean                = true
+        override def isSymbolicLink(path: Path): Boolean             = false
+        override def existsNonSymlink(path: Path): Boolean           = fileExists
+        override def symlinkTarget(path: Path): Option[Path]         = None
+        override def readInstalledVersion(dir: Path): Option[String] =
+          versionReads += 1
+          installedVer
+        override def readInstalledMetadata(dir: Path): Option[InstalledMetadata] =
+          metadataReads += 1
+          None
+        override def verifyInstalledChecksums(dir: Path, metadata: InstalledMetadata): Boolean =
+          checksumChecks += 1
+          true
+        override def hasInstalledMetadata(dir: Path): Boolean = true
+
+      // 1) Unchecksummed dynamic latest-URL tool returns false with zero disk I/O.
+      val dynamicTool = directTool(installDir).copy(
+        version = ResolvedVersion.DynamicLatestUrl(None),
+        download = ResolvedDownload("https://example.invalid/alpha", "alpha", None, None)
+      )
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(dynamicTool, probeFs))
+      assert(versionReads == 0 && metadataReads == 0 && checksumChecks == 0)
+
+      // 2) Version mismatch short-circuits on readInstalledVersion without reading checksums.
+      installedVer = Some("0.9.0")
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(directTool(installDir), probeFs))
+      assert(versionReads == 1 && metadataReads == 0 && checksumChecks == 0)
+
+      // 3) Missing executable short-circuits before reading/hashing checksums (pre & post).
+      installedVer = Some("1.0.0")
+      fileExists = false
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(directTool(installDir), probeFs))
+      assert(!InstalledToolProbe.isPostDownloadUpToDate(
+        directTool(installDir),
+        digest("a" * 64),
+        probeFs
+      ))
+      assert(metadataReads == 0 && checksumChecks == 0)

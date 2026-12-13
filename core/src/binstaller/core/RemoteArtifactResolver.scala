@@ -70,6 +70,18 @@ private[core] object PlanTemplates:
         ))
       else Vector.empty
 
+  def resolvePinnedVersion(
+      name: String,
+      rawValue: String,
+      vars: Map[String, String]
+  ): ResolvedValue[String] =
+    val path     = s"spec.versions.$name"
+    val resolved = TemplateInterpolator.interpolate(rawValue, path, vars)
+    val errors   =
+      if resolved.errors.nonEmpty then resolved.errors
+      else concreteVersionErrors(resolved.value, path, name)
+    ResolvedValue(resolved.value, errors)
+
   def concreteVersionErrors(
       value: String,
       path: String,

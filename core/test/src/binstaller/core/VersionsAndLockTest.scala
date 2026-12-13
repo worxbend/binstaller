@@ -1055,3 +1055,96 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         )
       assert(discover("https://example.invalid/sums-a").value.map(_.value) == Some(digest(shaA)))
       assert(discover("https://example.invalid/sums-b").value.map(_.value) == Some(digest(shaB)))
+
+    test(
+      "LockedApplyProvenance.applyTo ignores malformed non-hex digests without bypassing Sha256Digest invariants"
+    ):
+      val tempRoot = tempDirectory("core-lock-provenance-safe")
+      val tool     = directTool(tempRoot.resolve("apps/alpha")).copy(
+        download = ResolvedDownload(
+          url = "https://example.invalid/alpha",
+          filename = "alpha",
+          checksum = None,
+          archive = None
+        )
+      )
+      val profile = binstaller.config.ConfigModule.loadString(twoToolYaml(tempRoot, "s.json")) match
+        case Right(value) => value
+        case Left(error)  => abort(s"unexpected config error: $error")
+      val prepared = PreparedPlan(
+        profile = profile,
+        profileName = profile.metadata.name,
+        manifestFingerprint = ManifestFingerprint.profile(profile),
+        plan = ResolvedPlan(ResolvedPolicy.restricted(tempRoot.toString), Vector(tool))
+      )
+      val malformedLockTool = LockFileTool(
+        name = tool.name,
+        resolvedVersion = Some("1.0.0"),
+        versionProvenance = None,
+        downloadProvenance = UrlProvenance.direct(tool.download.url),
+        sizeBytes = Some(5L),
+        checksum = Some(LockFileChecksum("sha256", "not-a-valid-64-hex-digest")),
+        dynamicSource = false
+      )
+      val provenance = LockedApplyProvenance(
+        tempRoot.resolve("binstaller.lock.json"),
+        Map(tool.name -> malformedLockTool)
+      )
+      val updated = provenance.applyTo(prepared)
+      assert(updated.plan.tools.head.download.checksum.isEmpty)
+
+    test(
+      "LockedApplyValidator validates every selected tool locally before invoking metadataClient"
+    ):
+      val tempRoot = tempDirectory("core-lock-two-stage")
+      val alphaDir = tempRoot.resolve("apps/alpha")
+      val betaDir  = tempRoot.resolve("apps/beta")
+      val alpha    = directTool(alphaDir).copy(
+        name = toolName("alpha"),
+        download = ResolvedDownload("https://example.invalid/alpha", "alpha", None, None)
+      )
+      val beta = directTool(betaDir).copy(
+        name = toolName("beta"),
+        download = ResolvedDownload("https://example.invalid/beta", "beta", None, None),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+      val profile = binstaller.config.ConfigModule.loadString(twoToolYaml(tempRoot, "s.json")) match
+        case Right(value) => value
+        case Left(error)  => abort(s"unexpected config error: $error")
+      val fingerprint = ManifestFingerprint.profile(profile)
+      val prepared    = PreparedPlan(
+        profile = profile,
+        profileName = profile.metadata.name,
+        manifestFingerprint = fingerprint,
+        plan = ResolvedPlan(ResolvedPolicy.restricted(tempRoot.toString), Vector(alpha, beta))
+      )
+      val lockPath = tempRoot.resolve("binstaller.lock.json")
+      val lockFile = LockFile(
+        schemaVersion = LockFile.schemaVersion,
+        profileName = profile.metadata.name,
+        manifestFingerprint = fingerprint,
+        tools = Vector(
+          LockFileTool(
+            name = alpha.name,
+            resolvedVersion = Some("1.0.0"),
+            versionProvenance = None,
+            downloadProvenance = UrlProvenance.direct(alpha.download.url),
+            sizeBytes = Some(10L),
+            checksum = Some(LockFileChecksum("sha256", "a" * 64)),
+            dynamicSource = false
+          )
+          // beta intentionally omitted to trigger a local mismatch on tool 2
+        )
+      )
+      assert(LockFileStore.nio.save(lockPath, lockFile).isRight)
+      var metadataCalls                        = 0
+      val metadataClient: BinaryMetadataClient = url =>
+        metadataCalls += 1
+        Right(BinaryMetadata(Some(10L), UrlProvenance.direct(url), Some(digest("a" * 64))))
+      val result =
+        LockedApplyValidator.validate(prepared, lockPath, LockFileStore.nio, metadataClient)
+      assert(result.left.exists:
+        case LockedApplyError.Incompatible(_, msg) =>
+          msg.contains("missing lock entry for tool 'beta'")
+        case _ => false)
+      assert(metadataCalls == 0)

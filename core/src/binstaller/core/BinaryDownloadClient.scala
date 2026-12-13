@@ -8,10 +8,11 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.http.HttpClient
 import java.net.http.HttpResponse
-import java.time.Duration
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
+import java.time.Duration
+import java.util.concurrent.atomic.AtomicReference
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -117,8 +118,8 @@ object BinaryDownloadClient:
 
   /** Use a JDK binary download client with explicit limits and deterministic `HttpClient` close. */
   def useJdk[A](limits: BinaryDownloadLimits)(use: BinaryDownloadClient => A): A =
-    Using.resource(RuntimeHttpClient.create()): httpClient =>
-      use(JdkBinaryDownloadClient(httpClient, limits))
+    Using.resource(LazyManagedHttpClient()): managedClient =>
+      use(JdkBinaryDownloadClient.lazyClient(() => managedClient.acquire(), limits = limits))
 
 /** Runtime limits applied while reading downloaded artifact bodies. */
 final case class BinaryDownloadLimits(maxBytes: Long, bodyTimeout: Duration)
@@ -150,6 +151,9 @@ object BinaryDownloadLimits:
   private[core] def maxSizeMessage(actualBytes: Long, maxBytes: Long): String =
     s"download size $actualBytes exceeds max allowed $maxBytes bytes"
 
+  private[core] def timeoutMessage(timeout: Duration): String =
+    s"download body timed out after ${RuntimeHttpBody.formatTimeout(timeout)}"
+
   private[core] def invalidLimitsMessage(limits: BinaryDownloadLimits): Option[String] =
     if limits == null then Some("download limits must not be null")
     else if limits.maxBytes < 1L then
@@ -157,11 +161,11 @@ object BinaryDownloadLimits:
     else if limits.bodyTimeout == null then Some("download bodyTimeout must not be null")
     else None
 
-private[core] final class JdkBinaryDownloadClient(
-    client: HttpClient,
-    limits: BinaryDownloadLimits = BinaryDownloadLimits.default,
-    hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
-    val artifactFiles: DownloadArtifactFiles = DownloadArtifactFiles.systemTemp
+private[core] final class JdkBinaryDownloadClient private (
+    clientProvider: () => HttpClient,
+    limits: BinaryDownloadLimits,
+    hostGuard: String => Either[String, Unit],
+    val artifactFiles: DownloadArtifactFiles
 ) extends BinaryDownloadClient:
 
   /** Read a downloaded artifact fully into memory. Test-facing: the install pipeline streams. */
@@ -182,7 +186,7 @@ private[core] final class JdkBinaryDownloadClient(
       url: String,
       progressObserver: BinaryDownloadProgressObserver
   ): Either[BinaryDownloadError, BinaryDownloadArtifact] = RuntimeHttpClient.withSuccessfulStream(
-    client,
+    clientProvider,
     url,
     hostGuard,
     (message, provenance) => BinaryDownloadError(url, message, provenance)
@@ -198,8 +202,8 @@ private[core] final class JdkBinaryDownloadClient(
         RuntimeHttpBody.closeAfterFailure(response.body())
         Left(BinaryDownloadError(provenance.initialUrl, message, Some(provenance)))
       case None =>
-        var temporaryPath: Option[Path] = None
-        var ownershipTransferred        = false
+        val temporaryPath        = new AtomicReference[Option[Path]](None)
+        var ownershipTransferred = false
         try
           val downloaded = RuntimeHttpBody.readBoundedWithDeadline(
             response,
@@ -213,7 +217,7 @@ private[core] final class JdkBinaryDownloadClient(
               ),
             onTimeout = BinaryDownloadError(
               provenance.initialUrl,
-              s"download body timed out after ${limits.bodyTimeout.toSeconds}s",
+              BinaryDownloadLimits.timeoutMessage(limits.bodyTimeout),
               Some(provenance)
             ),
             onFailure = error =>
@@ -224,7 +228,7 @@ private[core] final class JdkBinaryDownloadClient(
               )
           ): (input, totalBytes) =>
             val tempPath = artifactFiles.create()
-            temporaryPath = Some(tempPath)
+            temporaryPath.set(Some(tempPath))
             writeBodyToTemporaryFile(
               tempPath,
               provenance,
@@ -236,32 +240,42 @@ private[core] final class JdkBinaryDownloadClient(
           // have completed cleanly, so a flush/truncation failure never marks the download as
           // completed before failing.
           val result = downloaded.flatMap: (artifact, totalBytes) =>
-            if progressObserver eq BinaryDownloadProgressObserver.none then Right(artifact)
-            else
-              Try(
-                progressObserver.onProgress(
-                  BinaryDownloadProgress.Finished(
-                    artifact.provenance.withoutRedirectQueries.finalUrl,
-                    artifact.sizeBytes,
-                    totalBytes
-                  )
-                )
-              ) match
-                case Success(())    => Right(artifact)
-                case Failure(error) => Left(BinaryDownloadError(
-                    provenance.initialUrl,
-                    Diagnostics.describe(error),
-                    Some(provenance)
-                  ))
+            notifyDownloadFinished(artifact, totalBytes, provenance, progressObserver)
           ownershipTransferred = result.isRight
           result
         finally
           // The deadline joins its reader before returning, so this also owns files from a
           // reader cancelled after its last write, or from a response/output close that failed.
-          if !ownershipTransferred then
-            temporaryPath.foreach: path =>
-              DownloadArtifactFiles.deregisterExitDeletion(path)
-              val _ = Try(Files.deleteIfExists(path))
+          if !ownershipTransferred then cleanupTemporaryArtifact(temporaryPath.get())
+
+  private def notifyDownloadFinished(
+      artifact: BinaryDownloadArtifact,
+      totalBytes: Option[Long],
+      provenance: UrlProvenance,
+      progressObserver: BinaryDownloadProgressObserver
+  ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+    if progressObserver eq BinaryDownloadProgressObserver.none then Right(artifact)
+    else
+      Try(
+        progressObserver.onProgress(
+          BinaryDownloadProgress.Finished(
+            artifact.provenance.withoutRedirectQueries.finalUrl,
+            artifact.sizeBytes,
+            totalBytes
+          )
+        )
+      ) match
+        case Success(())    => Right(artifact)
+        case Failure(error) => Left(BinaryDownloadError(
+            provenance.initialUrl,
+            Diagnostics.describe(error),
+            Some(provenance)
+          ))
+
+  private def cleanupTemporaryArtifact(temporaryPath: Option[Path]): Unit =
+    temporaryPath.foreach: path =>
+      DownloadArtifactFiles.deregisterExitDeletion(path)
+      val _ = Try(Files.deleteIfExists(path))
 
   private def writeBodyToTemporaryFile(
       tempPath: Path,
@@ -278,14 +292,13 @@ private[core] final class JdkBinaryDownloadClient(
     val outputStream = BufferedOutputStream(rawOutput, 64 * 1024)
     var outcome: Option[Either[BinaryDownloadError, BinaryDownloadArtifact]] = None
     try
-      val result = BoundedBinaryBodyReader.write(
+      val result = BoundedBinaryBodyReader.writeUnfinished(
         provenance.withoutRedirectQueries.finalUrl,
         input,
         outputStream,
         totalBytes,
         limits,
-        progressObserver,
-        emitFinished = false
+        progressObserver
       ).map((digest, size) => BinaryDownloadArtifact(tempPath, provenance, digest, size))
         .left.map(_.copy(url = provenance.initialUrl, provenance = Some(provenance)))
       outcome = Some(result)
@@ -295,11 +308,30 @@ private[core] final class JdkBinaryDownloadClient(
         case Some(Right(_)) => outputStream.close()
         case _              => val _ = Try(outputStream.close())
 
+private[core] object JdkBinaryDownloadClient:
+
+  def apply(
+      client: HttpClient,
+      limits: BinaryDownloadLimits = BinaryDownloadLimits.default,
+      hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
+      artifactFiles: DownloadArtifactFiles = DownloadArtifactFiles.systemTemp
+  ): JdkBinaryDownloadClient =
+    new JdkBinaryDownloadClient(() => client, limits, hostGuard, artifactFiles)
+
+  def lazyClient(
+      clientProvider: () => HttpClient,
+      limits: BinaryDownloadLimits = BinaryDownloadLimits.default,
+      hostGuard: String => Either[String, Unit] = NetworkTargetGuard.validateResolved(_),
+      artifactFiles: DownloadArtifactFiles = DownloadArtifactFiles.systemTemp
+  ): JdkBinaryDownloadClient =
+    new JdkBinaryDownloadClient(clientProvider, limits, hostGuard, artifactFiles)
+
 private[core] object BoundedBinaryBodyReader:
 
   private[core] val progressCoalesceMinBytes: Long = 256L * 1024L
   private[core] val progressCoalesceMinNanos: Long = Duration.ofMillis(50).toNanos
 
+  /** Stream, hash, and emit `Finished` progress once the full body has been written. */
   def write(
       url: String,
       input: InputStream,
@@ -307,71 +339,107 @@ private[core] object BoundedBinaryBodyReader:
       totalBytes: Option[Long],
       limits: BinaryDownloadLimits,
       progressObserver: BinaryDownloadProgressObserver,
-      nowNanos: () => Long = () => System.nanoTime(),
-      emitFinished: Boolean = true
+      nowNanos: () => Long = () => System.nanoTime()
   ): Either[BinaryDownloadError, (Sha256Digest, Long)] =
-    BinaryDownloadLimits.invalidLimitsMessage(limits) match
-      case Some(message) => Left(BinaryDownloadError(url, message))
-      case None          =>
-        if limits.bodyTimeout.isZero || limits.bodyTimeout.isNegative then
+    writeUnfinished(url, input, output, totalBytes, limits, progressObserver, nowNanos).flatMap:
+      case result @ (_, total) =>
+        if progressObserver eq BinaryDownloadProgressObserver.none then Right(result)
+        else
+          Try(
+            progressObserver.onProgress(BinaryDownloadProgress.Finished(url, total, totalBytes))
+          ) match
+            case Success(())    => Right(result)
+            case Failure(error) => Left(BinaryDownloadError(url, Diagnostics.describe(error)))
+
+  /**
+   * Stream and hash the body while emitting `Started`/`Advanced` progress, leaving `Finished` to
+   * callers that close and flush the underlying streams first.
+   */
+  def writeUnfinished(
+      url: String,
+      input: InputStream,
+      output: OutputStream,
+      totalBytes: Option[Long],
+      limits: BinaryDownloadLimits,
+      progressObserver: BinaryDownloadProgressObserver,
+      nowNanos: () => Long = () => System.nanoTime()
+  ): Either[BinaryDownloadError, (Sha256Digest, Long)] =
+    validateWritePreconditions(url, totalBytes, limits).flatMap: _ =>
+      Try(streamAndDigest(url, input, output, totalBytes, limits, progressObserver, nowNanos)) match
+        case Success(result) => result
+        case Failure(error)  => Left(BinaryDownloadError(url, Diagnostics.describe(error)))
+
+  private def validateWritePreconditions(
+      url: String,
+      totalBytes: Option[Long],
+      limits: BinaryDownloadLimits
+  ): Either[BinaryDownloadError, Unit] = BinaryDownloadLimits.invalidLimitsMessage(limits) match
+    case Some(message) => Left(BinaryDownloadError(url, message))
+    case None if limits.bodyTimeout.isZero || limits.bodyTimeout.isNegative =>
+      Left(BinaryDownloadError(url, BinaryDownloadLimits.timeoutMessage(limits.bodyTimeout)))
+    case None => totalBytes match
+        case Some(length) if length > limits.maxBytes =>
           Left(BinaryDownloadError(
             url,
-            s"download body timed out after ${limits.bodyTimeout.toSeconds}s"
+            BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes)
+          ))
+        case _ => Right(())
+
+  private def streamAndDigest(
+      url: String,
+      input: InputStream,
+      output: OutputStream,
+      totalBytes: Option[Long],
+      limits: BinaryDownloadLimits,
+      progressObserver: BinaryDownloadProgressObserver,
+      nowNanos: () => Long
+  ): Either[BinaryDownloadError, (Sha256Digest, Long)] =
+    val startNanos        = nowNanos()
+    val timeoutNanos      = RuntimeHttpBody.clampPositiveNanos(limits.bodyTimeout)
+    val digest            = Sha256.newMessageDigest()
+    val buffer            = Sha256.newBuffer()
+    val reportProgress    = progressObserver ne BinaryDownloadProgressObserver.none
+    var total             = 0L
+    var emittedAdvanced   = false
+    var lastProgressBytes = 0L
+    var lastProgressNanos = startNanos
+    var failure           = Option.empty[BinaryDownloadError]
+    if reportProgress then
+      progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
+    var count = input.read(buffer)
+    while count != -1 && failure.isEmpty do
+      val now = nowNanos()
+      if isPastDeadline(now, startNanos, timeoutNanos) then
+        failure =
+          Some(BinaryDownloadError(url, BinaryDownloadLimits.timeoutMessage(limits.bodyTimeout)))
+      else
+        total += count
+        if total > limits.maxBytes then
+          failure = Some(BinaryDownloadError(
+            url,
+            BinaryDownloadLimits.maxSizeMessage(total, limits.maxBytes)
           ))
         else
-          totalBytes match
-            case Some(length) if length > limits.maxBytes =>
-              Left(BinaryDownloadError(
-                url,
-                BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes)
-              ))
-            case _ => (Try:
-                val startNanos        = nowNanos()
-                val timeoutNanos      = RuntimeHttpBody.clampPositiveNanos(limits.bodyTimeout)
-                val digest            = Sha256.newMessageDigest()
-                val buffer            = Sha256.newBuffer()
-                val reportProgress    = progressObserver ne BinaryDownloadProgressObserver.none
-                var total             = 0L
-                var emittedAdvanced   = false
-                var lastProgressBytes = 0L
-                var lastProgressNanos = startNanos
-                if reportProgress then
-                  progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
-                var count = input.read(buffer)
-                while count != -1 do
-                  val now = nowNanos()
-                  rejectAfterDeadline(now, startNanos, timeoutNanos, limits.bodyTimeout)
-                  total += count
-                  if total > limits.maxBytes then
-                    throw IllegalArgumentException(
-                      BinaryDownloadLimits.maxSizeMessage(total, limits.maxBytes)
-                    )
-                  output.write(buffer, 0, count)
-                  digest.update(buffer, 0, count)
-                  if reportProgress && shouldEmitProgress(
-                      emittedAdvanced,
-                      total,
-                      lastProgressBytes,
-                      now,
-                      lastProgressNanos
-                    )
-                  then
-                    emittedAdvanced = true
-                    lastProgressBytes = total
-                    lastProgressNanos = now
-                    progressObserver.onProgress(
-                      BinaryDownloadProgress.Advanced(url, total, totalBytes)
-                    )
-                  count = input.read(buffer)
-                rejectAfterDeadline(nowNanos(), startNanos, timeoutNanos, limits.bodyTimeout)
-                if reportProgress && emitFinished then
-                  progressObserver.onProgress(
-                    BinaryDownloadProgress.Finished(url, total, totalBytes)
-                  )
-                Sha256Digest.trusted(Sha256.hex(digest.digest())) -> total
-              ) match
-                case Success(result) => Right(result)
-                case Failure(error)  => Left(BinaryDownloadError(url, Diagnostics.describe(error)))
+          output.write(buffer, 0, count)
+          digest.update(buffer, 0, count)
+          if reportProgress && shouldEmitProgress(
+              emittedAdvanced,
+              total,
+              lastProgressBytes,
+              now,
+              lastProgressNanos
+            )
+          then
+            emittedAdvanced = true
+            lastProgressBytes = total
+            lastProgressNanos = now
+            progressObserver.onProgress(BinaryDownloadProgress.Advanced(url, total, totalBytes))
+          count = input.read(buffer)
+    failure match
+      case Some(error)                                                  => Left(error)
+      case None if isPastDeadline(nowNanos(), startNanos, timeoutNanos) =>
+        Left(BinaryDownloadError(url, BinaryDownloadLimits.timeoutMessage(limits.bodyTimeout)))
+      case None => Right(Sha256Digest.trusted(Sha256.hex(digest.digest())) -> total)
 
   private def shouldEmitProgress(
       emittedAdvanced: Boolean,
@@ -383,13 +451,7 @@ private[core] object BoundedBinaryBodyReader:
     (totalBytes - lastProgressBytes >= progressCoalesceMinBytes) ||
     (nowNanos - lastProgressNanos >= progressCoalesceMinNanos)
 
-  private def rejectAfterDeadline(
-      now: Long,
-      start: Long,
-      timeoutNanos: Long,
-      timeout: Duration
-  ): Unit =
-    // Elapsed subtraction is wrap-safe across System.nanoTime() rollover and cannot overflow when
-    // timeoutNanos is Long.MaxValue.
-    if now - start > timeoutNanos then
-      throw IllegalArgumentException(s"download body timed out after ${timeout.toSeconds}s")
+  // Elapsed subtraction is wrap-safe across System.nanoTime() rollover and cannot overflow when
+  // timeoutNanos is Long.MaxValue.
+  private def isPastDeadline(now: Long, start: Long, timeoutNanos: Long): Boolean = now - start >
+    timeoutNanos

@@ -119,17 +119,9 @@ private[core] final class ResolutionBuilder(
     )
     // Errors must name the manifest position, and a host-excluded or deselected entry shifts the
     // position in `tools`. `sequence` keeps one tool per entry, so the zip stays aligned.
-    val indexedTools = tools.zip(activeEntries.map(_._2))
-    acc.recordErrors(
-      InstallDirectoryValidator.validate(
-        policy,
-        indexedTools,
-        bystanders,
-        baseVars,
-        profile,
-        unresolvedVersionStandIn
-      )
-    )
+    val indexedTools     = tools.zip(activeEntries.map(_._2))
+    val bystanderRawDirs = resolveBystanderInstallDirs(bystanders, baseVars)
+    acc.recordErrors(InstallDirectoryValidator.validate(policy, indexedTools, bystanderRawDirs))
     acc.recordErrors(
       StrictPolicyValidator.validate(profile, policy, indexedTools, activeVersionRefs)
     )
@@ -177,18 +169,35 @@ private[core] final class ResolutionBuilder(
     .map:
       case (name, source) => name -> resolveVersionSource(name, source, vars)
 
+  // Placed from the manifest alone, without a request: a pinned version stands as written, any
+  // other source takes the stand-in. A bystander whose installDir cannot be interpolated cleanly is
+  // left out, because it is not part of this run and must not fail it.
+  private def resolveBystanderInstallDirs(
+      bystanders: Vector[(PlanEntry, Int)],
+      baseVars: Map[String, String]
+  ): Vector[(binstaller.config.ToolName, String)] = bystanders.flatMap: (entry, index) =>
+    val path    = s"spec.plan[$index].spec.installDir"
+    val version = offlineBystanderVersion(entry.spec.versionRef, baseVars)
+    val vars    = baseVars + ("version" -> version) + ("tool" -> entry.name.value)
+    val result  = TemplateInterpolator.interpolate(entry.spec.installDir, path, vars)
+    if result.errors.isEmpty then Some(entry.name -> result.value) else None
+
+  private def offlineBystanderVersion(versionRef: String, vars: Map[String, String]): String =
+    profile.spec.versions.get(versionRef) match
+      case Some(VersionSource.Pinned(rawValue)) =>
+        val resolved = PlanTemplates.resolvePinnedVersion(versionRef, rawValue, vars)
+        if resolved.errors.isEmpty then resolved.value else unresolvedVersionStandIn
+      case Some(VersionSource.Dynamic(_, _) | VersionSource.Resolver(_, _)) | None =>
+        unresolvedVersionStandIn
+
   private def resolveVersionSource(
       name: String,
       source: VersionSource,
       vars: Map[String, String]
   ): ResolvedValue[ResolvedVersion] = source match
     case VersionSource.Pinned(value) =>
-      val path     = s"spec.versions.$name"
-      val resolved = TemplateInterpolator.interpolate(value, path, vars)
-      val errors   =
-        if resolved.errors.nonEmpty then resolved.errors
-        else PlanTemplates.concreteVersionErrors(resolved.value, path, name)
-      ResolvedValue(ResolvedVersion.Concrete(resolved.value, None), errors)
+      val resolved = PlanTemplates.resolvePinnedVersion(name, value, vars)
+      ResolvedValue(ResolvedVersion.Concrete(resolved.value, None), resolved.errors)
     case VersionSource.Dynamic(DynamicVersionKind.LatestUrl, note) =>
       ResolvedValue.valid(ResolvedVersion.DynamicLatestUrl(note))
     case VersionSource.Resolver(VersionResolverKind.HttpText, url) =>

@@ -11,6 +11,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.TimeUnit
+import ox.CancellableFork
+import ox.OxUnsupervised
 import ox.forkCancellable
 import ox.unsupervised
 import scala.jdk.CollectionConverters.*
@@ -177,12 +179,11 @@ private[core] object CommandFailureDetails:
     else
       val rendered = env.toVector
         .sortBy((name, _) => name)
-        .map((name, value) => s"${RenderSafety.terminalLine(name)}=${renderEnvValue(name, value)}")
+        .map((name, value) =>
+          s"${RenderSafety.terminalLine(name)}=${RenderSafety.envValue(name, value)}"
+        )
         .mkString(", ")
       Vector(s"  env: $rendered")
-
-  private def renderEnvValue(name: String, value: String): String =
-    RenderSafety.envValue(name, value)
 
   private def renderOutputTail(label: String, text: String): Vector[String] =
     val maxRenderedLines = 40
@@ -233,24 +234,56 @@ private[core] final class ProcessCommandExecutor(
   private val capturedOutputLimitBytes = 64 * 1024
   private val reapTimeoutMillis        = 200L
 
+  private final case class ProcessPipes(
+      stdin: CancellableFork[Unit],
+      stdout: CancellableFork[String],
+      stderr: CancellableFork[String]
+  ):
+
+    def cancelAll(): Unit =
+      stdin.cancelNow()
+      stdout.cancelNow()
+      stderr.cancelNow()
+
   def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
     if timeout == null then
       Left(CommandExecutionError(spec, spec.input.redact("command timeout must not be null"), None))
     else if timeout.isZero || timeout.isNegative then
-      Left(CommandExecutionError(
-        spec,
-        spec.input.redact(s"command timed out after ${timeout.toSeconds}s"),
-        None
-      ))
+      Left(CommandExecutionError(spec, spec.input.redact(timeoutMessage), None))
     else
       Try(runWithPositiveTimeout(spec)) match
         case Success(result) => result
         case Failure(error)  =>
           Left(CommandExecutionError(spec, spec.input.redact(Diagnostics.describe(error)), None))
 
+  private def timeoutMessage: String =
+    s"command timed out after ${RuntimeHttpBody.formatTimeout(timeout)}"
+
   private def runWithPositiveTimeout(spec: CommandSpec): Either[CommandExecutionError, Unit] =
-    val startNanos    = System.nanoTime()
-    val timeoutNanos  = RuntimeHttpBody.clampPositiveNanos(timeout)
+    val startNanos   = System.nanoTime()
+    val timeoutNanos = RuntimeHttpBody.clampPositiveNanos(timeout)
+    val process      = startProcess(spec)
+    try
+      unsupervised:
+        try
+          val pipes = startPipes(spec, process)
+          val abort = () =>
+            destroyProcessTree(process)
+            closeStreamsQuietly(process)
+            pipes.cancelAll()
+          val outcome = waitForExit(process, timeoutNanos, abort)
+          val output = collectOutput(spec, process, outcome, startNanos, timeoutNanos, pipes, abort)
+          outcomeToResult(spec, outcome, output)
+        finally
+          // Always kill the process tree and close its pipes BEFORE `unsupervised` exits and joins
+          // stdout/stderr forks, preventing deadlock on non-interruptible UNIX pipe reads.
+          destroyProcessTree(process)
+          closeStreamsQuietly(process)
+    finally
+      destroyProcessTree(process)
+      closeStreamsQuietly(process)
+
+  private def startProcess(spec: CommandSpec): Process =
     val effectiveArgv = spec.argv match
       case "sudo" +: rest => resolveSudoExecutable() +: rest
       case other          => other
@@ -262,96 +295,91 @@ private[core] final class ProcessCommandExecutor(
     env.clear()
     spec.env.foreach:
       case (name, value) => val _ = env.put(name, value)
-    val process = builder.start()
+    builder.start()
+
+  private def startPipes(spec: CommandSpec, process: Process)(using OxUnsupervised): ProcessPipes =
+    val stdin = forkCancellable:
+      try Using.resource(process.getOutputStream)(spec.input.writeTo)
+      catch
+        // An early-exiting child (e.g., cached sudo or immediate CLI error) may close stdin
+        // before we finish writing; absorb IOException so stdout/stderr and the real exit
+        // status are still collected instead of failing with "Broken pipe".
+        case _: java.io.IOException => ()
+    val stdout = forkCancellable(readBounded(process.getInputStream))
+    val stderr = forkCancellable(readBounded(process.getErrorStream))
+    ProcessPipes(stdin, stdout, stderr)
+
+  private def waitForExit(
+      process: Process,
+      timeoutNanos: Long,
+      abort: () => Unit
+  ): Option[Int] =
     try
-      unsupervised:
-        try
-          val stdin = forkCancellable:
-            try Using.resource(process.getOutputStream)(spec.input.writeTo)
-            catch
-              // An early-exiting child (e.g., cached sudo or immediate CLI error) may close stdin
-              // before we finish writing; absorb IOException so stdout/stderr and the real exit
-              // status are still collected instead of failing with "Broken pipe".
-              case _: java.io.IOException => ()
-          val stdout = forkCancellable(readBounded(process.getInputStream))
-          val stderr = forkCancellable(readBounded(process.getErrorStream))
-
-          def abortPipesAndForks(): Unit =
-            destroyProcessTree(process)
-            closeStreamsQuietly(process)
-            stdin.cancelNow()
-            stdout.cancelNow()
-            stderr.cancelNow()
-
-          val outcome =
-            try
-              if process.waitFor(timeoutNanos, TimeUnit.NANOSECONDS) then Some(process.exitValue())
-              else None
-            catch
-              case interrupted: InterruptedException =>
-                abortPipesAndForks()
-                throw interrupted
-            finally
-              destroyProcessTree(process)
-              val _ = Try(process.getOutputStream.close())
-
-          val output =
-            if outcome.isEmpty then
-              // Timed out: close stdout/stderr BEFORE joining so a surviving/fork-racing descendant
-              // holding the pipes open cannot deadlock readBounded().
-              closeStreamsQuietly(process)
-              try
-                val _ = stdin.join()
-                spec.input.redact(CommandOutput(stdout.join(), stderr.join()))
-              catch
-                case interrupted: InterruptedException =>
-                  abortPipesAndForks()
-                  throw interrupted
-            else
-              // Normal exit: drain remaining buffered output up to the remaining timeout budget; if
-              // a reparented grandchild keeps stdout/stderr open past the deadline, close the pipes
-              // so readBounded() unblocks with what was captured so far.
-              val remainingNanos = (timeoutNanos - (System.nanoTime() - startNanos)).max(0L)
-              val drainWatcher   = forkCancellable:
-                try
-                  if remainingNanos > 0L then Thread.sleep(Duration.ofNanos(remainingNanos))
-                  closeStreamsQuietly(process)
-                catch case _: InterruptedException => ()
-              try
-                val _ = stdin.join()
-                spec.input.redact(CommandOutput(stdout.join(), stderr.join()))
-              catch
-                case interrupted: InterruptedException =>
-                  abortPipesAndForks()
-                  throw interrupted
-              finally drainWatcher.cancelNow()
-
-          outcome match
-            case Some(0)    => Right(())
-            case Some(exit) => Left(
-                CommandExecutionError(
-                  spec,
-                  spec.input.redact(s"command exited with status $exit"),
-                  Some(exit),
-                  output
-                )
-              )
-            case None => Left(
-                CommandExecutionError(
-                  spec,
-                  spec.input.redact(s"command timed out after ${timeout.toSeconds}s"),
-                  None,
-                  output
-                )
-              )
-        finally
-          // Always kill the process tree and close its pipes BEFORE `unsupervised` exits and joins
-          // stdout/stderr forks, preventing deadlock on non-interruptible UNIX pipe reads.
-          destroyProcessTree(process)
-          closeStreamsQuietly(process)
+      if process.waitFor(timeoutNanos, TimeUnit.NANOSECONDS) then Some(process.exitValue())
+      else None
+    catch
+      case interrupted: InterruptedException =>
+        abort()
+        throw interrupted
     finally
       destroyProcessTree(process)
+      val _ = Try(process.getOutputStream.close())
+
+  private def collectOutput(
+      spec: CommandSpec,
+      process: Process,
+      outcome: Option[Int],
+      startNanos: Long,
+      timeoutNanos: Long,
+      pipes: ProcessPipes,
+      abort: () => Unit
+  )(using OxUnsupervised): CommandOutput =
+    if outcome.isEmpty then
+      // Timed out: close stdout/stderr BEFORE joining so a surviving/fork-racing descendant
+      // holding the pipes open cannot deadlock readBounded().
       closeStreamsQuietly(process)
+      joinRedactedOutput(spec, pipes, abort)
+    else
+      // Normal exit: drain remaining buffered output up to the remaining timeout budget; if
+      // a reparented grandchild keeps stdout/stderr open past the deadline, close the pipes
+      // so readBounded() unblocks with what was captured so far.
+      val remainingNanos = (timeoutNanos - (System.nanoTime() - startNanos)).max(0L)
+      val drainWatcher   = forkCancellable:
+        try
+          if remainingNanos > 0L then Thread.sleep(Duration.ofNanos(remainingNanos))
+          closeStreamsQuietly(process)
+        catch case _: InterruptedException => ()
+      try joinRedactedOutput(spec, pipes, abort)
+      finally drainWatcher.cancelNow()
+
+  private def joinRedactedOutput(
+      spec: CommandSpec,
+      pipes: ProcessPipes,
+      abort: () => Unit
+  ): CommandOutput =
+    try
+      val _ = pipes.stdin.join()
+      spec.input.redact(CommandOutput(pipes.stdout.join(), pipes.stderr.join()))
+    catch
+      case interrupted: InterruptedException =>
+        abort()
+        throw interrupted
+
+  private def outcomeToResult(
+      spec: CommandSpec,
+      outcome: Option[Int],
+      output: CommandOutput
+  ): Either[CommandExecutionError, Unit] = outcome match
+    case Some(0)    => Right(())
+    case Some(exit) => Left(
+        CommandExecutionError(
+          spec,
+          spec.input.redact(s"command exited with status $exit"),
+          Some(exit),
+          output
+        )
+      )
+    case None => Left(CommandExecutionError(spec, spec.input.redact(timeoutMessage), None, output))
 
   private def destroyProcessTree(process: Process): Unit =
     val handle      = process.toHandle

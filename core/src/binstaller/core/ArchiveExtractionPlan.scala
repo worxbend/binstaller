@@ -26,7 +26,7 @@ private[core] object ArchivePathSyntax:
     else
       PathSyntaxRules.validate(value).left.map(archivePathViolation(_, value)).flatMap: _ =>
         if value.startsWith("/") then Left(s"archive path is absolute: $value")
-        else if isAlreadyNormalized(value) then Right(value)
+        else if PathSyntaxRules.isNormalizedRelativePosix(value) then Right(value)
         else
           val normalized = value.split('/').toVector
             .filterNot(segment => segment.isEmpty || segment == ".")
@@ -37,24 +37,6 @@ private[core] object ArchivePathSyntax:
     val clean = if relative.isEmpty then "." else relative
     validateRelativeTarget(clean).flatMap: _ =>
       SafePaths.resolveInside(root, clean, allowCurrentDirectory = true)
-
-  /**
-   * Whether `value` is already a canonical relative POSIX path (no leading/trailing slash, no empty
-   * `//` segments, and no `.` segments).
-   */
-  private[core] def isAlreadyNormalized(value: String): Boolean =
-    val len = value.length
-    if len == 0 || value.charAt(0) == '/' || value.charAt(len - 1) == '/' then false
-    else
-      var start = 0
-      var clean = true
-      while start < len && clean do
-        var end = value.indexOf('/', start)
-        if end < 0 then end = len
-        val segLen = end - start
-        if segLen == 0 || (segLen == 1 && value.charAt(start) == '.') then clean = false
-        start = end + 1
-      clean
 
   private def validateRelativeTarget(value: String): Either[String, Unit] =
     if value == "." then Right(())
@@ -164,27 +146,28 @@ private[core] final class ExtractionRun(
         val _ = matchedFiles.add(name)
         Vector(entry.target)
       case None => Vector.empty
-    val directoryTargets = plan.directoryPrefixes.flatMap: prefix =>
-      if name.startsWith(prefix.prefix) then
-        val _        = matchedDirectories.add(prefix.prefix)
-        val relative = name.stripPrefix(prefix.prefix)
-        // `name` has already passed ArchivePathSyntax.normalize (POSIX relative, no traversal or
-        // control chars) and `prefix.targetRoot` passed resolveInside(stagingDir, mapping.to).
-        val target =
-          if relative.isEmpty || relative == "." then prefix.targetRoot
-          else
-            val resolved = prefix.targetRoot.resolve(relative).normalize()
-            if resolved.startsWith(prefix.targetRoot) &&
-              resolved.startsWith(normalizedStagingDir)
-            then resolved
-            else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
-        Vector(target)
-      else Vector.empty
-    val targets = fileTarget ++ directoryTargets
+    val directoryTargets = plan.directoryPrefixes.flatMap(resolveDirectoryTarget(name, _))
+    val targets          = fileTarget ++ directoryTargets
     targets.foreach: target =>
       if !usedTargets.add(target) then
         throw IllegalArgumentException(s"multiple archive members map to $target")
     targets
+
+  private def resolveDirectoryTarget(name: String, prefix: ArchiveDirPrefix): Option[Path] =
+    if !name.startsWith(prefix.prefix) then None
+    else
+      val _        = matchedDirectories.add(prefix.prefix)
+      val relative = name.stripPrefix(prefix.prefix)
+      // `name` has already passed ArchivePathSyntax.normalize (POSIX relative, no traversal or
+      // control chars) and `prefix.targetRoot` passed resolveInside(stagingDir, mapping.to).
+      val target =
+        if relative.isEmpty || relative == "." then prefix.targetRoot
+        else
+          val resolved = prefix.targetRoot.resolve(relative).normalize()
+          if resolved.startsWith(prefix.targetRoot) && resolved.startsWith(normalizedStagingDir)
+          then resolved
+          else throw IllegalArgumentException(s"archive path escapes staging directory: $name")
+      Some(target)
 
   def finish(): Unit =
     plan.files.foreach: (source, entry) =>
@@ -202,35 +185,34 @@ private[core] final class ExtractedByteBudget private (val limits: ArchiveExtrac
   def extract(bytes: Long): Unit =
     inflate(bytes)
     extracted = plus(extracted, bytes)
-    validateExtractedSize(extracted, limits.maxExtractedBytes).left.foreach: message =>
-      throw IllegalArgumentException(message)
+    requireExtractedWithinLimit(extracted)
 
   /** Charge bytes written by a disk-to-disk copy without charging inflation a second time. */
   def writeCopy(bytes: Long): Unit =
     extracted = plus(extracted, bytes)
-    validateExtractedSize(extracted, limits.maxExtractedBytes).left.foreach: message =>
-      throw IllegalArgumentException(message)
+    requireExtractedWithinLimit(extracted)
 
   /** Charge bytes that are inflated but not written (a skipped, drained, or metadata member). */
   def inflate(bytes: Long): Unit =
     inflated = plus(inflated, bytes)
-    validateInflatedSize(inflated, limits.maxInflatedBytes).left.foreach: message =>
-      throw IllegalArgumentException(message)
+    requireInflatedWithinLimit(inflated)
 
-  def checkDeclaredInflated(bytes: Long): Unit =
-    validateInflatedSize(bytes, limits.maxInflatedBytes).left.foreach: message =>
-      throw IllegalArgumentException(message)
+  def checkDeclaredInflated(bytes: Long): Unit = requireInflatedWithinLimit(bytes)
 
   private def plus(current: Long, bytes: Long): Long =
     if bytes < 0L || current > Long.MaxValue - bytes then -1L else current + bytes
 
-  private def validateExtractedSize(bytes: Long, limit: Long): Either[String, Unit] =
-    if bytes >= 0 && bytes <= limit then Right(())
-    else Left(s"archive exceeds extracted byte limit of $limit bytes")
+  private def requireExtractedWithinLimit(bytes: Long): Unit =
+    if bytes < 0L || bytes > limits.maxExtractedBytes then
+      throw IllegalArgumentException(
+        s"archive exceeds extracted byte limit of ${limits.maxExtractedBytes} bytes"
+      )
 
-  private def validateInflatedSize(bytes: Long, limit: Long): Either[String, Unit] =
-    if bytes >= 0 && bytes <= limit then Right(())
-    else Left(s"archive exceeds inflated byte limit of $limit bytes")
+  private def requireInflatedWithinLimit(bytes: Long): Unit =
+    if bytes < 0L || bytes > limits.maxInflatedBytes then
+      throw IllegalArgumentException(
+        s"archive exceeds inflated byte limit of ${limits.maxInflatedBytes} bytes"
+      )
 
 private[core] object ExtractedByteBudget:
 

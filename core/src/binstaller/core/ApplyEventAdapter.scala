@@ -15,7 +15,7 @@ private[core] object ApplyEventAdapter:
   def recordSkippedTool(
       tool: ResolvedTool,
       rawReason: String,
-      fileSystem: InstallFileSystem,
+      fileSystem: InstalledMetadataPort,
       redactions: SensitiveValueRedactions,
       stateFilePath: Option[String],
       eventContext: InstallerEventContext

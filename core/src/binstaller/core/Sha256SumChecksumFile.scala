@@ -71,10 +71,11 @@ private[core] object Sha256SumChecksumFile:
       val body    = if escaped then line.substring(1) else line
       // A line whose first token is not a valid 64-hex digest followed by whitespace is skipped --
       // checksum files routinely carry headers and comments.
-      if body.length < 65 || !isRegexWhitespace(body.charAt(64)) then None
+      val hexLen = Sha256Digest.hexLength
+      if body.length <= hexLen || !isRegexWhitespace(body.charAt(hexLen)) then None
       else
-        Sha256Digest.fromString(body.substring(0, 64)).toOption.flatMap: digest =>
-          var pathStart = 64
+        Sha256Digest.fromString(body.substring(0, hexLen)).toOption.flatMap: digest =>
+          var pathStart = hexLen
           while pathStart < body.length && isRegexWhitespace(body.charAt(pathStart)) do
             pathStart += 1
           val rawPath = body.substring(pathStart)
