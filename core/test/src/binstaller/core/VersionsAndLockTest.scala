@@ -960,6 +960,38 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(VersionOrdering.compare("1.0.0-01", "1.0.0-1") == VersionOrder.Equal)
 
     test(
+      "VersionOrdering zero-regex parser handles v/V prefixes, build metadata, and malformed inputs"
+    ):
+      assert(VersionOrdering.compare("V1.2.3+build-1", "v1.2.3+build.2") == VersionOrder.Equal)
+      assert(VersionOrdering.compare("1.2.3+build-1", "1.2.3-rc.1+build.1") == VersionOrder.Greater)
+      assert(VersionOrdering.compare("1.2", "1.2.0") == VersionOrder.Equal)
+      assert(VersionOrdering.compare("1.2.3-alpha-1.beta-2+001", "1.2.3-alpha-1.beta-2") ==
+        VersionOrder.Equal)
+
+      val malformed = Vector(
+        null,
+        "",
+        "v",
+        "V",
+        "vv1.0.0",
+        "1.",
+        ".1",
+        "1..2",
+        "1.0.0-",
+        "1.0.0+",
+        "1.0.0+a..b",
+        "1.0.0+.a",
+        "1.0.0+a.",
+        "1.0.0+a+b",
+        "1.0.0+bad!",
+        "1.0.0-bad!",
+        "1.0.0\n"
+      )
+      malformed.foreach: bad =>
+        assert(VersionOrdering.compare(bad, "1.0.0") == VersionOrder.Unknown)
+        assert(VersionOrdering.compare("1.0.0", bad) == VersionOrder.Unknown)
+
+    test(
       "Sha256SumChecksumFile deduplicates identical basename lines, skips blank filenames, distinguishes exact conflicts, and caps ambiguity lists"
     ):
       val shaA = "a" * 64

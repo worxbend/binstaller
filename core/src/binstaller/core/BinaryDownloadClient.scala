@@ -137,7 +137,7 @@ object BinaryDownloadLimits:
     s"download size $actualBytes exceeds max allowed $maxBytes bytes"
 
   private[core] def timeoutMessage(timeout: Duration): String =
-    s"download body timed out after ${RuntimeHttpBody.formatTimeout(timeout)}"
+    s"download body timed out after ${TimeoutDuration.format(timeout)}"
 
   private[core] def invalidLimitsMessage(limits: BinaryDownloadLimits): Option[String] =
     if limits == null then Some("download limits must not be null")

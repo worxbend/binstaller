@@ -4,7 +4,6 @@ import binstaller.config.Sha256Digest
 import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Path
-import scala.collection.mutable
 
 /**
  * Shared probe for verifying installed executables, symlinks, and persisted metadata.
@@ -76,8 +75,8 @@ private[core] object InstalledToolProbe:
     case Required, IfPresent
 
   private final case class DeclaredTargets(
-      files: mutable.HashSet[String],
-      dirPrefixes: mutable.HashSet[String],
+      files: Set[String],
+      dirPrefixes: Set[String],
       requiresAnyFile: Boolean
   )
 
@@ -202,22 +201,22 @@ private[core] object InstalledToolProbe:
       (dirPrefixes, requiresAny) <- collectDeclaredDirectories(tool)
     yield DeclaredTargets(files, dirPrefixes, requiresAny)
 
-  private def collectDeclaredFiles(tool: ResolvedTool): Option[mutable.HashSet[String]] =
+  private def collectDeclaredFiles(tool: ResolvedTool): Option[Set[String]] =
     val declaredPaths = tool.executables.iterator.map(_.path) ++
       tool.download.archive.iterator.flatMap(_.files.iterator).map(_.to)
-    val files = mutable.HashSet.empty[String]
+    val files = Set.newBuilder[String]
     var valid = true
     while declaredPaths.hasNext && valid do
       InstalledMetadata.normalizeRelativePathString(declaredPaths.next()) match
-        case Some(normalized) => val _ = files.add(normalized)
+        case Some(normalized) => val _ = files += normalized
         case None             => valid = false
-    Option.when(valid)(files)
+    Option.when(valid)(files.result())
 
   private def collectDeclaredDirectories(
       tool: ResolvedTool
-  ): Option[(mutable.HashSet[String], Boolean)] =
+  ): Option[(Set[String], Boolean)] =
     val declaredDirs    = tool.download.archive.iterator.flatMap(_.directories.iterator).map(_.to)
-    val dirPrefixes     = mutable.HashSet.empty[String]
+    val dirPrefixes     = Set.newBuilder[String]
     var requiresAnyFile = false
     var valid           = true
     while declaredDirs.hasNext && valid do
@@ -226,20 +225,22 @@ private[core] object InstalledToolProbe:
         case Right(validated) =>
           if validated.path.toString.isEmpty then requiresAnyFile = true
           else
-            val _ = dirPrefixes.add(s"${InstalledMetadata.normalizeRelativePath(validated.path)}/")
-    Option.when(valid)(dirPrefixes -> requiresAnyFile)
+            val _ = dirPrefixes += s"${InstalledMetadata.normalizeRelativePath(validated.path)}/"
+    Option.when(valid)(dirPrefixes.result() -> requiresAnyFile)
 
   private def allTargetsCovered(
       targets: DeclaredTargets,
       checksums: Vector[InstalledFileChecksum]
   ): Boolean =
-    val iter = checksums.iterator
-    while iter.hasNext && (targets.files.nonEmpty || targets.dirPrefixes.nonEmpty) do
+    var remainingFiles = targets.files
+    var remainingDirs  = targets.dirPrefixes
+    val iter           = checksums.iterator
+    while iter.hasNext && (remainingFiles.nonEmpty || remainingDirs.nonEmpty) do
       InstalledMetadata.normalizeEntryPath(iter.next().relativePath).foreach: path =>
-        val _ = targets.files.remove(path)
-        if targets.dirPrefixes.nonEmpty then
-          targets.dirPrefixes.filterInPlace(prefix => !path.startsWith(prefix))
-    targets.files.isEmpty && targets.dirPrefixes.isEmpty
+        if remainingFiles.contains(path) then remainingFiles -= path
+        if remainingDirs.nonEmpty then
+          remainingDirs = remainingDirs.filterNot(path.startsWith)
+    remainingFiles.isEmpty && remainingDirs.isEmpty
 
   private def preDownloadExpectedVersion(tool: ResolvedTool): Option[String] = tool.version match
     case ResolvedVersion.Concrete(value, _)  => Some(value)

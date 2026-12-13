@@ -230,10 +230,12 @@ object SymlinkPathsTest extends TestSuite with CoreTestSupport:
         tempDirectory("symlink-collision-index").resolve("apps/tool").toAbsolutePath.normalize()
       val index = SymlinkPaths.collisionIndex(
         normalizedRoot = root,
-        executablePaths = Vector("bin/sub/alpha", "bin"),
-        archiveFilePaths = Vector("etc/config.toml"),
-        createDirectories = Vector("share/data"),
-        archiveDirectoryPaths = Vector(".", "lib/plugins")
+        targets = InstallTargetPaths(
+          executablePaths = Vector("bin/sub/alpha", "bin"),
+          archiveFilePaths = Vector("etc/config.toml"),
+          createDirectories = Vector("share/data"),
+          archiveDirectoryPaths = Vector(".", "lib/plugins")
+        )
       )
 
       // Ancestor of first declared executable wins over second exact entry at `bin`.

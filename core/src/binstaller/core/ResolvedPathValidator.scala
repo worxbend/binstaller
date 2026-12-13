@@ -35,28 +35,9 @@ private[core] object ResolvedPathValidator:
   def installRelativePath(value: String, path: String, label: String): Vector[ValidationError] =
     relativePath(value, path, label, CurrentDirPolicy.Reject, MetadataTargetPolicy.Reject)
 
-  def isReservedMetadataTarget(normalizedRelative: Path): Boolean =
-    InstalledMetadata.isReservedMetadataTarget(normalizedRelative)
-
-  def isReservedMetadataPath(installRoot: Path, resolved: Path): Boolean =
-    InstalledMetadata.isReservedMetadataPath(installRoot, resolved)
-
   // Checked at plan time with the rule apply uses, because apply reaches its own check only after
   // it has replaced the install. A sudo link lands outside installDir by design, so the two
   // privileges follow different rules.
-  def symlinkPath(
-      value: String,
-      path: String,
-      installDir: String,
-      privilege: SymlinkPrivilege
-  ): Vector[ValidationError] = validateAndResolveSymlinkPath(
-    value,
-    path,
-    Try(Path.of(installDir).toAbsolutePath.normalize()).toOption,
-    installDir,
-    privilege
-  ).fold(identity, _ => Vector.empty)
-
   def validateAndResolveSymlinkPath(
       value: String,
       path: String,
@@ -77,17 +58,6 @@ private[core] object ResolvedPathValidator:
         Left(Vector(ValidationError(path, s"$label must not target reserved binstaller metadata")))
       else Right(normalizedLink)
 
-  def symlinkTarget(
-      value: String,
-      path: String,
-      installDir: String
-  ): Vector[ValidationError] = validateAndResolveSymlinkTarget(
-    value,
-    path,
-    Try(Path.of(installDir).toAbsolutePath.normalize()).toOption,
-    installDir
-  ).fold(identity, _ => Vector.empty)
-
   def validateAndResolveSymlinkTarget(
       value: String,
       path: String,
@@ -98,21 +68,6 @@ private[core] object ResolvedPathValidator:
     SymlinkPaths.target(root, value)
   }
 
-  /** Call only for a link whose two ends each passed [[symlinkPath]] and [[symlinkTarget]]. */
-  def distinctSymlinkEnds(
-      symlink: ResolvedSymlink,
-      path: String,
-      installDir: String
-  ): Vector[ValidationError] = Try(Path.of(installDir)) match
-    case Failure(_)    => Vector.empty
-    case Success(root) =>
-      val ends =
-        for
-          link   <- SymlinkPaths.linkPath(root, symlink.path, symlink.privilege)
-          target <- SymlinkPaths.target(root, symlink.target)
-        yield distinctSymlinkEnds(link, target, path)
-      ends.getOrElse(Vector.empty)
-
   def distinctSymlinkEnds(
       normalizedLink: Path,
       normalizedTarget: Path,
@@ -120,51 +75,6 @@ private[core] object ResolvedPathValidator:
   ): Vector[ValidationError] = SymlinkPaths.distinctEnds(normalizedLink, normalizedTarget) match
     case Left(message) => Vector(ValidationError(path, s"symlink path $message"))
     case Right(())     => Vector.empty
-
-  /** Reject a symlink whose resolved path would overwrite any declared executable regular file. */
-  def symlinkExecutableCollision(
-      symlink: ResolvedSymlink,
-      path: String,
-      installDir: String,
-      executablePaths: Vector[String]
-  ): Vector[ValidationError] = symlinkInstallCollisions(
-    symlink,
-    path,
-    installDir,
-    executablePaths,
-    archiveFilePaths = Vector.empty,
-    createDirectories = Vector.empty,
-    archiveDirectoryPaths = Vector.empty
-  )
-
-  /**
-   * Reject a symlink whose resolved path collides with declared executables, extracted archive
-   * files, `createDirectories`, or extracted archive directory roots (including ancestor/descendant
-   * conflicts).
-   */
-  def symlinkInstallCollisions(
-      symlink: ResolvedSymlink,
-      path: String,
-      installDir: String,
-      executablePaths: Vector[String],
-      archiveFilePaths: Vector[String],
-      createDirectories: Vector[String],
-      archiveDirectoryPaths: Vector[String]
-  ): Vector[ValidationError] = Try(Path.of(installDir).toAbsolutePath.normalize()) match
-    case Failure(_)    => Vector.empty
-    case Success(root) => SymlinkPaths.linkPath(root, symlink.path, symlink.privilege) match
-        case Left(_)         => Vector.empty
-        case Right(linkPath) =>
-          val index = SymlinkPaths.collisionIndex(
-            root,
-            executablePaths,
-            archiveFilePaths,
-            createDirectories,
-            archiveDirectoryPaths
-          )
-          index.installCollision(linkPath.toAbsolutePath.normalize())
-            .map(ValidationError(path, _))
-            .toVector
 
   // `resolved` is by-name so the `Try` also covers an installDir the platform cannot parse.
   private def symlinkEnd[A](value: String, path: String, label: String)(

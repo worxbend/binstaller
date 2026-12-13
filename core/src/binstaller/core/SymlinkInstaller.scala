@@ -32,13 +32,8 @@ private[core] object SymlinkInstaller:
     private val seenLinkPaths       = mutable.HashSet.empty[Path]
     private val seenStrictAncestors = mutable.HashSet.empty[Path]
 
-    private val collisionIndex = SymlinkPaths.collisionIndex(
-      installRoot,
-      executablePaths = tool.executables.map(_.path),
-      archiveFilePaths = tool.download.archive.toVector.flatMap(_.files.map(_.to)),
-      createDirectories = tool.createDirectories,
-      archiveDirectoryPaths = tool.download.archive.toVector.flatMap(_.directories.map(_.to))
-    )
+    private val collisionIndex =
+      SymlinkPaths.collisionIndex(installRoot, InstallTargetPaths.fromTool(tool))
 
     def createAll(): Either[ToolInstallError, Unit] =
       // `.iterator` is load-bearing, not a style choice: creating a symlink can prompt for a sudo

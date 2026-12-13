@@ -12,10 +12,7 @@ import java.nio.file.OpenOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
-import java.util.Collections
-import java.util.IdentityHashMap
 import java.util.UUID
-import scala.annotation.tailrec
 import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
@@ -140,13 +137,4 @@ private[core] object PersistedJson:
       case _ => None
 
     private def rootCause(error: Throwable): Throwable =
-      val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
-
-      @tailrec
-      def loop(current: Throwable): Throwable =
-        val _     = seen.add(current)
-        val cause = current.getCause
-        if cause != null && !seen.contains(cause) then loop(cause)
-        else current
-
-      loop(error)
+      Diagnostics.causeChain(error).foldLeft(error)((_, next) => next)

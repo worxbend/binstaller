@@ -8,7 +8,6 @@ import java.nio.file.FileSystemException
 import java.nio.file.NoSuchFileException
 import java.util.Collections
 import java.util.IdentityHashMap
-import scala.annotation.tailrec
 
 /**
  * Renders a throwable as a user-facing message that is never the literal "null".
@@ -25,6 +24,27 @@ import scala.annotation.tailrec
 private[binstaller] object Diagnostics:
 
   /**
+   * Lazily walk `error` and its causal chain without looping on cyclic `getCause` graphs.
+   *
+   * Stops before repeating any throwable instance (compared by object identity, since custom
+   * throwables may override `equals`/`hashCode`).
+   */
+  def causeChain(error: Throwable): Iterator[Throwable] = new Iterator[Throwable]:
+    private val seen =
+      Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
+    private var current: Throwable = error
+
+    override def hasNext: Boolean = current != null
+
+    override def next(): Throwable =
+      if current == null then throw new NoSuchElementException("empty cause chain")
+      val head = current
+      val _    = seen.add(head)
+      val next = head.getCause
+      current = if next != null && !seen.contains(next) then next else null
+      head
+
+  /**
    * Message text for `error`, falling back to the deepest non-cyclic cause's non-blank message and
    * finally to its class name.
    *
@@ -33,20 +53,19 @@ private[binstaller] object Diagnostics:
    * `/opt/apps/.tool.stage-1: permission denied`.
    */
   def describe(error: Throwable): String =
-    val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
-
-    @tailrec
-    def loop(current: Throwable): String =
-      val _ = seen.add(current)
-      Option(current.getMessage).filter(_.trim.nonEmpty) match
-        case Some(message) =>
-          unstatedFileReason(current).fold(message)(reason => s"$message: $reason")
-        case None =>
-          val cause = current.getCause
-          if cause != null && !seen.contains(cause) then loop(cause)
-          else current.getClass.getName
-
-    loop(error)
+    if error == null then ""
+    else
+      var last = error
+      causeChain(error)
+        .flatMap: current =>
+          last = current
+          Option(current.getMessage)
+            .filter(_.trim.nonEmpty)
+            .map(message =>
+              unstatedFileReason(current).fold(message)(reason => s"$message: $reason")
+            )
+        .nextOption()
+        .getOrElse(last.getClass.getName)
 
   /**
    * Message for a failed file read whose caller already names the path: the reason alone, where

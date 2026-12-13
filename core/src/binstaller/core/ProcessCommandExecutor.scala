@@ -90,6 +90,7 @@ private[core] final class ProcessCommandExecutor(
     resolveSudoExecutable: () => String = () => TrustedExecutables.resolveSudo()
 ) extends CommandExecutor:
   private val capturedOutputLimitBytes = 64 * 1024
+  private val pipeReadBufferBytes      = 8 * 1024
   private val reapTimeoutMillis        = 200L
   private val postExitDrainGraceNanos  = Duration.ofSeconds(2).toNanos
   private val postExitIdleSettleNanos  = Duration.ofMillis(25).toNanos
@@ -210,7 +211,7 @@ private[core] final class ProcessCommandExecutor(
   def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
     if timeout == null then
       Left(CommandExecutionError(spec, spec.input.redact("command timeout must not be null"), None))
-    else if timeout.isZero || timeout.isNegative then
+    else if TimeoutDuration.isNonPositive(timeout) then
       Left(CommandExecutionError(spec, spec.input.redact(timeoutMessage), None))
     else
       Try(runWithPositiveTimeout(spec)) match
@@ -218,14 +219,13 @@ private[core] final class ProcessCommandExecutor(
         case Failure(error)  =>
           Left(CommandExecutionError(spec, spec.input.redact(Diagnostics.describe(error)), None))
 
-  private def timeoutMessage: String =
-    s"command timed out after ${RuntimeHttpBody.formatTimeout(timeout)}"
+  private def timeoutMessage: String = s"command timed out after ${TimeoutDuration.format(timeout)}"
 
   private def runWithPositiveTimeout(spec: CommandSpec): Either[CommandExecutionError, Unit] =
     if Thread.currentThread().isInterrupted then
       throw new InterruptedException("command execution interrupted")
     val startNanos   = System.nanoTime()
-    val timeoutNanos = RuntimeHttpBody.clampPositiveNanos(timeout)
+    val timeoutNanos = TimeoutDuration.clampPositiveNanos(timeout)
     val process      = startProcess(spec)
     ProcessExecution(spec, process, startNanos, timeoutNanos).run()
 
@@ -271,58 +271,82 @@ private[core] final class ProcessCommandExecutor(
   private def readBounded(
       input: InputStream,
       drainDeadlineNanos: AtomicReference[Option[Long]]
-  ): String =
-    val output         = ByteArrayOutputStream()
-    val buffer         = Array.ofDim[Byte](8 * 1024)
-    var stored         = 0
-    var clipped        = false
-    var eof            = false
-    var idleSinceNanos = Long.MinValue
-    try
-      while !eof do
-        val available =
-          try input.available()
-          catch case _: java.io.IOException => -1
-        if available < 0 then eof = true
-        else if available > 0 then
-          idleSinceNanos = Long.MinValue
-          val expired = drainDeadlineNanos.get().exists(deadline =>
-            System.nanoTime() - deadline >= 0L
-          )
-          if expired then eof = true
-          else
-            val read =
-              try input.read(buffer, 0, available.min(buffer.length))
-              catch
-                // Forced process destruction on timeout/exit can close the pipe mid-read; keep
-                // bytes already captured so a secondary stream error never masks the primary exit.
-                case _: java.io.IOException => -1
-            if read <= 0 then eof = true
-            else
-              val remaining = capturedOutputLimitBytes - stored
-              if remaining > 0 then
-                val writable = read.min(remaining)
-                output.write(buffer, 0, writable)
-                stored += writable
-                clipped = clipped || writable < read
-              else clipped = true
+  ): String = BoundedPipeReader(input, drainDeadlineNanos).readAll()
+
+  private final class BoundedPipeReader(
+      input: InputStream,
+      drainDeadlineNanos: AtomicReference[Option[Long]]
+  ):
+    private val output         = ByteArrayOutputStream()
+    private val buffer         = Array.ofDim[Byte](pipeReadBufferBytes)
+    private var stored         = 0
+    private var clipped        = false
+    private var idleSinceNanos = Long.MinValue
+
+    def readAll(): String =
+      try
+        var continue = true
+        while continue do continue = step()
+      finally
+        val _ = Try(input.close())
+      val suffix =
+        if clipped then s"\n... output truncated after $capturedOutputLimitBytes bytes ..."
+        else ""
+      output.toString(StandardCharsets.UTF_8) + suffix
+
+    private def step(): Boolean =
+      val available = availableBytes()
+      if available < 0 then false
+      else if available > 0 then drainAvailableChunk(available)
+      else awaitDataOrSettle()
+
+    private def availableBytes(): Int =
+      try input.available()
+      catch case _: java.io.IOException => -1
+
+    private def drainAvailableChunk(available: Int): Boolean =
+      idleSinceNanos = Long.MinValue
+      if isDrainExpired(System.nanoTime()) then false
+      else
+        val read = readChunk(available.min(buffer.length))
+        if read <= 0 then false
         else
-          drainDeadlineNanos.get() match
-            case None =>
-              try Thread.sleep(pipePollMillis)
-              catch case _: InterruptedException => eof = true
-            case Some(deadline) =>
-              val now = System.nanoTime()
-              if now - deadline >= 0L then eof = true
-              else
-                if idleSinceNanos == Long.MinValue then idleSinceNanos = now
-                if now - idleSinceNanos >= postExitIdleSettleNanos then eof = true
-                else
-                  try Thread.sleep(pipePollMillis)
-                  catch case _: InterruptedException => eof = true
-    finally
-      val _ = Try(input.close())
-    val suffix =
-      if clipped then s"\n... output truncated after $capturedOutputLimitBytes bytes ..."
-      else ""
-    output.toString(StandardCharsets.UTF_8) + suffix
+          appendBounded(read)
+          true
+
+    private def readChunk(length: Int): Int =
+      try input.read(buffer, 0, length)
+      catch
+        // Forced process destruction on timeout/exit can close the pipe mid-read; keep
+        // bytes already captured so a secondary stream error never masks the primary exit.
+        case _: java.io.IOException => -1
+
+    private def appendBounded(read: Int): Unit =
+      val remaining = capturedOutputLimitBytes - stored
+      if remaining > 0 then
+        val writable = read.min(remaining)
+        output.write(buffer, 0, writable)
+        stored += writable
+        clipped = clipped || writable < read
+      else clipped = true
+
+    private def awaitDataOrSettle(): Boolean = drainDeadlineNanos.get() match
+      case None           => sleepPoll()
+      case Some(deadline) =>
+        val now = System.nanoTime()
+        if isPastDeadline(now, deadline) then false
+        else
+          if idleSinceNanos == Long.MinValue then idleSinceNanos = now
+          if now - idleSinceNanos >= postExitIdleSettleNanos then false
+          else sleepPoll()
+
+    private def isDrainExpired(now: Long): Boolean =
+      drainDeadlineNanos.get().exists(isPastDeadline(now, _))
+
+    private def isPastDeadline(now: Long, deadline: Long): Boolean = now - deadline >= 0L
+
+    private def sleepPoll(): Boolean =
+      try
+        Thread.sleep(pipePollMillis)
+        true
+      catch case _: InterruptedException => false

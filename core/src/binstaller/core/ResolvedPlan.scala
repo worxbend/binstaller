@@ -42,7 +42,8 @@ final case class ResolutionOptions(
               if name == null then "<null>"
               else RenderSafety.terminalLine(name, effectiveRedactions)
             val rendered =
-              if SensitiveValueRedactions.isSensitiveName(name) then "<redacted>"
+              if SensitiveValueRedactions.isSensitiveName(name) then
+                RenderSafety.redactedPlaceholder
               else RenderSafety.terminalLine(value, effectiveRedactions)
             s"$safeName -> $rendered"
           .mkString("Map(", ", ", ")")

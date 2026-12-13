@@ -17,6 +17,9 @@ private[core] final case class ToolPrepareOptions(
 
 private[core] enum PreparedToolResult:
 
+  def tool: ResolvedTool
+  def verboseLines: Vector[String]
+
   case Ready(
       tool: ResolvedTool,
       stagedInstall: StagedInstall,

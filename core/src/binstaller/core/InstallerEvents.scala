@@ -4,14 +4,11 @@ import binstaller.config.Diagnostics
 import binstaller.config.ToolName
 
 import java.time.Duration
-import java.util.Collections
-import java.util.IdentityHashMap
 import java.util.Objects
 import ox.Ox
 import ox.channels.Actor
 import ox.channels.BufferCapacity
 import ox.channels.ChannelClosedException
-import scala.annotation.tailrec
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -194,17 +191,8 @@ private[core] final case class InstallerEventContext(
           case None => ()
 
   private def findInterruptedCause(error: Throwable): Option[InterruptedException] =
-    val seen = Collections.newSetFromMap(new IdentityHashMap[Throwable, java.lang.Boolean]())
-
-    @tailrec
-    def loop(current: Throwable): Option[InterruptedException] =
-      if current == null || !seen.add(current) then None
-      else
-        current match
-          case interrupted: InterruptedException => Some(interrupted)
-          case _                                 => loop(current.getCause)
-
-    loop(error)
+    Diagnostics.causeChain(error).collectFirst:
+      case interrupted: InterruptedException => interrupted
 
 private[core] object InstallerEventContext:
 

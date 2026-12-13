@@ -8,6 +8,36 @@ import scala.collection.mutable
 import scala.util.Try
 
 /**
+ * Declared install-tree targets checked for collisions against symlink destinations at both plan
+ * time and apply time.
+ */
+private[core] final case class InstallTargetPaths(
+    executablePaths: Vector[String] = Vector.empty,
+    archiveFilePaths: Vector[String] = Vector.empty,
+    createDirectories: Vector[String] = Vector.empty,
+    archiveDirectoryPaths: Vector[String] = Vector.empty
+)
+
+private[core] object InstallTargetPaths:
+
+  def fromTool(tool: ResolvedTool): InstallTargetPaths = fromResolved(
+    executablePaths = tool.executables.map(_.path),
+    archive = tool.download.archive,
+    createDirectories = tool.createDirectories
+  )
+
+  def fromResolved(
+      executablePaths: Vector[String],
+      archive: Option[ResolvedArchive],
+      createDirectories: Vector[String]
+  ): InstallTargetPaths = InstallTargetPaths(
+    executablePaths = executablePaths,
+    archiveFilePaths = archive.toVector.flatMap(_.files.map(_.to)),
+    createDirectories = createDirectories,
+    archiveDirectoryPaths = archive.toVector.flatMap(_.directories.map(_.to))
+  )
+
+/**
  * The one rule for where the two ends of a manifest symlink point.
  *
  * Plan validation, plan output, apply and the resume check all ask here. Each of them used to carry
@@ -97,13 +127,24 @@ private[core] object SymlinkPaths:
           .orElse(createDirectories.collisionFor(normalizedLink))
           .orElse(archiveDirectories.collisionFor(normalizedLink))
 
+  private enum TargetKind:
+    case File, Directory
+
+    def allowCurrentDirectory: Boolean = this match
+      case TargetKind.File      => false
+      case TargetKind.Directory => true
+
+    def rejectNested: Boolean = this match
+      case TargetKind.File      => true
+      case TargetKind.Directory => false
+
   private final class TargetIndex(
       installRoot: Path,
       label: String,
       firstRaw: Option[String],
       exact: Map[Path, (Int, String)],
       strictAncestors: Map[Path, (Int, String)],
-      rejectNested: Boolean
+      kind: TargetKind
   ):
 
     def collisionFor(normalizedLink: Path): Option[String] =
@@ -121,7 +162,7 @@ private[core] object SymlinkPaths:
           consider(idx, s"symlink path must not overwrite $label '$raw'")
         strictAncestors.get(normalizedLink).foreach: (idx, raw) =>
           consider(idx, s"symlink path must not collide with ancestor of $label '$raw'")
-        if rejectNested then
+        if kind.rejectNested then
           var parent = normalizedLink.getParent
           while parent != null && parent != installRoot && parent.startsWith(installRoot) do
             exact.get(parent).foreach: (idx, raw) =>
@@ -132,39 +173,32 @@ private[core] object SymlinkPaths:
   /** Build a pre-indexed collision checker for one tool's normalized `installRoot`. */
   def collisionIndex(
       normalizedRoot: Path,
-      executablePaths: Vector[String],
-      archiveFilePaths: Vector[String],
-      createDirectories: Vector[String],
-      archiveDirectoryPaths: Vector[String]
+      targets: InstallTargetPaths
   ): CollisionIndex = new CollisionIndex(
     installRoot = normalizedRoot,
     executables = buildTargetIndex(
       normalizedRoot,
-      executablePaths,
+      targets.executablePaths,
       label = "declared executable",
-      allowCurrentDirectory = false,
-      rejectNested = true
+      kind = TargetKind.File
     ),
     archiveFiles = buildTargetIndex(
       normalizedRoot,
-      archiveFilePaths,
+      targets.archiveFilePaths,
       label = "declared archive file",
-      allowCurrentDirectory = false,
-      rejectNested = true
+      kind = TargetKind.File
     ),
     createDirectories = buildTargetIndex(
       normalizedRoot,
-      createDirectories,
+      targets.createDirectories,
       label = "declared directory",
-      allowCurrentDirectory = true,
-      rejectNested = false
+      kind = TargetKind.Directory
     ),
     archiveDirectories = buildTargetIndex(
       normalizedRoot,
-      archiveDirectoryPaths,
+      targets.archiveDirectoryPaths,
       label = "declared archive directory",
-      allowCurrentDirectory = true,
-      rejectNested = false
+      kind = TargetKind.Directory
     )
   )
 
@@ -178,8 +212,7 @@ private[core] object SymlinkPaths:
       normalizedRoot: Path,
       relativePaths: Vector[String],
       label: String,
-      allowCurrentDirectory: Boolean,
-      rejectNested: Boolean
+      kind: TargetKind
   ): TargetIndex =
     val exact           = mutable.HashMap.empty[Path, (Int, String)]
     val strictAncestors = mutable.HashMap.empty[Path, (Int, String)]
@@ -187,10 +220,14 @@ private[core] object SymlinkPaths:
     var index           = 0
     relativePaths.foreach: raw =>
       SafePaths
-        .resolveInsideNormalized(normalizedRoot, raw, allowCurrentDirectory = allowCurrentDirectory)
+        .resolveInsideNormalized(
+          normalizedRoot,
+          raw,
+          allowCurrentDirectory = kind.allowCurrentDirectory
+        )
         .toOption
         .map(_.toAbsolutePath.normalize())
-        .filter(resolved => !allowCurrentDirectory || resolved != normalizedRoot)
+        .filter(resolved => !kind.allowCurrentDirectory || resolved != normalizedRoot)
         .foreach: resolved =>
           if firstRaw.isEmpty then firstRaw = Some(raw)
           val _        = exact.getOrElseUpdate(resolved, index -> raw)
@@ -207,7 +244,7 @@ private[core] object SymlinkPaths:
       firstRaw = firstRaw,
       exact = exact.toMap,
       strictAncestors = strictAncestors.toMap,
-      rejectNested = rejectNested
+      kind = kind
     )
 
   /**

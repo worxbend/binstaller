@@ -21,8 +21,9 @@ private[core] object GitHubReleaseVersions:
       plan: ResolvedPlan,
       httpTextClient: HttpTextClient
   ): Map[ToolName, NewerVersionStatus] =
-    val candidatesByTool = candidates(plan).map(candidate => candidate.toolName -> candidate).toMap
-    val latestTags       = latestTagsByRepo(candidatesByTool.values.toVector, httpTextClient)
+    val releaseCandidates = candidates(plan)
+    val candidatesByTool = releaseCandidates.map(candidate => candidate.toolName -> candidate).toMap
+    val latestTags       = latestTagsByRepo(releaseCandidates, httpTextClient)
     plan.tools.map: tool =>
       val status = candidatesByTool.get(tool.name) match
         case Some(candidate) => latestStatus(candidate, latestTags.getOrElse(candidate.repo, None))
@@ -115,9 +116,6 @@ private[core] enum VersionOrder:
 
 private[core] object VersionOrdering:
 
-  private val SemanticVersion =
-    """^[vV]?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$""".r
-
   def compare(left: String, right: String): VersionOrder = (parse(left), parse(right)) match
     case (Some((leftNumbers, leftPre)), Some((rightNumbers, rightPre))) =>
       compareNumbers(leftNumbers, rightNumbers) match
@@ -125,12 +123,52 @@ private[core] object VersionOrdering:
         case order              => order
     case _ => VersionOrder.Unknown
 
-  private def parse(value: String): Option[(Vector[BigInt], Option[Vector[String]])] = value match
-    case SemanticVersion(numbers, prerelease) => Try:
-        numbers.split("\\.").toVector.map(BigInt(_)) ->
-          Option(prerelease).map(_.split("\\.").toVector)
-      .toOption
-    case _ => None
+  private def parse(value: String): Option[(Vector[BigInt], Option[Vector[String]])] =
+    if value == null || value.isEmpty then None
+    else
+      val stripped =
+        if value.charAt(0) == 'v' || value.charAt(0) == 'V' then value.substring(1)
+        else value
+      val (withoutBuild, buildValid) = stripped.indexOf('+') match
+        case -1  => (stripped, true)
+        case idx =>
+          (stripped.substring(0, idx), parseIdentifiers(stripped.substring(idx + 1)).isDefined)
+      if !buildValid then None
+      else
+        withoutBuild.indexOf('-') match
+          case -1  => parseCoreNumbers(withoutBuild).map(_ -> None)
+          case idx =>
+            for
+              numbers <- parseCoreNumbers(withoutBuild.substring(0, idx))
+              pre     <- parseIdentifiers(withoutBuild.substring(idx + 1))
+            yield numbers -> Some(pre)
+
+  private def parseCoreNumbers(input: String): Option[Vector[BigInt]] = splitDotSegments(input)
+    .filter(_.forall(_.forall(isAsciiDigit)))
+    .map(_.map(BigInt(_)))
+
+  private def parseIdentifiers(input: String): Option[Vector[String]] =
+    splitDotSegments(input).filter(_.forall(_.forall(isIdentifierChar)))
+
+  private def splitDotSegments(input: String): Option[Vector[String]] =
+    if input.isEmpty then None
+    else
+      val segments = Vector.newBuilder[String]
+      var start    = 0
+      var valid    = true
+      while valid && start <= input.length do
+        val dot = input.indexOf('.', start)
+        val end = if dot < 0 then input.length else dot
+        if end == start then valid = false
+        else
+          val _ = segments += input.substring(start, end)
+        start = if dot < 0 then input.length + 1 else dot + 1
+      Option.when(valid)(segments.result())
+
+  private def isAsciiDigit(ch: Char): Boolean = ch >= '0' && ch <= '9'
+
+  private def isIdentifierChar(ch: Char): Boolean = isAsciiDigit(ch) || (ch >= 'A' && ch <= 'Z') ||
+    (ch >= 'a' && ch <= 'z') || ch == '-'
 
   private def compareNumbers(left: Vector[BigInt], right: Vector[BigInt]): VersionOrder =
     val zero = BigInt(0)
@@ -162,7 +200,7 @@ private[core] object VersionOrdering:
         .getOrElse(VersionOrder.Equal)
 
   private def parseNumericIdentifier(id: String): Option[BigInt] =
-    if id.nonEmpty && id.forall(c => c >= '0' && c <= '9') then Some(BigInt(id))
+    if id.nonEmpty && id.forall(isAsciiDigit) then Some(BigInt(id))
     else None
 
   private def compareIdentifier(left: String, right: String): VersionOrder =

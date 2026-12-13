@@ -81,7 +81,9 @@ private[core] final class JdkBinaryMetadataClient private (
   def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
     BinaryDownloadLimits.invalidLimitsMessage(limits) match
       case Some(message) => Left(BinaryMetadataError(url, message, None))
-      case None          => RuntimeHttpClient.withSuccessfulStream(
+      case None if TimeoutDuration.isNonPositive(limits.bodyTimeout) =>
+        Left(BinaryMetadataError(url, timeoutMessage, None))
+      case None => RuntimeHttpClient.withSuccessfulStream(
           clientProvider,
           url,
           hostGuard,
@@ -97,14 +99,13 @@ private[core] final class JdkBinaryMetadataClient private (
                 BinaryDownloadLimits.maxSizeMessage(length, limits.maxBytes),
                 Some(result.provenance)
               ),
-            onTimeout = BinaryMetadataError(
-              url,
-              s"metadata response body timed out after ${RuntimeHttpBody.formatTimeout(limits.bodyTimeout)}",
-              Some(result.provenance)
-            ),
+            onTimeout = BinaryMetadataError(url, timeoutMessage, Some(result.provenance)),
             onFailure = error =>
               BinaryMetadataError(url, Diagnostics.describe(error), Some(result.provenance))
           )((input, _) => inspectBody(url, input, result.provenance))
+
+  private def timeoutMessage: String =
+    s"metadata response body timed out after ${TimeoutDuration.format(limits.bodyTimeout)}"
 
   private def inspectBody(
       url: String,

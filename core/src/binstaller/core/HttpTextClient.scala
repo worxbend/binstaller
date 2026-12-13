@@ -67,6 +67,8 @@ private[core] final class JdkHttpTextClient private (
   ): Either[HttpTextError, HttpTextResponse] =
     if bodyTimeout == null then
       Left(HttpTextError(url, "text response body timeout must not be null", None))
+    else if TimeoutDuration.isNonPositive(bodyTimeout) then
+      Left(HttpTextError(url, timeoutMessage, None))
     else
       RuntimeHttpClient.withSuccessfulStream(
         clientProvider,
@@ -84,11 +86,7 @@ private[core] final class JdkHttpTextClient private (
               s"text response exceeds max allowed $maxResponseBytes bytes",
               Some(result.provenance)
             ),
-          onTimeout = HttpTextError(
-            url,
-            s"text response body timed out after ${RuntimeHttpBody.formatTimeout(bodyTimeout)}",
-            Some(result.provenance)
-          ),
+          onTimeout = HttpTextError(url, timeoutMessage, Some(result.provenance)),
           onFailure = error =>
             HttpTextError(url, Diagnostics.describe(error), Some(result.provenance))
         ): (input, declaredLength) =>
@@ -98,6 +96,9 @@ private[core] final class JdkHttpTextClient private (
           readBounded(input, maxResponseBytes, initialCapacity)
             .map(text => HttpTextResponse(text, result.provenance))
             .left.map(message => HttpTextError(url, message, Some(result.provenance)))
+
+  private def timeoutMessage: String =
+    s"text response body timed out after ${TimeoutDuration.format(bodyTimeout)}"
 
   private def readBounded(
       input: InputStream,

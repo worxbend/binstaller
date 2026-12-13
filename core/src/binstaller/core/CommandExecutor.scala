@@ -41,7 +41,7 @@ final class SecretText private (private val value: Array[Char]) extends AutoClos
       var index  = 0
       while index < text.length do
         if matchesAt(text, index) then
-          result.append("<redacted>")
+          result.append(RenderSafety.redactedPlaceholder)
           index += value.length
         else
           result.append(text.charAt(index))
@@ -61,7 +61,7 @@ final class SecretText private (private val value: Array[Char]) extends AutoClos
   /** Alias for [[destroy]] supporting `scala.util.Using.resource`. */
   override def close(): Unit = destroy()
 
-  override def toString: String = "<redacted>"
+  override def toString: String = RenderSafety.redactedPlaceholder
 
 /** Secret command-input constructors. */
 object SecretText:
@@ -122,7 +122,7 @@ final case class CommandSpec(
           .map: (name, value) =>
             val safeName = redact(name)
             val safeVal  =
-              if name == null then "<redacted>"
+              if name == null then RenderSafety.redactedPlaceholder
               else RenderSafety.envValue(name, effectiveInput.redact(value))
             s"$safeName -> $safeVal"
           .mkString("Map(", ", ", ")")

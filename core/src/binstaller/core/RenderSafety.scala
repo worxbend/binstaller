@@ -16,7 +16,7 @@ final class SensitiveValueRedactions private (val values: Vector[String]):
     if value == null || values.isEmpty then value
     else
       values.foldLeft(value): (current, secret) =>
-        current.replace(secret, "<redacted>")
+        current.replace(secret, RenderSafety.redactedPlaceholder)
 
   override def equals(other: Any): Boolean = other match
     case that: SensitiveValueRedactions => values == that.values
@@ -83,6 +83,8 @@ object SensitiveValueRedactions:
 /** Display-safety helpers for terminal text, diagnostics, and env rendering. */
 object RenderSafety:
 
+  private[core] val redactedPlaceholder: String = "<redacted>"
+
   /** Redact sensitive values and replace terminal-control characters in a display string. */
   def display(
       value: String,
@@ -136,7 +138,7 @@ object RenderSafety:
   /** Render an environment value for diagnostics without exposing likely secrets. */
   def envValue(name: String, value: String): String =
     if name != null && safeEnvNames(name) then terminalLine(value)
-    else "<redacted>"
+    else redactedPlaceholder
 
   private def scrubControls(value: String): String = value.map:
     case '\n' => '\n'

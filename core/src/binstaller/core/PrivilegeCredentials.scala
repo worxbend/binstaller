@@ -27,7 +27,7 @@ final class SudoPassword private (private[core] val secret: SecretText) extends 
   /** Alias for [[destroy]] supporting `scala.util.Using.resource`. */
   override def close(): Unit = destroy()
 
-  override def toString: String = "<redacted>"
+  override def toString: String = RenderSafety.redactedPlaceholder
 
 /** Sudo password constructors. */
 object SudoPassword:

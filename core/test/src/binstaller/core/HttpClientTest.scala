@@ -768,7 +768,7 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(nullHttp.requestCount == 0)
       assert(!nullBody.isClosed)
 
-      // Zero and negative timeouts fail fast, close body, and allocate zero temp files.
+      // Zero and negative timeouts fail fast with zero HTTP sends, allocations, or temp files.
       Vector(Duration.ZERO, Duration.ofMillis(-10)).foreach: badTimeout =>
         var created = 0
         val files   = DownloadArtifactFiles(
@@ -776,9 +776,11 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
           _ => created += 1,
           () => Instant.now()
         )
-        val body   = CloseTrackingInputStream("ok".getBytes(StandardCharsets.UTF_8))
+        val body = CloseTrackingInputStream("ok".getBytes(StandardCharsets.UTF_8))
+        val http =
+          StaticHttpClient(FakeHttpResponse[InputStream]("https://example.invalid/a", 200, body))
         val client = JdkBinaryDownloadClient(
-          StaticHttpClient(FakeHttpResponse[InputStream]("https://example.invalid/a", 200, body)),
+          http,
           limits = BinaryDownloadLimits(1024L, badTimeout),
           hostGuard = _ => Right(()),
           artifactFiles = files
@@ -786,7 +788,8 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
         assert(client.downloadArtifactWithProvenance(
           "https://example.invalid/a"
         ).left.exists(_.message.contains("timed out")))
-        assert(body.isClosed)
+        assert(http.requestCount == 0)
+        assert(!body.isClosed)
         assert(created == 0)
 
       // Overflowing Duration (>292 years) clamps cleanly without ArithmeticException.
@@ -1236,16 +1239,20 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(ok == Right("ok"))
       assert(timeoutEvaluations == 0)
 
-      assert(RuntimeHttpBody.formatTimeout(Duration.ofSeconds(30)) == "30s")
-      assert(RuntimeHttpBody.formatTimeout(Duration.ofMinutes(30)) == "1800s")
-      assert(RuntimeHttpBody.formatTimeout(Duration.ofMillis(500)) == "500ms")
-      assert(RuntimeHttpBody.formatTimeout(Duration.ofMillis(1500)) == "1500ms")
-      assert(RuntimeHttpBody.formatTimeout(Duration.ofNanos(250)) == "250ns")
-      assert(RuntimeHttpBody.formatTimeout(Duration.ZERO) == "0s")
+      assert(TimeoutDuration.format(Duration.ofSeconds(30)) == "30s")
+      assert(TimeoutDuration.format(Duration.ofMinutes(30)) == "1800s")
+      assert(TimeoutDuration.format(Duration.ofMillis(500)) == "500ms")
+      assert(TimeoutDuration.format(Duration.ofMillis(1500)) == "1500ms")
+      assert(TimeoutDuration.format(Duration.ofNanos(250)) == "250ns")
+      assert(TimeoutDuration.format(Duration.ZERO) == "0s")
       assert(
-        RuntimeHttpBody.formatTimeout(Duration.ofSeconds(Long.MaxValue, 1)) ==
+        TimeoutDuration.format(Duration.ofSeconds(Long.MaxValue, 1)) ==
           s"${Long.MaxValue}s"
       )
+      assert(TimeoutDuration.clampPositiveNanos(null) == 0L)
+      assert(TimeoutDuration.clampPositiveNanos(Duration.ZERO) == 0L)
+      assert(TimeoutDuration.clampPositiveNanos(Duration.ofSeconds(-1)) == 0L)
+      assert(TimeoutDuration.clampPositiveNanos(Duration.ofSeconds(Long.MaxValue)) == Long.MaxValue)
 
     test(
       "lazy HTTP client factories defer HttpClient allocation until URL and host guards succeed"
@@ -1309,7 +1316,13 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
         val _ = hostChecks.incrementAndGet()
         throw new java.lang.AssertionError("hostGuard must not be called on invalid limits")
 
-      Vector(null, BinaryDownloadLimits(0L, Duration.ofSeconds(1)), BinaryDownloadLimits(10L, null))
+      Vector(
+        null,
+        BinaryDownloadLimits(0L, Duration.ofSeconds(1)),
+        BinaryDownloadLimits(10L, null),
+        BinaryDownloadLimits(10L, Duration.ZERO),
+        BinaryDownloadLimits(10L, Duration.ofMillis(-10))
+      )
         .foreach: badLimits =>
           val dl = JdkBinaryDownloadClient.lazyClient(
             neverClient,
@@ -1335,6 +1348,16 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
           "text response body timeout must not be null",
           None
         )))
+      Vector(Duration.ZERO, Duration.ofMillis(-10)).foreach: badTimeout =>
+        val badText = JdkHttpTextClient.lazyClient(
+          neverClient,
+          hostGuard = neverHostGuard,
+          bodyTimeout = badTimeout
+        )
+        assert(
+          badText.getTextWithProvenance("https://example.invalid/a")
+            .left.exists(_.message.contains("timed out"))
+        )
       assert(allocations.get() == 0)
       assert(hostChecks.get() == 0)
 

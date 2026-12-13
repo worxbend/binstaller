@@ -100,15 +100,6 @@ private[core] object RuntimeHttpClient:
     RuntimeHttpBody.closeAfterFailure(response.body())
     Left(message -> provenance)
 
-  /** Convenience overload for callers holding an already-instantiated `HttpClient`. */
-  def withSuccessfulStream[E, A](
-      client: HttpClient,
-      url: String,
-      hostGuard: String => Either[String, Unit],
-      error: (String, Option[UrlProvenance]) => E
-  )(read: RuntimeHttpResponse => Either[E, A]): Either[E, A] =
-    withSuccessfulStream(() => client, url, hostGuard, error)(read)
-
   /**
    * The one GET pipeline every client shares: https check, redirects under a cumulative request
    * deadline, 2xx guard, then hand the still-open response to `read`, which owns reading and
@@ -135,7 +126,7 @@ private[core] object RuntimeHttpClient:
         initialUrl = url,
         hostGuard = hostGuard,
         startNanos = nanoTime(),
-        budgetNanos = RuntimeHttpBody.clampPositiveNanos(timeout),
+        budgetNanos = TimeoutDuration.clampPositiveNanos(timeout),
         totalTimeout = timeout,
         nanoTime = nanoTime
       )
@@ -180,7 +171,7 @@ private[core] object RuntimeHttpClient:
     private def remainingNanos(): Long = budgetNanos - (nanoTime() - startNanos)
 
     private def timeoutMessage: String =
-      s"HTTP request timed out after ${RuntimeHttpBody.formatTimeout(totalTimeout)}"
+      s"HTTP request timed out after ${TimeoutDuration.format(totalTimeout)}"
 
     private def client(): HttpClient = acquiredClient match
       case Some(existing) => existing
@@ -272,27 +263,6 @@ private[core] object RuntimeHttpBody:
 
   def closeAfterFailure(body: InputStream): Unit =
     val _ = Try(body.close())
-
-  /**
-   * Total conversion of a positive `Duration` to nanoseconds, clamping overflow to `Long.MaxValue`.
-   */
-  def clampPositiveNanos(timeout: Duration): Long =
-    if timeout == null || timeout.isZero || timeout.isNegative then 0L
-    else Try(timeout.toNanos).getOrElse(Long.MaxValue)
-
-  /**
-   * Format a timeout duration for diagnostics, rendering whole seconds as `Ns` and positive
-   * sub-second durations as `Nms` (or `Nns` when below 1 ms) rather than truncating to `0s`.
-   */
-  def formatTimeout(timeout: Duration): String =
-    if timeout == null then "0s"
-    else if timeout.isZero || timeout.isNegative then s"${timeout.toSeconds}s"
-    else if timeout.toSeconds > 0L && timeout.toNanosPart == 0 then s"${timeout.toSeconds}s"
-    else
-      Try(timeout.toMillis).toOption match
-        case Some(millis) if millis > 0L => s"${millis}ms"
-        case Some(_)                     => s"${timeout.toNanos}ns"
-        case None                        => s"${timeout.toSeconds}s"
 
   /**
    * Shared bounded-body HTTP lifecycle: rejects responses whose declared `Content-Length` exceeds

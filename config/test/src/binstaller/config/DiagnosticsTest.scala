@@ -54,3 +54,6 @@ object DiagnosticsTest extends TestSuite:
       val _      = cycleA.initCause(cycleB)
       val _      = cycleB.initCause(cycleA)
       assert(Diagnostics.describe(cycleA) == classOf[IllegalStateException].getName)
+      assert(Diagnostics.causeChain(cycleA).toVector == Vector(cycleA, cycleB))
+      assert(Diagnostics.causeChain(null).isEmpty)
+      assert(Diagnostics.describe(null) == "")

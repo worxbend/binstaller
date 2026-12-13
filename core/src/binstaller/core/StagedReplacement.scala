@@ -27,7 +27,7 @@ private[core] final class StagedReplacement(onWarning: String => Unit):
   ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
     val installDir   = stagedInstall.installDir
     val parent       = SafePaths.parentOrCwd(installDir)
-    val backupPrefix = s".${StaleTempSweeper.installName(installDir)}.backup-"
+    val backupPrefix = StaleTempSweeper.prefix(installDir, StaleTempSweeper.TempKind.Backup)
     replaceWithBackup(stagedInstall, installDir, parent, backupPrefix)
 
   private def replaceWithBackup(
@@ -97,7 +97,7 @@ private[core] final class StagedReplacement(onWarning: String => Unit):
           val corruptAside = moveToFreshSibling(
             installDir,
             parent,
-            s".${StaleTempSweeper.installName(installDir)}.corrupt-"
+            StaleTempSweeper.prefix(installDir, StaleTempSweeper.TempKind.Corrupt)
           )
           val _ = Files.move(backup, installDir, StandardCopyOption.REPLACE_EXISTING)
           warnOnResidue("corrupt aside", corruptAside, SafePaths.deleteRecursively(corruptAside))

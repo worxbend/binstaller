@@ -20,12 +20,21 @@ import scala.util.Using
 import scala.util.control.NonFatal
 
 private[core] object StaleTempSweeper:
-  // Temp-dir infixes this filesystem creates next to an install; all are reclaimable orphans.
-  private val tempInfixes: Vector[String]  = Vector("stage", "backup", "corrupt")
+
+  /** Sibling temporary-directory kinds created beside an install and reclaimed if orphaned. */
+  enum TempKind(val infix: String):
+    case Stage   extends TempKind("stage")
+    case Backup  extends TempKind("backup")
+    case Corrupt extends TempKind("corrupt")
+
   private val staleTempThreshold: Duration = Duration.ofHours(1)
 
   def installName(installDir: Path): String =
     Option(installDir.getFileName).map(_.toString).getOrElse("install")
+
+  def prefix(installDir: Path, kind: TempKind): String = prefix(installName(installDir), kind)
+
+  def prefix(name: String, kind: TempKind): String = s".$name.${kind.infix}-"
 
   // Reclaim temp dirs left behind by a crashed earlier run of THIS tool. Age-guarded so a
   // concurrently-running install of the same tool (whose temp dirs are fresh) is never swept.
@@ -35,7 +44,8 @@ private[core] object StaleTempSweeper:
         Using.resource(Files.list(parent)): stream =>
           stream.iterator().asScala.foreach: candidate =>
             val candidateName = Option(candidate.getFileName).map(_.toString).getOrElse("")
-            val isTemp = tempInfixes.exists(infix => candidateName.startsWith(s".$name.$infix-"))
+            val isTemp        =
+              TempKind.values.exists(kind => candidateName.startsWith(prefix(name, kind)))
             if isTemp && isStaleTemp(candidate) then
               val _ = SafePaths.deleteRecursively(candidate)
 
@@ -189,7 +199,14 @@ private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends 
     StaleTempSweeper.sweepStaleSiblings(parent, name)
     // Staging lives next to the final install so the later move can be as atomic as the filesystem
     // allows and avoids cross-filesystem replacement surprises.
-    StagedInstall(Files.createTempDirectory(parent, s".$name.stage-", umaskDecidedMode), installDir)
+    StagedInstall(
+      Files.createTempDirectory(
+        parent,
+        StaleTempSweeper.prefix(name, StaleTempSweeper.TempKind.Stage),
+        umaskDecidedMode
+      ),
+      installDir
+    )
   match
     case Success(stagedInstall) => Right(stagedInstall)
     case Failure(error) => Left(InstallFileSystemError.StagingFailed(Diagnostics.describe(error)))

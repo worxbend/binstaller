@@ -7,6 +7,7 @@ import binstaller.config.ChecksumSpec
 import binstaller.config.DownloadSpec
 import binstaller.config.ExtractMapping
 import binstaller.config.PlanEntry
+import binstaller.config.SymlinkSpec
 import binstaller.config.ValidationError
 
 import java.nio.file.Path
@@ -37,18 +38,14 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
     val executables    = acc.record(ResolvedValue.sequence(resolvedExecs))
     val validExecPaths =
       resolvedExecs.collect { case item if item.errors.isEmpty => item.value.path }
-    val archiveFileTargets = download.archive.toVector.flatMap(_.files.map(_.to))
-    val archiveDirTargets  = download.archive.toVector.flatMap(_.directories.map(_.to))
-    val symlinks           = acc.record(resolveSymlinks(
-      spec,
-      specPath,
-      localCtx,
-      installDir,
-      validExecPaths,
-      archiveFileTargets,
-      createDirectories,
-      archiveDirTargets
-    ))
+    val installTargets = InstallTargetPaths.fromResolved(
+      executablePaths = validExecPaths,
+      archive = download.archive,
+      createDirectories = createDirectories
+    )
+    val symlinks = acc.record(
+      resolveSymlinks(spec, specPath, localCtx, installDir, installTargets)
+    )
     acc.recordErrors(directBinaryExecutableErrors(spec, specPath))
 
     acc.result(
@@ -188,108 +185,122 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       specPath: String,
       template: TemplateContext,
       installDir: String,
-      executablePaths: Vector[String],
-      archiveFilePaths: Vector[String],
-      createDirectories: Vector[String],
-      archiveDirectoryPaths: Vector[String]
+      targets: InstallTargetPaths
   ): ResolvedValue[Vector[ResolvedSymlink]] =
-    val seenLinkPaths       = mutable.HashMap.empty[Path, String]
-    val seenStrictAncestors = mutable.HashMap.empty[Path, String]
-    val installRoot         = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
-    val collisionIndex      = installRoot.map(
-      SymlinkPaths.collisionIndex(
-        _,
-        executablePaths,
-        archiveFilePaths,
-        createDirectories,
-        archiveDirectoryPaths
-      )
+    val installRoot    = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
+    val collisionIndex = installRoot.map(SymlinkPaths.collisionIndex(_, targets))
+    val resolver       = SymlinkResolutionState(
+      specPath = specPath,
+      template = template,
+      installDir = installDir,
+      installRoot = installRoot,
+      collisionIndex = collisionIndex
     )
     val resolved = spec.symlinks.zipWithIndex.map:
-      case (symlink, index) =>
-        val acc              = ResolvedValue.Accumulator()
-        val pathPath         = s"$specPath.symlinks[$index].path"
-        val targetPath       = s"$specPath.symlinks[$index].target"
-        val interpolatedPath = template.resolve(symlink.path, pathPath)
-        val linkResult       =
-          if interpolatedPath.errors.nonEmpty then Left(interpolatedPath.errors)
-          else
-            ResolvedPathValidator.validateAndResolveSymlinkPath(
-              interpolatedPath.value,
-              pathPath,
-              installRoot,
-              installDir,
-              symlink.privilege
-            )
-        linkResult.left.foreach(acc.recordErrors)
-
-        val interpolatedTarget = template.resolve(symlink.target, targetPath)
-        val targetResult       =
-          if interpolatedTarget.errors.nonEmpty then Left(interpolatedTarget.errors)
-          else
-            ResolvedPathValidator.validateAndResolveSymlinkTarget(
-              interpolatedTarget.value,
-              targetPath,
-              installRoot,
-              installDir
-            )
-        targetResult.left.foreach(acc.recordErrors)
-
-        val resolvedSymlink =
-          ResolvedSymlink(interpolatedPath.value, interpolatedTarget.value, symlink.privilege)
-        linkResult.foreach: normalizedLink =>
-          val nestedConflict = findNestedSymlinkConflict(
-            normalizedLink,
-            seenLinkPaths,
-            seenStrictAncestors
-          )
-          if seenLinkPaths.contains(normalizedLink) then
-            acc.recordErrors(Vector(ValidationError(
-              pathPath,
-              s"duplicate symlink path '${resolvedSymlink.path}'"
-            )))
-          else
-            nestedConflict.foreach: existingRaw =>
-              acc.recordErrors(Vector(ValidationError(
-                pathPath,
-                s"symlink path '${resolvedSymlink.path}' must not collide with symlink path '$existingRaw'"
-              )))
-            val _ = seenLinkPaths.put(normalizedLink, resolvedSymlink.path)
-            recordStrictAncestors(normalizedLink, resolvedSymlink.path, seenStrictAncestors)
-          // Comparing the ends means anything only once each end resolved on its own.
-          val distinctErrors = targetResult.fold(
-            _ => Vector.empty,
-            normalizedTarget =>
-              ResolvedPathValidator.distinctSymlinkEnds(normalizedLink, normalizedTarget, pathPath)
-          )
-          acc.recordErrors(distinctErrors)
-          if distinctErrors.isEmpty then
-            collisionIndex
-              .flatMap(_.installCollision(normalizedLink))
-              .foreach(message => acc.recordErrors(Vector(ValidationError(pathPath, message))))
-        acc.result(resolvedSymlink)
+      case (symlink, index) => resolver.resolveOne(symlink, index)
     ResolvedValue.sequence(resolved)
 
-  private def findNestedSymlinkConflict(
-      normalizedLink: Path,
-      seenLinkPaths: mutable.HashMap[Path, String],
-      seenStrictAncestors: mutable.HashMap[Path, String]
-  ): Option[String] =
-    val parentConflict = Iterator
-      .iterate(normalizedLink.getParent)(_.getParent)
-      .takeWhile(_ != null)
-      .collectFirst(Function.unlift(seenLinkPaths.get))
-    parentConflict.orElse(seenStrictAncestors.get(normalizedLink))
+  private final class SymlinkResolutionState(
+      specPath: String,
+      template: TemplateContext,
+      installDir: String,
+      installRoot: Option[Path],
+      collisionIndex: Option[SymlinkPaths.CollisionIndex]
+  ):
+    private val seenLinkPaths       = mutable.HashMap.empty[Path, String]
+    private val seenStrictAncestors = mutable.HashMap.empty[Path, String]
 
-  private def recordStrictAncestors(
-      normalizedLink: Path,
-      rawPath: String,
-      seenStrictAncestors: mutable.HashMap[Path, String]
-  ): Unit =
-    var ancestor = normalizedLink.getParent
-    while ancestor != null do
-      val _ = seenStrictAncestors.getOrElseUpdate(ancestor, rawPath)
-      ancestor = ancestor.getParent
+    def resolveOne(symlink: SymlinkSpec, index: Int): ResolvedValue[ResolvedSymlink] =
+      val acc        = ResolvedValue.Accumulator()
+      val pathPath   = s"$specPath.symlinks[$index].path"
+      val targetPath = s"$specPath.symlinks[$index].target"
+
+      val interpolatedPath = template.resolve(symlink.path, pathPath)
+      val linkResult       = validateLinkPath(interpolatedPath, pathPath, symlink)
+      linkResult.left.foreach(acc.recordErrors)
+
+      val interpolatedTarget = template.resolve(symlink.target, targetPath)
+      val targetResult       = validateTargetPath(interpolatedTarget, targetPath)
+      targetResult.left.foreach(acc.recordErrors)
+
+      val resolvedSymlink =
+        ResolvedSymlink(interpolatedPath.value, interpolatedTarget.value, symlink.privilege)
+      linkResult.foreach: normalizedLink =>
+        recordLinkConflicts(acc, normalizedLink, targetResult, resolvedSymlink.path, pathPath)
+      acc.result(resolvedSymlink)
+
+    private def validateLinkPath(
+        interpolatedPath: ResolvedValue[String],
+        pathPath: String,
+        symlink: SymlinkSpec
+    ): Either[Vector[ValidationError], Path] =
+      if interpolatedPath.errors.nonEmpty then Left(interpolatedPath.errors)
+      else
+        ResolvedPathValidator.validateAndResolveSymlinkPath(
+          interpolatedPath.value,
+          pathPath,
+          installRoot,
+          installDir,
+          symlink.privilege
+        )
+
+    private def validateTargetPath(
+        interpolatedTarget: ResolvedValue[String],
+        targetPath: String
+    ): Either[Vector[ValidationError], Path] =
+      if interpolatedTarget.errors.nonEmpty then Left(interpolatedTarget.errors)
+      else
+        ResolvedPathValidator.validateAndResolveSymlinkTarget(
+          interpolatedTarget.value,
+          targetPath,
+          installRoot,
+          installDir
+        )
+
+    private def recordLinkConflicts(
+        acc: ResolvedValue.Accumulator,
+        normalizedLink: Path,
+        targetResult: Either[Vector[ValidationError], Path],
+        rawLinkPath: String,
+        pathPath: String
+    ): Unit =
+      if seenLinkPaths.contains(normalizedLink) then
+        acc.recordErrors(Vector(ValidationError(
+          pathPath,
+          s"duplicate symlink path '$rawLinkPath'"
+        )))
+      else
+        findNestedSymlinkConflict(normalizedLink).foreach: existingRaw =>
+          acc.recordErrors(Vector(ValidationError(
+            pathPath,
+            s"symlink path '$rawLinkPath' must not collide with symlink path '$existingRaw'"
+          )))
+        val _ = seenLinkPaths.put(normalizedLink, rawLinkPath)
+        recordStrictAncestors(normalizedLink, rawLinkPath)
+      // Comparing the ends means anything only once each end resolved on its own.
+      val distinctErrors = targetResult.fold(
+        _ => Vector.empty,
+        normalizedTarget =>
+          ResolvedPathValidator.distinctSymlinkEnds(normalizedLink, normalizedTarget, pathPath)
+      )
+      acc.recordErrors(distinctErrors)
+      if distinctErrors.isEmpty then
+        collisionIndex
+          .flatMap(_.installCollision(normalizedLink))
+          .foreach(message => acc.recordErrors(Vector(ValidationError(pathPath, message))))
+
+    private def findNestedSymlinkConflict(normalizedLink: Path): Option[String] =
+      val parentConflict = Iterator
+        .iterate(normalizedLink.getParent)(_.getParent)
+        .takeWhile(_ != null)
+        .collectFirst(Function.unlift(seenLinkPaths.get))
+      parentConflict.orElse(seenStrictAncestors.get(normalizedLink))
+
+    private def recordStrictAncestors(normalizedLink: Path, rawPath: String): Unit =
+      var ancestor = normalizedLink.getParent
+      while ancestor != null do
+        val _ = seenStrictAncestors.getOrElseUpdate(ancestor, rawPath)
+        ancestor = ancestor.getParent
 
   private def resolveStringVector(
       values: Vector[String],
