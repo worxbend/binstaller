@@ -1151,33 +1151,77 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       ))
 
     test(
-      "StatefulRunTracker.onTerminal serializes SavingState events with concurrent prepareOne forks"
+      "StatefulLifecycleHooks.onTerminal serializes SavingState events with concurrent prepareOne forks"
     ):
-      val tempRoot  = tempDirectory("core-stateful-event-serial")
-      val stateFile = "serial.state.json"
-      val config    = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
-      val inHandler = new java.util.concurrent.atomic.AtomicInteger(0)
-      val overlap   = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val sawSaving = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val observer  = new InstallerEventObserver:
+      val tempRoot              = tempDirectory("core-stateful-event-serial")
+      val stateFile             = "serial.state.json"
+      val config                = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+      val inHandler             = new java.util.concurrent.atomic.AtomicInteger(0)
+      val overlap               = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val sawSaving             = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val sawBetaProgress       = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val betaSawSavingSignal   = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val betaJoinedWhileSaving = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val alphaSavingEntered    = new java.util.concurrent.CountDownLatch(1)
+      val betaEmitStarted       = new java.util.concurrent.CountDownLatch(1)
+      val observer              = new InstallerEventObserver:
         def onEvent(event: InstallerEvent): Unit =
           if inHandler.incrementAndGet() > 1 then overlap.set(true)
           try
             event match
-              case InstallerEvent.ToolPhaseChanged(_, InstallerPhase.SavingState, _) =>
+              case InstallerEvent.ToolPhaseChanged(name, InstallerPhase.SavingState, _)
+                  if name.value == "alpha" =>
                 sawSaving.set(true)
-                Thread.sleep(5)
-              case _ => Thread.sleep(2)
+                alphaSavingEntered.countDown()
+                betaJoinedWhileSaving.set(
+                  betaEmitStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                )
+                // Hold the observer while beta concurrently emits DownloadProgress from prepareOne.
+                Thread.sleep(50L)
+              case InstallerEvent.DownloadProgress(name, _, _, _, _, _, _)
+                  if name.value == "beta" => sawBetaProgress.set(true)
+              case _ => ()
           finally
             val _ = inHandler.decrementAndGet()
 
-      val service = statefulService(tempRoot, RoutingBinaryDownloadClient.success)
-      val result  = service.applyWithEvents(
-        applyOptions(config).copy(applyParallelism = parallelism(2)),
-        observer
-      )
+      val coordinatedClient = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          if url.contains("beta") then
+            betaSawSavingSignal.set(
+              alphaSavingEntered.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            betaEmitStarted.countDown()
+            val payload = "beta-binary".getBytes(StandardCharsets.UTF_8)
+            val total   = Some(payload.length.toLong)
+            progressObserver.onProgress(BinaryDownloadProgress.Started(url, total))
+            progressObserver.onProgress(
+              BinaryDownloadProgress.Advanced(url, payload.length.toLong / 2L, total)
+            )
+            progressObserver.onProgress(
+              BinaryDownloadProgress.Finished(url, payload.length.toLong, total)
+            )
+            Right(BinaryDownloadResult(payload, UrlProvenance.direct(url)))
+          else
+            Right(BinaryDownloadResult(
+              "alpha-binary".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+
+      val service = statefulService(tempRoot, coordinatedClient)
+      val result  =
+        try service.applyWithEvents(
+            applyOptions(config).copy(applyParallelism = parallelism(2)),
+            observer
+          )
+        finally alphaSavingEntered.countDown()
       assert(result.status == InstallerRunStatus.Succeeded)
       assert(sawSaving.get())
+      assert(betaSawSavingSignal.get())
+      assert(betaJoinedWhileSaving.get())
+      assert(sawBetaProgress.get())
       assert(!overlap.get())
 
     test("stateful apply strips signed CDN redirect query tokens before persisting apply state"):

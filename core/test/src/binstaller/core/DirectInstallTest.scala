@@ -1408,6 +1408,174 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(prefixDownloaded.iterator().asScala.toVector ==
         Vector("https://example.invalid/first"))
 
+    test(
+      "mixed non-sudo prefix followed by sudo tail streams prefix before sudo barrier and merges outcomes"
+    ):
+      // 1) Success path: non-sudo prefix finalizes on disk before sudo tail downloads, and
+      //    lines, terminalResults, skippedTools, and versionTransitions merge in manifest order.
+      val tempRoot             = tempDirectory("core-mixed-prefix-sudo-merge")
+      val prefixDir            = tempRoot.resolve("prefix")
+      val sudoDir              = tempRoot.resolve("sudo-tool")
+      val postSudoDir          = tempRoot.resolve("post-sudo")
+      val prefixDoneBeforeSudo = java.util.concurrent.atomic.AtomicBoolean(false)
+      val sudoCommands         = scala.collection.mutable.ArrayBuffer.empty[Vector[String]]
+
+      val prefixTool = directTool(prefixDir).copy(
+        name = toolName("prefix"),
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload("https://example.invalid/prefix", "prefix", None, None),
+        executables = Vector(ResolvedExecutable("bin/prefix", None))
+      )
+      val sudoTool = directTool(sudoDir).copy(
+        name = toolName("sudo-tool"),
+        version = ResolvedVersion.Concrete("2.0.0"),
+        download = ResolvedDownload("https://example.invalid/sudo-tool", "sudo-tool", None, None),
+        executables = Vector(ResolvedExecutable("bin/sudo-tool", None)),
+        symlinks = Vector(ResolvedSymlink(
+          tempRoot.resolve("sudo-bin/sudo-tool").toString,
+          "bin/sudo-tool",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      // Pre-install post-sudo as an unchecksummed dynamic tool with matching artifact digest so it
+      // enters the sudo tail and triggers a post-download skip, exercising skippedTools merging.
+      val postSudoBytes = "post-sudo-bytes".getBytes(StandardCharsets.UTF_8)
+      val postSudoSha   = digest(sha256(postSudoBytes))
+      val postSudoBin   = postSudoDir.resolve("bin/post-sudo")
+      Files.createDirectories(postSudoBin.getParent)
+      Files.write(postSudoBin, postSudoBytes)
+      val _ = NioInstalledMetadataStore.writeToStagingDir(
+        postSudoDir,
+        ResolvedVersion.render(ResolvedVersion.DynamicLatestUrl(None)),
+        postSudoSha
+      )
+      val postSudoTool = directTool(postSudoDir).copy(
+        name = toolName("post-sudo"),
+        version = ResolvedVersion.DynamicLatestUrl(None),
+        download = ResolvedDownload("https://example.invalid/post-sudo", "post-sudo", None, None),
+        executables = Vector(ResolvedExecutable("bin/post-sudo", None))
+      )
+
+      val client = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          if url.endsWith("/sudo-tool") then
+            prefixDoneBeforeSudo.set(Files.isRegularFile(prefixDir.resolve("bin/prefix")))
+            Right(BinaryDownloadResult(
+              "sudo-bytes".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+          else if url.endsWith("/post-sudo") then
+            Right(BinaryDownloadResult(postSudoBytes, UrlProvenance.direct(url)))
+          else
+            Right(BinaryDownloadResult(
+              "prefix-bytes".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+
+      val recordingExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          val _ = sudoCommands += spec.argv
+          Right(())
+
+      val policy = ResolvedPolicy.restricted(tempRoot.toString).copy(
+        allowSudoSymlinks = binstaller.config.PolicyOverride.Enabled,
+        allowDynamicLatestUrls = PolicyAllowance.Allowed,
+        allowMissingChecksums = PolicyAllowance.Allowed
+      )
+      val plan   = ResolvedPlan(policy, Vector(prefixTool, sudoTool, postSudoTool))
+      val result = DirectBinaryInstaller(client, InstallFileSystem.nio, recordingExecutor)
+        .installPlanWithContext(
+          plan,
+          ApplyRunContext(
+            policy = plan.policy,
+            redactions = plan.redactions,
+            applyParallelism = parallelism(2)
+          )
+        )
+
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(prefixDoneBeforeSudo.get())
+      assert(sudoCommands.nonEmpty)
+      assert(result.skippedTools == 1)
+      assert(result.terminalResults.map(_.toolName.value) == Vector("prefix", "sudo-tool"))
+      assert(result.terminalResults.forall(!_.isFailed))
+      assert(result.versionTransitions.map(_.toolName.value) ==
+        Vector("prefix", "sudo-tool", "post-sudo"))
+      assert(result.versionTransitions.map(_.outcome) == Vector(
+        VersionTransitionOutcome.Installed,
+        VersionTransitionOutcome.Installed,
+        VersionTransitionOutcome.Skipped
+      ))
+      val prefixLineIdx = result.lines.indexWhere(_.contains("prefix"))
+      val sudoLineIdx   = result.lines.indexWhere(_.contains("sudo-tool"))
+      val postLineIdx   = result.lines.indexWhere(_.contains("post-sudo"))
+      assert(prefixLineIdx >= 0 && sudoLineIdx > prefixLineIdx && postLineIdx > sudoLineIdx)
+
+      // 2) continueOnError = Enabled: a failing non-sudo prefix still proceeds to the sudo tail
+      //    and merges both failed prefix and succeeded tail outcomes in manifest order.
+      val continueRoot = tempDirectory("core-mixed-prefix-sudo-continue")
+      val cPrefix      = prefixTool.copy(installDir = continueRoot.resolve("prefix").toString)
+      val cSudo        = sudoTool.copy(
+        installDir = continueRoot.resolve("sudo-tool").toString,
+        symlinks = Vector(ResolvedSymlink(
+          continueRoot.resolve("sudo-bin/sudo-tool").toString,
+          "bin/sudo-tool",
+          binstaller.config.SymlinkPrivilege.Sudo
+        ))
+      )
+      val cPost = directTool(continueRoot.resolve("post-sudo")).copy(
+        name = toolName("post-sudo"),
+        version = ResolvedVersion.Concrete("3.0.0"),
+        download = ResolvedDownload("https://example.invalid/post-sudo", "post-sudo", None, None),
+        executables = Vector(ResolvedExecutable("bin/post-sudo", None))
+      )
+      val continueClient = new BytesBinaryDownloadClient:
+        protected def bytesFor(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadResult] =
+          if url.endsWith("/prefix") then Left(BinaryDownloadError(url, "prefix failed"))
+          else
+            Right(BinaryDownloadResult(
+              s"bytes-$url".getBytes(StandardCharsets.UTF_8),
+              UrlProvenance.direct(url)
+            ))
+      val continuePolicy = policy.copy(
+        appsDir = continueRoot.toString,
+        continueOnError = binstaller.config.PolicyOverride.Enabled
+      )
+      val continuePlan = ResolvedPlan(continuePolicy, Vector(cPrefix, cSudo, cPost))
+      val continueRes  = DirectBinaryInstaller(
+        continueClient,
+        InstallFileSystem.nio,
+        recordingExecutor
+      ).installPlanWithContext(
+        continuePlan,
+        ApplyRunContext(
+          policy = continuePlan.policy,
+          redactions = continuePlan.redactions,
+          applyParallelism = parallelism(2)
+        )
+      )
+
+      assert(continueRes.status == InstallerRunStatus.Failed)
+      assert(continueRes.skippedTools == 0)
+      assert(continueRes.terminalResults.map(_.toolName.value) ==
+        Vector("prefix", "sudo-tool", "post-sudo"))
+      assert(continueRes.terminalResults.map(_.isFailed) == Vector(true, false, false))
+      assert(continueRes.versionTransitions.map(_.toolName.value) ==
+        Vector("prefix", "sudo-tool", "post-sudo"))
+      assert(continueRes.versionTransitions.map(_.outcome) == Vector(
+        VersionTransitionOutcome.Failed,
+        VersionTransitionOutcome.Installed,
+        VersionTransitionOutcome.Installed
+      ))
+      assert(Files.isRegularFile(continueRoot.resolve("sudo-tool/bin/sudo-tool")))
+      assert(Files.isRegularFile(continueRoot.resolve("post-sudo/bin/post-sudo")))
+
     test("DelegatingInstallFileSystem forwards every InstallFileSystem port method to delegate"):
       val called      = scala.collection.mutable.ArrayBuffer.empty[String]
       val target      = Path.of("/virtual/install")
@@ -1546,11 +1714,6 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(parRes.lines.exists(_.contains("download:")))
       assert(!parRes.lines.exists(_.contains("staging:")))
 
-  // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
-  // there. Printing that keeps a green run from claiming a check it did not make.
-  private def notVerified(test: String, reason: String): Unit =
-    println(s"not verified: $test: $reason")
-
   private def eventually(timeout: Duration)(condition: => Boolean): Boolean =
     val deadline = System.nanoTime() + timeout.toNanos
     while !condition && System.nanoTime() < deadline do Thread.sleep(10L)
@@ -1558,9 +1721,3 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
 
   private def processIsDead(pid: Long): Boolean = eventually(Duration.ofSeconds(2)):
     ProcessHandle.of(pid).map(handle => !handle.isAlive).orElse(true)
-
-  private def backupsOf(installDir: Path): Vector[Path] =
-    Using.resource(Files.list(installDir.getParent)): stream =>
-      stream.iterator().asScala
-        .filter(_.getFileName.toString.startsWith(s".${installDir.getFileName}.backup-"))
-        .toVector

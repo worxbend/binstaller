@@ -950,29 +950,37 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
           assert(release.await(2, TimeUnit.SECONDS))
         throw new IllegalStateException("Shutdown in progress")
 
-      val p1 = Path.of("/tmp/fake-artifact-1")
-      val p2 = Path.of("/tmp/fake-artifact-2")
-      try
-        val f1 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
-          scala.util.Try(registry.register(p1))
-        )
-        assert(entered.await(2, TimeUnit.SECONDS))
-        val f2 = java.util.concurrent.CompletableFuture.supplyAsync(() =>
-          scala.util.Try(registry.register(p2))
-        )
-        // Second caller must wait until first hook attempt completes, never bypassing registration.
-        Thread.sleep(50L)
-        assert(!f2.isDone)
-        release.countDown()
-        assert(
-          f1.get(2, TimeUnit.SECONDS).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
-        )
-        assert(
-          f2.get(2, TimeUnit.SECONDS).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
-        )
-        assert(hookCalls.get() == 2)
-        assert(registry.registeredCount == 0)
-      finally release.countDown()
+      val p1            = Path.of("/tmp/fake-artifact-1")
+      val p2            = Path.of("/tmp/fake-artifact-2")
+      val secondStarted = CountDownLatch(1)
+      Using.resource(java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()): executor =>
+        try
+          val f1 = executor.submit(() => scala.util.Try(registry.register(p1)))
+          assert(entered.await(2, TimeUnit.SECONDS))
+          val f2 = executor.submit(() =>
+            secondStarted.countDown()
+            scala.util.Try(registry.register(p2))
+          )
+          // Second caller must wait until first hook attempt completes, never bypassing registration.
+          assert(secondStarted.await(2, TimeUnit.SECONDS))
+          Thread.sleep(50L)
+          assert(!f2.isDone)
+          release.countDown()
+          assert(
+            f1.get(
+              2,
+              TimeUnit.SECONDS
+            ).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
+          )
+          assert(
+            f2.get(
+              2,
+              TimeUnit.SECONDS
+            ).failed.toOption.exists(_.isInstanceOf[IllegalStateException])
+          )
+          assert(hookCalls.get() == 2)
+          assert(registry.registeredCount == 0)
+        finally release.countDown()
 
     test("BoundedBinaryBodyReader coalesces Advanced progress events by byte and time thresholds"):
       // 40 chunks of 16 KiB = 640 KiB total. With constant clock, only chunk 1 (immediate),

@@ -11,6 +11,8 @@ import utest.*
 
 import java.nio.file.Files
 import java.nio.file.Path
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 private[core] trait CoreTestSupport
     extends TestSuite
@@ -204,6 +206,17 @@ private[core] trait CoreTestSupport
     "dotbot",
     "nerd-font-installer"
   )
+
+  // Root ignores file permissions and umask 077 hides a mode difference, so some checks cannot run
+  // there. Printing that keeps a green run from claiming a check it did not make.
+  protected def notVerified(test: String, reason: String): Unit =
+    println(s"not verified: $test: $reason")
+
+  protected def backupsOf(installDir: Path): Vector[Path] =
+    Using.resource(Files.list(installDir.getParent)): stream =>
+      stream.iterator().asScala
+        .filter(_.getFileName.toString.startsWith(s".${installDir.getFileName}.backup-"))
+        .toVector
 
 /**
  * Per-suite temp directory tracker so concurrently running suites only delete their own paths.

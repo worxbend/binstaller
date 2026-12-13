@@ -686,18 +686,29 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       finally secret.destroy()
 
       // Timeout kills and reaps a slow child process before returning.
-      val pidFile = tempRoot.resolve("child.pid")
-      val slowRes = CommandExecutor.processWithTimeout(java.time.Duration.ofMillis(200)).run(
+      val pidFile   = tempRoot.resolve("child.pid")
+      val startedAt = System.nanoTime()
+      val slowRes   = CommandExecutor.processWithTimeout(java.time.Duration.ofSeconds(1)).run(
         CommandSpec(
-          Vector("sh", "-c", s"echo $$$$ > '${pidFile.toString}'; exec sleep 30"),
+          Vector(
+            "sh",
+            "-c",
+            "printf '%s\\n' \"$$\" > child.pid.tmp && mv child.pid.tmp child.pid; exec sleep 30"
+          ),
           tempRoot,
           CommandEnvironment.baseline
         )
       )
+      val elapsed = java.time.Duration.ofNanos(System.nanoTime() - startedAt)
       assert(slowRes.left.exists(_.message.contains("timed out")))
-      if Files.exists(pidFile) then
-        Files.readString(pidFile).trim.toLongOption.foreach: pid =>
-          assert(!ProcessHandle.of(pid).map(_.isAlive).orElse(false))
+      if !Files.exists(pidFile) then
+        abort(
+          s"expected child.pid to be created before timeout (elapsed=${elapsed.toMillis}ms, result=$slowRes)"
+        )
+      val pid = Files.readString(pidFile).trim.toLongOption.getOrElse(
+        abort(s"expected numeric PID in child.pid, got '${Files.readString(pidFile)}'")
+      )
+      assert(!ProcessHandle.of(pid).map(_.isAlive).orElse(false))
 
     test(
       "RenderSafety.envValue scrubs multiline PATH, redacts LC_TOKEN, and CommandSpec/CommandFailureDetails scrub env keys"

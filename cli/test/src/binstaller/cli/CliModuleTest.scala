@@ -1363,6 +1363,122 @@ object CliModuleTest extends TestSuite:
       assert(!raw.contains("\u001b[2A"))
 
     test(
+      "CliApplyEventRenderer retains row on Downloading phase, retires silently on Completed, and handles Advanced without Started"
+    ):
+      val alpha = ToolName.trusted("alpha")
+      val beta  = ToolName.trusted("beta")
+
+      // 1) ToolPhaseChanged(Downloading) keeps the active download row in activeDownloads.
+      val keepBuf      = StringWriter()
+      val keepRenderer = CliApplyEventRenderer(PrintWriter(keepBuf, true), CliOutputStyle.Ansi)
+      keepRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      keepRenderer.onEvent(InstallerEvent.ToolPhaseChanged(
+        alpha,
+        InstallerPhase.Downloading,
+        Duration.ZERO
+      ))
+      // Because alpha is still active, a subsequent failure renders its failed row instead of a no-op.
+      keepRenderer.onEvent(InstallerEvent.ToolResult(
+        alpha,
+        ToolResultStatus.Failed,
+        None,
+        Some("boom"),
+        Duration.ZERO
+      ))
+      keepRenderer.finish()
+      assert(stripAnsi(keepBuf.toString).contains("❌ failed alpha (1.0.0)"))
+
+      // 2) ToolResult(Completed) silently retires an active row when Finished was missed.
+      val retireBuf      = StringWriter()
+      val retireRenderer = CliApplyEventRenderer(PrintWriter(retireBuf, true), CliOutputStyle.Ansi)
+      retireRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      retireRenderer.onEvent(InstallerEvent.ToolResult(
+        alpha,
+        ToolResultStatus.Completed,
+        Some("/tmp/apps/alpha"),
+        None,
+        Duration.ZERO
+      ))
+      // Starting beta after alpha's silent retirement stays in single-line mode (no 2-row block).
+      retireRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("2.0.0")
+      ))
+      retireRenderer.finish()
+      val retireRaw   = retireBuf.toString
+      val retirePlain = stripAnsi(retireRaw)
+      assert(!retirePlain.contains("✅ completed alpha"))
+      assert(!retirePlain.contains("❌ failed alpha"))
+      assert(!retireRaw.contains("\u001b[2A"))
+
+      // 3) ProgressRowFormatter.renderFailed on an indeterminate row renders red prefix + sliding bar.
+      val formatter = ProgressRowFormatter(CliOutputStyle.Ansi)
+      val indetRow  = DownloadRow(
+        toolName = alpha,
+        url = "https://example.invalid/alpha",
+        downloadedBytes = 4096L,
+        totalBytes = None,
+        status = DownloadProgressStatus.Advanced,
+        version = Some("1.0.0"),
+        animationStep = 3
+      )
+      val failedAnsi  = formatter.renderFailed(indetRow)
+      val failedPlain = stripAnsi(failedAnsi)
+      assert(failedPlain.contains("❌ failed alpha (1.0.0)"))
+      assert(failedPlain.contains("░"))
+      assert(failedPlain.contains("█"))
+      assert(!failedPlain.contains("█" * 30))
+      assert(!failedAnsi.contains("\u001b[32m"))
+
+      // 4) DownloadProgress(Advanced) without a prior Started renders cleanly in both ANSI and Plain.
+      for style <- Vector(CliOutputStyle.Ansi, CliOutputStyle.Plain) do
+        val advBuf      = StringWriter()
+        val advRenderer = CliApplyEventRenderer(PrintWriter(advBuf, true), style)
+        advRenderer.onEvent(InstallerEvent.DownloadProgress(
+          alpha,
+          "https://example.invalid/alpha",
+          50L,
+          Some(100L),
+          DownloadProgressStatus.Advanced,
+          Duration.ZERO,
+          Some("1.0.0")
+        ))
+        advRenderer.onEvent(InstallerEvent.DownloadProgress(
+          alpha,
+          "https://example.invalid/alpha",
+          100L,
+          Some(100L),
+          DownloadProgressStatus.Finished,
+          Duration.ZERO,
+          Some("1.0.0")
+        ))
+        advRenderer.finish()
+        val plain = stripAnsi(advBuf.toString)
+        assert(plain.contains("✅ completed alpha (1.0.0)"))
+        if style.supportsAnsi then assert(plain.contains("50%"))
+
+    test(
       "CliApplyEventRenderer erases vacated rows on silent retirement in concurrent block mode and exits block mode cleanly"
     ):
       val buffer   = StringWriter()

@@ -1,8 +1,28 @@
 package consumer
 
+import binstaller.config.ApiVersion
+import binstaller.config.ArchiveExtract
+import binstaller.config.ArchiveSpec
+import binstaller.config.ArchiveType
+import binstaller.config.BinaryDistributionProfile
+import binstaller.config.BinaryToolSpec
+import binstaller.config.ChecksumAlgorithm
+import binstaller.config.ChecksumSpec
 import binstaller.config.ConfigModule
+import binstaller.config.DownloadSpec
+import binstaller.config.ExecutableMode
+import binstaller.config.ExecutableSpec
+import binstaller.config.InstallPolicy
+import binstaller.config.ManifestKind
+import binstaller.config.ManifestMetadata
+import binstaller.config.PlanEntry
+import binstaller.config.PlanKind
+import binstaller.config.PolicyMode
+import binstaller.config.PolicyOverride
+import binstaller.config.ProfileSpec
 import binstaller.config.Sha256Digest
 import binstaller.config.ToolName
+import binstaller.config.VersionSource
 import binstaller.core.*
 import utest.*
 
@@ -641,6 +661,301 @@ object BinaryInstallerApiTest extends TestSuite:
       expectNpe(BinaryInstaller.use(cfg)(null))
       expectNpe(BinaryInstaller.useWith(fileSystem = null)(_ => ()))
 
+    test("BinaryInstallerConfig.default.with* wires custom boundaries into BinaryInstaller.use"):
+      val digest = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val stateStore = RecordingStateStore()
+      val lockStore  = RecordingLockFileStore()
+      val resOptions =
+        ResolutionOptions(Map("APP_ROOT" -> "/opt/apps"), HostPlatform("linux", "x86_64"))
+      val limits = BinaryDownloadLimits.validated(1024L * 1024L, Duration.ofSeconds(15)) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected limits error: $error")
+      val commandExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] = Right(())
+      val profileSource = ProfileSource.yamlText(profileYaml)
+      var versionReads  = 0
+      val skipFs        = new DelegatingInstallFileSystem(InstallFileSystem.nio):
+        override def isSymbolicLink(path: Path): Boolean                    = false
+        override def isRegularFile(path: Path): Boolean                     = true
+        override def readInstalledVersion(installDir: Path): Option[String] =
+          versionReads += 1
+          if installDir.toString.endsWith("/alpha") then Some("1.0.0") else Some("2.0.0")
+        override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+          val (ver, bin) =
+            if installDir.toString.endsWith("/alpha") then ("1.0.0", "bin/alpha")
+            else ("2.0.0", "bin/beta")
+          Some(InstalledMetadata(ver, digest, Vector(InstalledFileChecksum(bin, digest))))
+        override def verifyInstalledChecksums(installDir: Path, meta: InstalledMetadata): Boolean =
+          true
+
+      val config = BinaryInstallerConfig.default
+        .withSudoCredentials(SudoCredentialProvider.unavailable)
+        .withStateStore(stateStore)
+        .withLockFileStore(lockStore)
+        .withResolutionOptions(resOptions)
+        .withProfileSource(profileSource)
+        .withFileSystem(skipFs)
+        .withCommandExecutor(commandExecutor)
+        .withDownloadLimits(limits)
+
+      assert(config.sudoCredentials == SudoCredentialProvider.unavailable)
+      assert(config.stateStore == stateStore)
+      assert(config.lockFileStore == lockStore)
+      assert(config.resolutionOptions == resOptions)
+      assert(config.profileSource == profileSource)
+      assert(config.fileSystem == skipFs)
+      assert(config.commandExecutor == commandExecutor)
+      assert(config.downloadLimits == limits)
+
+      val equivalent = BinaryInstallerConfig.default
+        .withSudoCredentials(SudoCredentialProvider.unavailable)
+        .withStateStore(stateStore)
+        .withLockFileStore(lockStore)
+        .withResolutionOptions(resOptions)
+        .withProfileSource(profileSource)
+        .withFileSystem(skipFs)
+        .withCommandExecutor(commandExecutor)
+        .withDownloadLimits(limits)
+      assert(config == equivalent)
+      assert(config.hashCode() == equivalent.hashCode())
+
+      BinaryInstaller.use(config): service =>
+        val planned = service.plan(legacyOptions())
+        assert(planned.status == InstallerRunStatus.Succeeded)
+        assert(planned.lines.exists(_.contains("alpha")))
+        assert(planned.lines.exists(_.contains("beta")))
+
+        val typedPlan = service.plan(PlanRequest(
+          ProfileInput.Yaml(profileYaml),
+          ToolSelection(Vector("beta"), Vector.empty)
+        ))
+        assert(typedPlan.map(_.tools.map(_.name.value)) == Right(Vector("beta")))
+
+        // Pre-installed skip proves the configured fileSystem + profileSource run without HTTP.
+        val applied = service.apply(legacyOptions())
+        assert(applied.status == InstallerRunStatus.Succeeded)
+        assert(applied.skippedTools == 2)
+        assert(versionReads >= 2)
+
+    test(
+      "consumer subclass of DelegatingInstallFileSystem forwards overridden and inherited methods"
+    ):
+      val calls       = scala.collection.mutable.ArrayBuffer.empty[String]
+      val target      = Path.of("/virtual/consumer/install")
+      val stage       = StagedInstall(Path.of("/virtual/consumer/stage"), target)
+      val digestValue = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val meta    = InstalledMetadata("1.0.0", digestValue, Vector.empty)
+      val archive = ResolvedArchive(
+        ArchiveSpec(ArchiveType.TarGz, ArchiveExtract(Vector.empty, Vector.empty)),
+        Vector.empty,
+        Vector.empty
+      )
+      val inner = new InstallFileSystem:
+        override def stageDirectBinaryFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            executablePath: String,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          val _ = calls += "stageDirectBinaryFromFile"
+          Right(stage)
+        override def stageArchiveFromFile(
+            installDir: Path,
+            createDirectories: Vector[String],
+            archive: ResolvedArchive,
+            artifact: Path
+        ): Either[InstallFileSystemError.StagingFailed, StagedInstall] =
+          val _ = calls += "stageArchiveFromFile"
+          Right(stage)
+        override def isRegularFile(path: Path): Boolean =
+          val _ = calls += "isRegularFile"
+          true
+        override def isDirectory(path: Path): Boolean =
+          val _ = calls += "isDirectory"
+          true
+        override def isSymbolicLink(path: Path): Boolean =
+          val _ = calls += "isSymbolicLink"
+          false
+        override def existsNonSymlink(path: Path): Boolean =
+          val _ = calls += "existsNonSymlink"
+          true
+        override def symlinkTarget(path: Path): Option[Path] =
+          val _ = calls += "symlinkTarget"
+          Some(target)
+        override def createLocalSymlink(
+            installRoot: Path,
+            path: Path,
+            target: Path
+        ): Either[String, Unit] =
+          val _ = calls += "createLocalSymlink"
+          Right(())
+        override def applyExecutableModes(
+            stagedInstall: StagedInstall,
+            executables: Vector[ExecutableModeRequest]
+        ): Either[InstallFileSystemError.ModeApplicationFailed, Unit] =
+          val _ = calls += "applyExecutableModes"
+          Right(())
+        override def replaceInstall(
+            stagedInstall: StagedInstall
+        ): Either[InstallFileSystemError.ReplacementFailed, Unit] =
+          val _ = calls += "replaceInstall"
+          Right(())
+        override def discardStaged(stagedInstall: StagedInstall): Unit =
+          val _ = calls += "discardStaged"
+        override def writeInstalledMetadata(
+            stagedInstall: StagedInstall,
+            version: String,
+            artifactSha256: Sha256Digest
+        ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
+          val _ = calls += "writeInstalledMetadata"
+          Right(meta)
+        override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
+          val _ = calls += "readInstalledMetadata"
+          Some(meta)
+        override def readInstalledVersion(installDir: Path): Option[String] =
+          val _ = calls += "readInstalledVersion"
+          Some("1.0.0")
+        override def verifyInstalledChecksums(
+            installDir: Path,
+            metadata: InstalledMetadata
+        ): Boolean =
+          val _ = calls += "verifyInstalledChecksums"
+          true
+        override def hasInstalledMetadata(installDir: Path): Boolean =
+          val _ = calls += "hasInstalledMetadata"
+          true
+
+      val decorator = ConsumerDecorator(inner)
+      assert(decorator.stageDirectBinaryFromFile(target, Vector.empty, "bin/a", target) ==
+        Right(stage))
+      assert(decorator.stageArchiveFromFile(target, Vector.empty, archive, target) == Right(stage))
+      assert(decorator.isRegularFile(target))
+      assert(decorator.isDirectory(target))
+      assert(!decorator.isSymbolicLink(target))
+      assert(decorator.existsNonSymlink(target))
+      assert(decorator.symlinkTarget(target) == Some(target))
+      assert(decorator.createLocalSymlink(target, target.resolve("link"), target) == Right(()))
+      assert(decorator.applyExecutableModes(stage, Vector.empty) == Right(()))
+      assert(decorator.replaceInstall(stage) == Right(()))
+      decorator.discardStaged(stage)
+      assert(decorator.writeInstalledMetadata(stage, "1.0.0", digestValue) == Right(meta))
+      assert(decorator.readInstalledMetadata(target) == Some(meta))
+      assert(decorator.readInstalledVersion(target) == Some("1.0.0"))
+      assert(decorator.verifyInstalledChecksums(target, meta))
+      assert(decorator.hasInstalledMetadata(target))
+      assert(decorator.overriddenVersionCalls == 1)
+      assert(calls.toVector == Vector(
+        "stageDirectBinaryFromFile",
+        "stageArchiveFromFile",
+        "isRegularFile",
+        "isDirectory",
+        "isSymbolicLink",
+        "existsNonSymlink",
+        "symlinkTarget",
+        "createLocalSymlink",
+        "applyExecutableModes",
+        "replaceInstall",
+        "discardStaged",
+        "writeInstalledMetadata",
+        "readInstalledMetadata",
+        "readInstalledVersion",
+        "verifyInstalledChecksums",
+        "hasInstalledMetadata"
+      ))
+
+    test(
+      "BinaryDistributionProfile.validated constructs profiles consumable by PlanResolver.resolve"
+    ):
+      val digest = Sha256Digest.fromString(checksum) match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val toolName = ToolName.fromString("gamma") match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected tool name: $error")
+      val mode = ExecutableMode.fromString("0755") match
+        case Right(value) => value
+        case Left(error)  => throw new java.lang.AssertionError(s"unexpected mode: $error")
+      val metadata = ManifestMetadata("programmatic-profile", Map.empty, Map.empty)
+      val policy   = InstallPolicy(
+        mode = PolicyMode.Strict,
+        continueOnError = PolicyOverride.Disabled,
+        appsDir = "/tmp/binstaller-consumer-api/apps",
+        allowSudoSymlinks = PolicyOverride.Disabled,
+        allowDynamicLatestUrls = None,
+        allowMissingChecksums = None,
+        stateFile = None
+      )
+      val entry = PlanEntry(
+        name = toolName,
+        kind = PlanKind.BinaryTool,
+        description = Some("programmatic tool"),
+        when = None,
+        spec = BinaryToolSpec(
+          versionRef = "gamma",
+          installDir = "${appsDir}/gamma",
+          createDirectories = Vector("var/cache"),
+          download = DownloadSpec(
+            url = "https://example.invalid/gamma-${version}",
+            filename = "gamma-${version}",
+            checksum = Some(ChecksumSpec(ChecksumAlgorithm.Sha256, digest)),
+            archive = None
+          ),
+          executables = Vector(ExecutableSpec("bin/gamma", Some(mode))),
+          symlinks = Vector.empty
+        )
+      )
+
+      val validProfile = BinaryDistributionProfile.validated(
+        apiVersion = ApiVersion.V1Alpha1,
+        kind = ManifestKind.BinaryDistributionProfile,
+        metadata = metadata,
+        spec = ProfileSpec(
+          policy = policy,
+          vars = Map.empty,
+          versions = Map("gamma" -> VersionSource.Pinned("3.2.1")),
+          plan = Vector(entry)
+        )
+      )
+      validProfile match
+        case Left(errors) =>
+          throw new java.lang.AssertionError(s"expected valid profile, got $errors")
+        case Right(profile) =>
+          val resolved = PlanResolver.resolve(
+            profile,
+            ResolutionOptions(Map.empty, HostPlatform("linux", "x86_64")),
+            ThrowingHttpTextClient()
+          )
+          resolved match
+            case Left(error) =>
+              throw new java.lang.AssertionError(s"expected resolved plan, got $error")
+            case Right(plan) =>
+              assert(plan.tools.size == 1)
+              val tool = plan.tools.head
+              assert(tool.name == toolName)
+              assert(tool.version == ResolvedVersion.Concrete("3.2.1"))
+              assert(tool.installDir == "/tmp/binstaller-consumer-api/apps/gamma")
+              assert(tool.download.url == "https://example.invalid/gamma-3.2.1")
+              assert(tool.download.checksum.map(_.value) == Some(digest))
+              assert(tool.createDirectories == Vector("var/cache"))
+
+      // Cross-field invariant violation (missing versionRef) fails validation cleanly.
+      val invalidProfile = BinaryDistributionProfile.validated(
+        apiVersion = ApiVersion.V1Alpha1,
+        kind = ManifestKind.BinaryDistributionProfile,
+        metadata = metadata,
+        spec = ProfileSpec(
+          policy = policy,
+          vars = Map.empty,
+          versions = Map.empty,
+          plan = Vector(entry)
+        )
+      )
+      assert(invalidProfile.left.exists(_.exists(_.path.contains("versionRef"))))
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),
@@ -775,3 +1090,11 @@ object BinaryInstallerApiTest extends TestSuite:
 
   private object RecordingStateStore:
     def apply(): RecordingStateStore = new RecordingStateStore
+
+  private final class ConsumerDecorator(underlying: InstallFileSystem)
+      extends DelegatingInstallFileSystem(underlying):
+    var overriddenVersionCalls: Int = 0
+
+    override def readInstalledVersion(installDir: Path): Option[String] =
+      overriddenVersionCalls += 1
+      delegate.readInstalledVersion(installDir)

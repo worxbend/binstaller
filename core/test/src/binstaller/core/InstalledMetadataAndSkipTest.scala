@@ -999,11 +999,35 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       Files.createDirectories(stagingDir.resolve("bin"))
       Files.writeString(stagingDir.resolve("bin/alpha"), "new")
 
-      val throwingFs =
-        NioInstallFileSystemImpl(_ => throw new IllegalStateException("warning sink broke"))
+      val warningInvoked = java.util.concurrent.atomic.AtomicBoolean(false)
+      val throwingFs     = NioInstallFileSystemImpl: _ =>
+        warningInvoked.set(true)
+        throw new IllegalStateException("warning sink broke")
       assert(throwingFs.replaceInstall(StagedInstall(stagingDir, installDir)) == Right(()))
       // resetAge must not follow the moved backup symlink to touch external's mtime.
       assert(Files.getLastModifiedTime(external) == oldMtime)
+
+      // Trigger real backup residue so onWarning is actually invoked and its throw is isolated.
+      val realInstallDir = appsDir.resolve("beta")
+      val oldLocked      = Files.createDirectories(realInstallDir.resolve("locked"))
+      val _              = Files.writeString(oldLocked.resolve("keep"), "data")
+      val betaStaging    = Files.createDirectory(appsDir.resolve(".beta.stage-1"))
+      val _              = Files.writeString(betaStaging.resolve("newfile"), "ok")
+      assert(oldLocked.toFile.setWritable(false))
+      try
+        val cleanupBlocked = !Files.isWritable(oldLocked)
+        assert(throwingFs.replaceInstall(StagedInstall(betaStaging, realInstallDir)) == Right(()))
+        if cleanupBlocked then assert(warningInvoked.get())
+        else
+          notVerified(
+            "StagedReplacement isolates throwing onWarning",
+            "privileged user unlinks inside a read-only directory, so onWarning is not triggered"
+          )
+      finally
+        val _ = oldLocked.toFile.setWritable(true)
+        backupsOf(realInstallDir).foreach: dir =>
+          val _ = dir.resolve("locked").toFile.setWritable(true)
+          val _ = SafePaths.deleteRecursively(dir)
 
       // createLocalSymlink normalizes path and rejects escaping paths.
       val escape = throwingFs.createLocalSymlink(
@@ -1296,6 +1320,174 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(resReinstall.skippedTools == 0)
       assert(downloads.downloadCount == 4)
       assert(Files.isDirectory(cacheDir))
+
+      // 4) Adversarial createDirectories drift: regular file, direct symlink, and symlinked parent
+      //    all invalidate skip and trigger a clean reinstall.
+      Files.delete(cacheDir)
+      Files.writeString(cacheDir, "not-a-directory")
+      val resFileDrift = service.apply(applyOptions(cfgWithCreate))
+      assert(resFileDrift.status == InstallerRunStatus.Succeeded)
+      assert(resFileDrift.skippedTools == 0)
+      assert(downloads.downloadCount == 5)
+      assert(Files.isDirectory(cacheDir, LinkOption.NOFOLLOW_LINKS))
+
+      val externalCache = Files.createDirectory(tempRoot.resolve("external-cache"))
+      Files.delete(cacheDir)
+      Files.createSymbolicLink(cacheDir, externalCache)
+      val resSymlinkDir = service.apply(applyOptions(cfgWithCreate))
+      assert(resSymlinkDir.status == InstallerRunStatus.Succeeded)
+      assert(resSymlinkDir.skippedTools == 0)
+      assert(downloads.downloadCount == 6)
+      assert(!Files.isSymbolicLink(cacheDir))
+      assert(Files.isDirectory(cacheDir, LinkOption.NOFOLLOW_LINKS))
+
+      val externalVar = Files.createDirectories(tempRoot.resolve("external-var/cache")).getParent
+      val varDir      = tempRoot.resolve("apps/alpha/var")
+      val _           = SafePaths.deleteRecursively(varDir)
+      Files.createSymbolicLink(varDir, externalVar)
+      val resSymlinkParent = service.apply(applyOptions(cfgWithCreate))
+      assert(resSymlinkParent.status == InstallerRunStatus.Succeeded)
+      assert(resSymlinkParent.skippedTools == 0)
+      assert(downloads.downloadCount == 7)
+      assert(!Files.isSymbolicLink(varDir))
+      assert(!Files.isSymbolicLink(cacheDir))
+      assert(Files.isDirectory(cacheDir, LinkOption.NOFOLLOW_LINKS))
+
+    test(
+      "InstalledToolProbe enforces root-mapped archive directories and trailing-slash prefix boundaries"
+    ):
+      val tempRoot   = tempDirectory("probe-root-and-prefix")
+      val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val binDir     = Files.createDirectories(installDir.resolve("bin"))
+      Files.writeString(binDir.resolve("alpha"), "alpha-bin")
+      val extraDir = Files.createDirectories(installDir.resolve("share-extra"))
+      Files.writeString(extraDir.resolve("file"), "unrelated-prefix")
+
+      val artifactSha = Sha256Digest.trusted("d" * 64)
+      val binSha      = digest(sha256("alpha-bin".getBytes(StandardCharsets.UTF_8)))
+      val extraSha    = digest(sha256("unrelated-prefix".getBytes(StandardCharsets.UTF_8)))
+
+      // 1) Root-mapped directory (`to: "."`) requires at least one extracted file checksum entry.
+      val rootArchive = ResolvedArchive(
+        binstaller.config.ArchiveSpec(
+          binstaller.config.ArchiveType.TarGz,
+          binstaller.config.ArchiveExtract(
+            Vector.empty,
+            Vector(binstaller.config.ExtractMapping("pkg", "."))
+          )
+        ),
+        Vector.empty,
+        Vector(ResolvedExtractMapping("pkg", "."))
+      )
+      val rootTool = directTool(installDir).copy(
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload(
+          "https://example.invalid/alpha.tar.gz",
+          "alpha.tar.gz",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          Some(rootArchive)
+        ),
+        executables = Vector.empty
+      )
+      // Empty fileChecksums -> fails coverage check even with matching version and artifact digest.
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.versionFileName),
+        InstalledMetadata.renderVersionFile("1.0.0")
+      )
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.checksumFileName),
+        InstalledMetadata.renderChecksumFile(artifactSha, Vector.empty)
+      )
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(rootTool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.isPostDownloadUpToDate(
+        rootTool,
+        artifactSha,
+        InstallFileSystem.nio
+      ))
+
+      // Non-empty fileChecksums matching on-disk files -> skips cleanly.
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.checksumFileName),
+        InstalledMetadata.renderChecksumFile(
+          artifactSha,
+          Vector(InstalledFileChecksum("bin/alpha", binSha))
+        )
+      )
+      assert(InstalledToolProbe.isPreDownloadUpToDate(rootTool, InstallFileSystem.nio))
+      assert(InstalledToolProbe.isPostDownloadUpToDate(
+        rootTool,
+        artifactSha,
+        InstallFileSystem.nio
+      ))
+
+      // 2) Directory mapping `to: share` must NOT be satisfied by `share-extra/file`.
+      val shareArchive = ResolvedArchive(
+        binstaller.config.ArchiveSpec(
+          binstaller.config.ArchiveType.TarGz,
+          binstaller.config.ArchiveExtract(
+            Vector(binstaller.config.ExtractMapping("pkg/alpha", "bin/alpha")),
+            Vector(binstaller.config.ExtractMapping("pkg/share", "share"))
+          )
+        ),
+        Vector(ResolvedExtractMapping("pkg/alpha", "bin/alpha")),
+        Vector(ResolvedExtractMapping("pkg/share", "share"))
+      )
+      val shareTool = directTool(installDir).copy(
+        version = ResolvedVersion.Concrete("1.0.0"),
+        download = ResolvedDownload(
+          "https://example.invalid/alpha.tar.gz",
+          "alpha.tar.gz",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          Some(shareArchive)
+        ),
+        executables = Vector(ResolvedExecutable("bin/alpha", None))
+      )
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.checksumFileName),
+        InstalledMetadata.renderChecksumFile(
+          artifactSha,
+          Vector(
+            InstalledFileChecksum("bin/alpha", binSha),
+            InstalledFileChecksum("share-extra/file", extraSha)
+          )
+        )
+      )
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(shareTool, InstallFileSystem.nio))
+      assert(!InstalledToolProbe.isPostDownloadUpToDate(
+        shareTool,
+        artifactSha,
+        InstallFileSystem.nio
+      ))
+
+      // Adding an actual file under `share/` satisfies the `share/` directory prefix.
+      val shareDir = Files.createDirectories(installDir.resolve("share"))
+      Files.writeString(shareDir.resolve("help"), "help-body")
+      val helpSha = digest(sha256("help-body".getBytes(StandardCharsets.UTF_8)))
+      Files.writeString(
+        installDir.resolve(InstalledMetadata.checksumFileName),
+        InstalledMetadata.renderChecksumFile(
+          artifactSha,
+          Vector(
+            InstalledFileChecksum("bin/alpha", binSha),
+            InstalledFileChecksum("share-extra/file", extraSha),
+            InstalledFileChecksum("share/help", helpSha)
+          )
+        )
+      )
+      assert(InstalledToolProbe.isPreDownloadUpToDate(shareTool, InstallFileSystem.nio))
+      assert(InstalledToolProbe.isPostDownloadUpToDate(
+        shareTool,
+        artifactSha,
+        InstallFileSystem.nio
+      ))
 
     test(
       "InstalledToolProbe short-circuits dynamic tools, version mismatches, and missing artifacts before reading or hashing checksums"
