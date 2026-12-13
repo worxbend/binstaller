@@ -6,25 +6,31 @@ import scala.collection.immutable.VectorMap
 
 private[config] object ManifestDecoder:
 
+  private[config] val apiVersionEnum =
+    YamlEnum(ApiVersion.values.toVector, ApiVersion.V1Alpha1, _.value)
+
+  private[config] val manifestKindEnum =
+    YamlEnum(ManifestKind.values.toVector, ManifestKind.BinaryDistributionProfile, _.value)
+
+  private[config] val policyModeEnum =
+    YamlEnum(PolicyMode.values.toVector, PolicyMode.Developer, _.value)
+
+  private[config] val dynamicVersionKindEnum =
+    YamlEnum(DynamicVersionKind.values.toVector, DynamicVersionKind.LatestUrl, _.value)
+
+  private[config] val versionResolverKindEnum =
+    YamlEnum(VersionResolverKind.values.toVector, VersionResolverKind.HttpText, _.value)
+
+  private[config] val planKindEnum =
+    YamlEnum(PlanKind.values.toVector, PlanKind.BinaryTool, _.value)
+
   def decode(value: YamlValue): DecodeResult[BinaryDistributionProfile] =
     DecodeResult.accumulateFrom(asMap(value, "$")): (root, acc) =>
       acc.reportIssues(unknownKeyErrors(root, "$", Set("apiVersion", "kind", "metadata", "spec")))
-      val apiVersion = acc(enumValue(
-        requiredString(root, "apiVersion", "apiVersion"),
-        "apiVersion",
-        ApiVersion.values.toVector,
-        ApiVersion.V1Alpha1,
-        _.value
-      ))
-      val kind = acc(enumValue(
-        requiredString(root, "kind", "kind"),
-        "kind",
-        ManifestKind.values.toVector,
-        ManifestKind.BinaryDistributionProfile,
-        _.value
-      ))
-      val metadata = acc(decodeMetadata(requiredMap(root, "metadata", "metadata")))
-      val spec     = acc(decodeSpec(requiredMap(root, "spec", "spec")))
+      val apiVersion = acc(requiredEnum(root, "apiVersion", "apiVersion", apiVersionEnum))
+      val kind       = acc(requiredEnum(root, "kind", "kind", manifestKindEnum))
+      val metadata   = acc(decodeMetadata(requiredMap(root, "metadata", "metadata")))
+      val spec       = acc(decodeSpec(requiredMap(root, "spec", "spec")))
       BinaryDistributionProfile(
         apiVersion = apiVersion,
         kind = kind,
@@ -64,13 +70,7 @@ private[config] object ManifestDecoder:
           "stateFile"
         )
       ))
-      val mode = acc(optionalEnumValue(
-        optionalString(map, "mode", "spec.policy.mode"),
-        "spec.policy.mode",
-        PolicyMode.values.toVector,
-        PolicyMode.Developer,
-        _.value
-      ))
+      val mode            = acc(optionalEnum(map, "mode", "spec.policy.mode", policyModeEnum))
       val continueOnError = acc(
         optionalBoolean(map, "continueOnError", "spec.policy.continueOnError", default = false)
           .map(PolicyOverride.fromBoolean)
@@ -143,13 +143,7 @@ private[config] object ManifestDecoder:
       path: String
   ): DecodeResult[VersionSource] = DecodeResult.accumulateFrom(input): (map, acc) =>
     acc.reportIssues(unknownKeyErrors(map, path, Set("type", "note")))
-    val kind = acc(enumValue(
-      requiredString(map, "type", s"$path.type"),
-      s"$path.type",
-      DynamicVersionKind.values.toVector,
-      DynamicVersionKind.LatestUrl,
-      _.value
-    ))
+    val kind = acc(requiredEnum(map, "type", s"$path.type", dynamicVersionKindEnum))
     val note = acc(optionalString(map, "note", s"$path.note"))
     VersionSource.Dynamic(kind, note)
 
@@ -158,14 +152,8 @@ private[config] object ManifestDecoder:
       path: String
   ): DecodeResult[VersionSource] = DecodeResult.accumulateFrom(input): (map, acc) =>
     acc.reportIssues(unknownKeyErrors(map, path, Set("type", "url")))
-    val kind = acc(enumValue(
-      requiredString(map, "type", s"$path.type"),
-      s"$path.type",
-      VersionResolverKind.values.toVector,
-      VersionResolverKind.HttpText,
-      _.value
-    ))
-    val url = acc(requiredString(map, "url", s"$path.url"))
+    val kind = acc(requiredEnum(map, "type", s"$path.type", versionResolverKindEnum))
+    val url  = acc(requiredString(map, "url", s"$path.url"))
     VersionSource.Resolver(kind, url)
 
   private def decodePlan(input: DecodeResult[Vector[YamlValue]]): DecodeResult[Vector[PlanEntry]] =
@@ -182,14 +170,8 @@ private[config] object ManifestDecoder:
         path,
         Set("name", "kind", "description", "when", "spec")
       ))
-      val name = acc(requiredToolName(map, "name", ManifestPath.planEntryName(index)))
-      val kind = acc(enumValue(
-        requiredString(map, "kind", s"$path.kind"),
-        s"$path.kind",
-        PlanKind.values.toVector,
-        PlanKind.BinaryTool,
-        _.value
-      ))
+      val name        = acc(requiredToolName(map, "name", ManifestPath.planEntryName(index)))
+      val kind        = acc(requiredEnum(map, "kind", s"$path.kind", planKindEnum))
       val description = acc(optionalString(map, "description", s"$path.description"))
       val when        = acc(optionalWhen(map, s"$path.when"))
       val spec        = acc(ToolSpecDecoder.decodeBinaryToolSpec(

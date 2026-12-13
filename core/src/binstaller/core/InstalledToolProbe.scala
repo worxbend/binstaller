@@ -26,40 +26,11 @@ private[core] object InstalledToolProbe:
       root: Path,
       fileSystem: InstallPathProbe
   ): Either[ToolInstallError, Unit] =
-    verifyExecutablesUnderNormalized(tool, root.toAbsolutePath.normalize(), fileSystem)
-
-  private def verifyExecutablesUnderNormalized(
-      tool: ResolvedTool,
-      normalizedRoot: Path,
-      fileSystem: InstallPathProbe
-  ): Either[ToolInstallError, Unit] =
-    if fileSystem.isSymbolicLink(normalizedRoot) then
-      Left(ToolInstallError.StagingFailed(
-        tool.name,
-        "install directory must not be a symbolic link"
-      ))
-    else
-      tool.executables.iterator
-        .map: executable =>
-          SafePaths
-            .resolveInsideNormalized(normalizedRoot, executable.path)
-            .left.map(message => ToolInstallError.StagingFailed(tool.name, message))
-            .flatMap: path =>
-              if !SafePaths.hasSymlinkSegmentWith(
-                  normalizedRoot,
-                  path,
-                  fileSystem.isSymbolicLink
-                ) &&
-                fileSystem.isRegularFile(path)
-              then Right(())
-              else Left(ToolInstallError.MissingExecutable(tool.name, executable.path))
-        .collectFirst:
-          case Left(error) => error
-        .toLeft(())
+    PathProbe(tool, root.toAbsolutePath.normalize(), fileSystem).verifyExecutables
 
   /** Whether every declared symlink resolves to its expected target under `tool.installDir`. */
   def symlinksMatch(tool: ResolvedTool, fileSystem: InstallPathProbe): Boolean =
-    symlinksMatchUnder(tool, normalizedInstallRoot(tool), fileSystem)
+    PathProbe(tool, normalizedInstallRoot(tool), fileSystem).symlinksMatch
 
   /** How strictly on-disk metadata must be verified for stateful resume skips. */
   enum MetadataVerification:
@@ -87,7 +58,10 @@ private[core] object InstalledToolProbe:
       fileSystem: InstallPathProbe & InstalledMetadataPort,
       appsDir: Option[Path] = None
   ): Boolean = preDownloadExpectedVersion(tool).exists: expectedVersion =>
-    isUpToDate(tool, expectedVersion, fileSystem, appsDir)(configuredChecksumMatches(tool, _))
+    failClosedProbe:
+      metadataProbe(tool, fileSystem).isUpToDate(expectedVersion, appsDir)(
+        configuredChecksumMatches(tool, _)
+      )
 
   /**
    * Whether `tool` is already installed and matches a freshly downloaded artifact digest.
@@ -100,12 +74,10 @@ private[core] object InstalledToolProbe:
       artifactSha256: Sha256Digest,
       fileSystem: InstallPathProbe & InstalledMetadataPort,
       appsDir: Option[Path] = None
-  ): Boolean = isUpToDate(
-    tool,
-    ResolvedVersion.render(tool.version),
-    fileSystem,
-    appsDir
-  )(_.artifactSha256 == artifactSha256)
+  ): Boolean = failClosedProbe:
+    metadataProbe(tool, fileSystem).isUpToDate(ResolvedVersion.render(tool.version), appsDir)(
+      _.artifactSha256 == artifactSha256
+    )
 
   /**
    * Whether `tool`'s installed files, directories, symlinks, and metadata satisfy state-resume skip
@@ -117,10 +89,7 @@ private[core] object InstalledToolProbe:
       metadataVerification: MetadataVerification,
       appsDir: Option[Path] = None
   ): Boolean = failClosedProbe:
-    val installDir = normalizedInstallRoot(tool)
-    !hasIntermediateSymlink(appsDir, installDir, fileSystem) &&
-    artifactsAndLinksPresent(tool, installDir, fileSystem) &&
-    verifyMetadata(tool, installDir, fileSystem, metadataVerification)
+    metadataProbe(tool, fileSystem).isStatefulInstallPresent(metadataVerification, appsDir)
 
   /**
    * Whether on-disk metadata exists and agrees with `tool` under a non-symlink `installDir`.
@@ -131,8 +100,7 @@ private[core] object InstalledToolProbe:
   def metadataConsistent(
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort
-  ): Boolean =
-    verifyMetadata(tool, normalizedInstallRoot(tool), fileSystem, MetadataVerification.Required)
+  ): Boolean = metadataProbe(tool, fileSystem).verifyMetadata(MetadataVerification.Required)
 
   /**
    * Whether on-disk metadata agrees with `tool` when any metadata file is present.
@@ -145,31 +113,12 @@ private[core] object InstalledToolProbe:
   def metadataConsistentIfPresent(
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort
-  ): Boolean =
-    verifyMetadata(tool, normalizedInstallRoot(tool), fileSystem, MetadataVerification.IfPresent)
+  ): Boolean = metadataProbe(tool, fileSystem).verifyMetadata(MetadataVerification.IfPresent)
 
-  private def isUpToDate(
+  private def metadataProbe(
       tool: ResolvedTool,
-      expectedVersion: String,
-      fileSystem: InstallPathProbe & InstalledMetadataPort,
-      appsDir: Option[Path]
-  )(checksumMatches: InstalledMetadata => Boolean): Boolean = failClosedProbe:
-    val installDir = normalizedInstallRoot(tool)
-    !hasIntermediateSymlink(appsDir, installDir, fileSystem) &&
-    metadataMatches(
-      tool,
-      installDir,
-      expectedVersion,
-      fileSystem,
-      beforeFullCheck = artifactsAndLinksPresent(tool, installDir, fileSystem)
-    )(checksumMatches)
-
-  private def hasIntermediateSymlink(
-      appsDir: Option[Path],
-      normalizedInstallDir: Path,
-      fileSystem: InstallPathProbe
-  ): Boolean = appsDir.exists: root =>
-    SafePaths.hasIntermediateSymlinkUnder(root, normalizedInstallDir, fileSystem.isSymbolicLink)
+      fileSystem: InstallPathProbe & InstalledMetadataPort
+  ): MetadataProbe = MetadataProbe(tool, normalizedInstallRoot(tool), fileSystem)
 
   private def failClosedProbe(check: => Boolean): Boolean =
     try check
@@ -178,37 +127,125 @@ private[core] object InstalledToolProbe:
   private def normalizedInstallRoot(tool: ResolvedTool): Path =
     Path.of(tool.installDir).toAbsolutePath.normalize()
 
-  private def verifyMetadata(
+  private final class PathProbe(
       tool: ResolvedTool,
-      normalizedInstallDir: Path,
-      fileSystem: InstallPathProbe & InstalledMetadataPort,
-      verification: MetadataVerification
-  ): Boolean =
-    if fileSystem.isSymbolicLink(normalizedInstallDir) then false
-    else if !fileSystem.hasInstalledMetadata(normalizedInstallDir) then
-      verification == MetadataVerification.IfPresent
-    else
-      metadataMatches(
-        tool,
-        normalizedInstallDir,
-        ResolvedVersion.render(tool.version),
-        fileSystem
-      )(configuredChecksumMatches(tool, _))
+      normalizedRoot: Path,
+      fileSystem: InstallPathProbe
+  ):
 
-  private def metadataMatches(
+    def verifyExecutables: Either[ToolInstallError, Unit] =
+      if fileSystem.isSymbolicLink(normalizedRoot) then
+        Left(ToolInstallError.StagingFailed(
+          tool.name,
+          "install directory must not be a symbolic link"
+        ))
+      else
+        tool.executables.iterator
+          .map: executable =>
+            SafePaths
+              .resolveInsideNormalized(normalizedRoot, executable.path)
+              .left.map(message => ToolInstallError.StagingFailed(tool.name, message))
+              .flatMap: path =>
+                if !SafePaths.hasSymlinkSegmentWith(
+                    normalizedRoot,
+                    path,
+                    fileSystem.isSymbolicLink
+                  ) &&
+                  fileSystem.isRegularFile(path)
+                then Right(())
+                else Left(ToolInstallError.MissingExecutable(tool.name, executable.path))
+          .collectFirst:
+            case Left(error) => error
+          .toLeft(())
+
+    def artifactsAndLinksPresent: Boolean = verifyExecutables.isRight &&
+      executableModesMatch &&
+      createDirectoriesPresent &&
+      symlinksMatch
+
+    def symlinksMatch: Boolean = tool.symlinks.forall(installedSymlinkMatches)
+
+    def hasIntermediateSymlink(appsDir: Option[Path]): Boolean = appsDir.exists: root =>
+      SafePaths.hasIntermediateSymlinkUnder(root, normalizedRoot, fileSystem.isSymbolicLink)
+
+    private def executableModesMatch: Boolean = tool.executables.forall: executable =>
+      SafePaths.resolveInsideNormalized(normalizedRoot, executable.path).exists: resolved =>
+        val expected = ExecutableInstallMode.fromConfig(executable.mode).permissions
+        fileSystem.posixPermissions(resolved).forall(_ == expected)
+
+    private def createDirectoriesPresent: Boolean =
+      if tool.createDirectories.isEmpty then true
+      else if fileSystem.isSymbolicLink(normalizedRoot) then false
+      else
+        tool.createDirectories.forall: relative =>
+          SafePaths.resolveInsideNormalized(normalizedRoot, relative).exists: dir =>
+            !SafePaths.hasSymlinkSegmentWith(normalizedRoot, dir, fileSystem.isSymbolicLink) &&
+              fileSystem.isDirectory(dir)
+
+    private def installedSymlinkMatches(symlink: ResolvedSymlink): Boolean =
+      // A link that apply would refuse to create cannot be in place, so a `Left` never matches.
+      val expectedEnds =
+        for
+          path   <- SymlinkPaths.linkPath(normalizedRoot, symlink.path, symlink.privilege)
+          target <- SymlinkPaths.target(normalizedRoot, symlink.target)
+          _      <- SymlinkPaths.distinctEnds(path, target)
+        yield path -> target
+      expectedEnds.exists: (path, expected) =>
+        val safeParent = symlink.privilege match
+          case SymlinkPrivilege.Sudo => true
+          case SymlinkPrivilege.User =>
+            val parent = Option(path.getParent).getOrElse(normalizedRoot)
+            !fileSystem.isSymbolicLink(normalizedRoot) &&
+            !SafePaths.hasSymlinkSegmentWith(normalizedRoot, parent, fileSystem.isSymbolicLink)
+        safeParent && fileSystem.symlinkTarget(path).exists: actualRaw =>
+          val actual =
+            if actualRaw.isAbsolute then actualRaw.normalize()
+            else Option(path.getParent).getOrElse(normalizedRoot).resolve(actualRaw).normalize()
+          actual == expected
+
+  private final class MetadataProbe(
       tool: ResolvedTool,
-      normalizedInstallDir: Path,
-      expectedVersion: String,
-      fileSystem: InstalledMetadataPort,
-      beforeFullCheck: => Boolean = true
-  )(checksumMatches: InstalledMetadata => Boolean): Boolean =
-    fileSystem.readInstalledVersion(normalizedInstallDir).contains(expectedVersion) &&
-      beforeFullCheck &&
-      fileSystem.readInstalledMetadata(normalizedInstallDir).exists: installed =>
+      normalizedRoot: Path,
+      fileSystem: InstallPathProbe & InstalledMetadataPort
+  ):
+    private val pathProbe = PathProbe(tool, normalizedRoot, fileSystem)
+
+    def isUpToDate(
+        expectedVersion: String,
+        appsDir: Option[Path]
+    )(checksumMatches: InstalledMetadata => Boolean): Boolean =
+      !pathProbe.hasIntermediateSymlink(appsDir) &&
+        matchesVersion(expectedVersion) &&
+        pathProbe.artifactsAndLinksPresent &&
+        matchesFullMetadata(expectedVersion)(checksumMatches)
+
+    def isStatefulInstallPresent(
+        metadataVerification: MetadataVerification,
+        appsDir: Option[Path]
+    ): Boolean = !pathProbe.hasIntermediateSymlink(appsDir) &&
+      pathProbe.artifactsAndLinksPresent &&
+      verifyMetadata(metadataVerification)
+
+    def verifyMetadata(verification: MetadataVerification): Boolean =
+      if fileSystem.isSymbolicLink(normalizedRoot) then false
+      else if !fileSystem.hasInstalledMetadata(normalizedRoot) then
+        verification == MetadataVerification.IfPresent
+      else
+        val expectedVersion = ResolvedVersion.render(tool.version)
+        matchesVersion(expectedVersion) &&
+        matchesFullMetadata(expectedVersion)(configuredChecksumMatches(tool, _))
+
+    private def matchesVersion(expectedVersion: String): Boolean =
+      fileSystem.readInstalledVersion(normalizedRoot).contains(expectedVersion)
+
+    private def matchesFullMetadata(
+        expectedVersion: String
+    )(checksumMatches: InstalledMetadata => Boolean): Boolean =
+      fileSystem.readInstalledMetadata(normalizedRoot).exists: installed =>
         installed.version == expectedVersion &&
           checksumMatches(installed) &&
           declaredFilesCoveredByMetadata(tool, installed) &&
-          fileSystem.verifyInstalledChecksums(normalizedInstallDir, installed)
+          fileSystem.verifyInstalledChecksums(normalizedRoot, installed)
 
   private def declaredFilesCoveredByMetadata(
       tool: ResolvedTool,
@@ -278,65 +315,3 @@ private[core] object InstalledToolProbe:
 
   private def configuredChecksumMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.download.checksum.forall(expected => installed.artifactSha256 == expected.value)
-
-  private def artifactsAndLinksPresent(
-      tool: ResolvedTool,
-      normalizedRoot: Path,
-      fileSystem: InstallPathProbe
-  ): Boolean = verifyExecutablesUnderNormalized(tool, normalizedRoot, fileSystem).isRight &&
-    executableModesMatchUnder(tool, normalizedRoot, fileSystem) &&
-    createDirectoriesPresentUnder(tool, normalizedRoot, fileSystem) &&
-    symlinksMatchUnder(tool, normalizedRoot, fileSystem)
-
-  private def executableModesMatchUnder(
-      tool: ResolvedTool,
-      normalizedRoot: Path,
-      fileSystem: InstallPathProbe
-  ): Boolean = tool.executables.forall: executable =>
-    SafePaths.resolveInsideNormalized(normalizedRoot, executable.path).exists: resolved =>
-      val expected = ExecutableInstallMode.fromConfig(executable.mode).permissions
-      fileSystem.posixPermissions(resolved).forall(_ == expected)
-
-  private def createDirectoriesPresentUnder(
-      tool: ResolvedTool,
-      normalizedRoot: Path,
-      fileSystem: InstallPathProbe
-  ): Boolean =
-    if tool.createDirectories.isEmpty then true
-    else if fileSystem.isSymbolicLink(normalizedRoot) then false
-    else
-      tool.createDirectories.forall: relative =>
-        SafePaths.resolveInsideNormalized(normalizedRoot, relative).exists: dir =>
-          !SafePaths.hasSymlinkSegmentWith(normalizedRoot, dir, fileSystem.isSymbolicLink) &&
-            fileSystem.isDirectory(dir)
-
-  private def symlinksMatchUnder(
-      tool: ResolvedTool,
-      normalizedRoot: Path,
-      fileSystem: InstallPathProbe
-  ): Boolean = tool.symlinks.forall(installedSymlinkMatches(normalizedRoot, _, fileSystem))
-
-  private def installedSymlinkMatches(
-      installRoot: Path,
-      symlink: ResolvedSymlink,
-      fileSystem: InstallPathProbe
-  ): Boolean =
-    // A link that apply would refuse to create cannot be in place, so a `Left` never matches.
-    val expectedEnds =
-      for
-        path   <- SymlinkPaths.linkPath(installRoot, symlink.path, symlink.privilege)
-        target <- SymlinkPaths.target(installRoot, symlink.target)
-        _      <- SymlinkPaths.distinctEnds(path, target)
-      yield path -> target
-    expectedEnds.exists: (path, expected) =>
-      val safeParent = symlink.privilege match
-        case SymlinkPrivilege.Sudo => true
-        case SymlinkPrivilege.User =>
-          val parent = Option(path.getParent).getOrElse(installRoot)
-          !fileSystem.isSymbolicLink(installRoot) &&
-          !SafePaths.hasSymlinkSegmentWith(installRoot, parent, fileSystem.isSymbolicLink)
-      safeParent && fileSystem.symlinkTarget(path).exists: actualRaw =>
-        val actual =
-          if actualRaw.isAbsolute then actualRaw.normalize()
-          else Option(path.getParent).getOrElse(installRoot).resolve(actualRaw).normalize()
-        actual == expected

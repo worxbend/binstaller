@@ -16,9 +16,15 @@ private[core] object LockFileBuilder:
     if path == null then Left(LockCommandError.InvalidPath("<null>", "path must not be null"))
     else
       val normalized = path.toAbsolutePath.normalize()
-      if Option(normalized.getFileName).isEmpty then
-        Left(LockCommandError.InvalidPath(path.toString, "path must name a file"))
-      else Right(normalized)
+      if namesFilePath(path, normalized) then Right(normalized)
+      else Left(LockCommandError.InvalidPath(path.toString, "path must name a file"))
+
+  def namesFilePath(raw: Path, normalized: Path): Boolean = hasFileName(raw) &&
+    hasFileName(raw.normalize()) && hasFileName(normalized)
+
+  private def hasFileName(path: Path): Boolean = Option(path.getFileName).map(_.toString).exists:
+    name =>
+      name.nonEmpty && name != "." && name != ".."
 
   def parseOutputPath(rawPath: String): Either[LockCommandError.InvalidPath, Path] =
     LegacyPathParser

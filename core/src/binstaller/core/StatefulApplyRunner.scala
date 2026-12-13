@@ -14,6 +14,32 @@ private[core] object StatefulApplyRunner:
       stateStore: ApplyStateStore,
       eventContext: InstallerEventContext
   ): InstallerResult = StatePathResolver.selected(options, prepared.plan) match
+    case None => runWithResolvedState(options, prepared, None, installer, stateStore, eventContext)
+    case Some(rawPath) =>
+      // State files are intentionally CWD-local filenames only; this prevents a profile or CLI
+      // option from writing outside the working directory or targeting an install path.
+      StatePathResolver.resolveInStore(rawPath, stateStore) match
+        case Left(error) => InstallerResult(
+            Vector(ApplyStateError.render(error, prepared.plan.redactions)),
+            InstallerRunStatus.Failed
+          )
+        case Right(resolvedPath) => runWithResolvedState(
+            options,
+            prepared,
+            Some(ResolvedStateFile(rawPath, resolvedPath)),
+            installer,
+            stateStore,
+            eventContext
+          )
+
+  private[core] def runWithResolvedState(
+      options: InstallerOptions,
+      prepared: PreparedPlan,
+      resolvedStateFile: Option[ResolvedStateFile],
+      installer: DirectBinaryInstaller,
+      stateStore: ApplyStateStore,
+      eventContext: InstallerEventContext
+  ): InstallerResult = resolvedStateFile match
     case None => installer.installPlanWithContext(
         prepared.plan,
         ApplyRunContext(
@@ -26,20 +52,20 @@ private[core] object StatefulApplyRunner:
           hooks = ApplyLifecycleHooks.stateless
         )
       )
-    case Some(path) =>
-      val safePath = RenderSafety.display(path, prepared.plan.redactions)
+    case Some(ResolvedStateFile(rawPath, statePath)) =>
+      val safePath = RenderSafety.display(rawPath, prepared.plan.redactions)
       eventContext.emit(InstallerEvent.LogLine(
         None,
-        RenderSafety.display(s"state file: $path", prepared.plan.redactions),
+        RenderSafety.display(s"state file: $rawPath", prepared.plan.redactions),
         _
       ))
       eventContext.emit(InstallerEvent.StateLoading(safePath, _))
-      loadInitialState(path, options.resetState, prepared, stateStore) match
+      loadInitialState(statePath, options.resetState, prepared, stateStore) match
         case Left(error) => InstallerResult(
             Vector(ApplyStateError.render(error, prepared.plan.redactions)),
             InstallerRunStatus.Failed
           )
-        case Right((statePath, state)) =>
+        case Right(state) =>
           val session = StatefulRunSession(statePath, state, prepared, options, stateStore)
           runWithState(session, installer, eventContext)
 
@@ -52,24 +78,18 @@ private[core] object StatefulApplyRunner:
   )
 
   private def loadInitialState(
-      rawPath: String,
+      statePath: Path,
       resetState: ResetState,
       prepared: PreparedPlan,
       stateStore: ApplyStateStore
-  ): Either[ApplyStateError, (Path, ApplyState)] =
-    for
-      // State files are intentionally CWD-local filenames only; this prevents a profile or CLI
-      // option from writing outside the working directory or targeting an install path, and
+  ): Either[ApplyStateError, ApplyState] = resetState match
+    case ResetState.Enabled =>
+      Right(ApplyState.empty(prepared.profileName, prepared.manifestFingerprint))
+    case ResetState.Disabled =>
       // NioApplyStateStore.load enforces `followLinks = false` so symlinks are rejected on read.
-      path  <- StatePathResolver.resolveInStore(rawPath, stateStore)
-      state <- resetState match
-        case ResetState.Enabled => Right(
-            ApplyState.empty(prepared.profileName, prepared.manifestFingerprint)
-          )
-        case ResetState.Disabled => ApplyStateStoreOps.load(stateStore, path).flatMap:
-            case None => Right(ApplyState.empty(prepared.profileName, prepared.manifestFingerprint))
-            case Some(state) => validateState(path, state, prepared)
-    yield path -> state
+      ApplyStateStoreOps.load(stateStore, statePath).flatMap:
+        case None => Right(ApplyState.empty(prepared.profileName, prepared.manifestFingerprint))
+        case Some(state) => validateState(statePath, state, prepared)
 
   private def validateState(
       path: Path,

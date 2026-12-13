@@ -18,10 +18,10 @@ final class DirectBinaryInstaller(
   val _ = Objects.requireNonNull(commandExecutor, "commandExecutor must not be null")
   val _ = Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
 
-  private val pipeline =
-    ToolInstallPipeline(downloadClient, fileSystem, commandExecutor, sudoCredentials)
-
-  private val coordinator = ToolApplyCoordinator(pipeline, fileSystem)
+  private val preparer    = ToolArtifactPreparer(downloadClient, fileSystem)
+  private val finalizer   = ToolInstallFinalizer(fileSystem, commandExecutor, sudoCredentials)
+  private val pipeline    = ToolInstallPipeline(preparer, finalizer)
+  private val coordinator = ToolApplyCoordinator(preparer, finalizer, fileSystem)
 
   /**
    * Install every tool in an already-resolved plan and render terminal result lines.
@@ -71,9 +71,6 @@ final class DirectBinaryInstaller(
 
 /** Constructors and managed-resource scopes for [[DirectBinaryInstaller]]. */
 object DirectBinaryInstaller:
-
-  private[core] def preflight(plan: ResolvedPlan): Option[ApplyPreflightError] =
-    ToolApplyCoordinator.preflight(plan)
 
   /**
    * Production installer wired to JDK downloads, NIO staging, and bounded process execution.

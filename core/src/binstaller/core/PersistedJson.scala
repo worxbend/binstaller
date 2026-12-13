@@ -117,7 +117,8 @@ private[core] object PersistedJson:
   /**
    * Wrap a uPickle `ReadWriter` so `null` aborts both decoding and encoding instead of bypassing
    * `bimap` or producing `null` for required domain values, and run `validate` on every non-null
-   * value to reject `null` in required non-`Option` fields or collection elements.
+   * value to reject `null` in required fields, optional `Some(null)` values, or collection
+   * elements.
    *
    * uPickle's `OptionReader` and `OptionWriter` intercept JSON `null` / `None` before delegating to
    * the inner codec, so optional fields keep their existing JSON `null` compatibility.
@@ -144,6 +145,13 @@ private[core] object PersistedJson:
 
   def requireField(value: AnyRef, fieldName: String): Unit =
     if value == null then throw upickle.core.Abort(s"field '$fieldName' must not be null")
+
+  def requireOptionField(value: Option[?], fieldName: String): Unit =
+    requireField(value, fieldName)
+    value match
+      case Some(inner) if inner.asInstanceOf[AnyRef] == null =>
+        throw upickle.core.Abort(s"field '$fieldName' must not contain null")
+      case _ => ()
 
   def requireVectorElements[A <: AnyRef](values: Vector[A], fieldName: String): Unit =
     requireField(values, fieldName)

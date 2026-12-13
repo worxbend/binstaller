@@ -105,9 +105,9 @@ object ApplyState:
     PersistedJson.strictReadWriter(macroRW[ApplyStateTool], "apply state tool"): tool =>
       PersistedJson.requireField(tool.name, "name")
       PersistedJson.requireField(tool.status, "status")
-      PersistedJson.requireField(tool.installDir, "installDir")
-      PersistedJson.requireField(tool.message, "message")
-      PersistedJson.requireField(tool.download, "download")
+      PersistedJson.requireOptionField(tool.installDir, "installDir")
+      PersistedJson.requireOptionField(tool.message, "message")
+      PersistedJson.requireOptionField(tool.download, "download")
 
   /** JSON codec for the complete apply state. */
   given ReadWriter[ApplyState] =

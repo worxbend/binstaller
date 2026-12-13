@@ -34,18 +34,18 @@ private[core] final class PreparationResources extends ToolPreparationTracker:
   override def onStageCreated(stagedInstall: StagedInstall): Unit =
     val _ = ownedStages.add(stagedInstall)
 
-  def discardPrepared(prepared: PreparedToolResult, pipeline: ToolInstallPipeline): Unit =
+  def discardPrepared(prepared: PreparedToolResult, preparer: ToolArtifactPreparer): Unit =
     prepared match
       case PreparedToolResult.Ready(_, stagedInstall, _, _) =>
-        pipeline.discardOwnedStage(stagedInstall)
+        preparer.discardOwnedStage(stagedInstall)
         val _ = ownedStages.remove(stagedInstall)
       case PreparedToolResult.Skipped(_, _, _) | PreparedToolResult.Failed(_, _, _) => ()
 
-  def discardRemainingStages(pipeline: ToolInstallPipeline): Unit =
+  def discardRemainingStages(preparer: ToolArtifactPreparer): Unit =
     val iter = ownedStages.iterator()
     while iter.hasNext do
       val stagedInstall = iter.next()
-      pipeline.discardOwnedStage(stagedInstall)
+      preparer.discardOwnedStage(stagedInstall)
       iter.remove()
 
   def emitCancelledDownloads(tools: Vector[ResolvedTool], context: ApplyRunContext): Unit =
@@ -86,7 +86,7 @@ private[core] object OrderedToolPreparer:
 
   def runInOrder[A](
       tools: Vector[ResolvedTool],
-      pipeline: ToolInstallPipeline,
+      preparer: ToolArtifactPreparer,
       context: ApplyRunContext,
       resources: PreparationResources,
       initial: A,
@@ -103,7 +103,7 @@ private[core] object OrderedToolPreparer:
       val result = supervised:
         val slots    = Semaphore(parallelism)
         val inFlight = Channel.withCapacity[(Int, Fork[Option[PreparedToolResult]])](parallelism)
-        val _        = fork(launchPreparations(tools, pipeline, slots, inFlight, prep))
+        val _        = fork(launchPreparations(tools, preparer, slots, inFlight, prep))
         drainInOrder(slots, inFlight, prep.firstFailedIndex, initial)(onPrepared)
       completedNormally = true
       result
@@ -141,7 +141,7 @@ private[core] object OrderedToolPreparer:
 
   private def launchPreparations(
       tools: Vector[ResolvedTool],
-      pipeline: ToolInstallPipeline,
+      preparer: ToolArtifactPreparer,
       slots: Semaphore,
       inFlight: Channel[(Int, Fork[Option[PreparedToolResult]])],
       prep: PreparationContext
@@ -151,7 +151,7 @@ private[core] object OrderedToolPreparer:
         slots.acquire()
         if prep.failFast && index > prep.firstFailedIndex.get() then slots.release()
         else
-          val task = fork(prepareOne(tool, index, pipeline, prep))
+          val task = fork(prepareOne(tool, index, preparer, prep))
           inFlight.send(index -> task)
       inFlight.done()
     catch
@@ -162,12 +162,12 @@ private[core] object OrderedToolPreparer:
   private def prepareOne(
       tool: ResolvedTool,
       index: Int,
-      pipeline: ToolInstallPipeline,
+      preparer: ToolArtifactPreparer,
       prep: PreparationContext
   ): Option[PreparedToolResult] =
     if prep.failFast && index > prep.firstFailedIndex.get() then None
     else
-      val prepared = pipeline.prepareTool(tool, prep.prepareOptions)
+      val prepared = preparer.prepareTool(tool, prep.prepareOptions)
       if prep.failFast then
         prepared match
           case _: PreparedToolResult.Failed =>

@@ -11,6 +11,8 @@ import scala.util.control.NonFatal
 
 private[core] final case class InstallerRunStatistics(installed: Int, failed: Int, skipped: Int)
 
+private[core] final case class ResolvedStateFile(rawPath: String, resolvedPath: Path)
+
 private[core] object InstallerRunStatistics:
 
   def fromResult(result: InstallerResult): InstallerRunStatistics =
@@ -33,7 +35,7 @@ private[core] final class ResolvingBinaryInstallerService(
 
   private final case class PreparedEventedRun(
       prepared: PreparedPlan,
-      statePath: Option[String],
+      stateFile: Option[ResolvedStateFile],
       safeStatePath: Option[String],
       lockedProvenance: Option[LockedApplyProvenance]
   )
@@ -64,7 +66,7 @@ private[core] final class ResolvingBinaryInstallerService(
     val validOptions  = validateEventedOptions(options)
     val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
     executeEventedRun(validOptions, validObserver): (run, _) =>
-      PlanRenderer.render(run.prepared.plan, run.statePath, run.lockedProvenance)
+      PlanRenderer.render(run.prepared.plan, run.stateFile.map(_.rawPath), run.lockedProvenance)
 
   def applyWithEvents(
       options: InstallerOptions,
@@ -73,7 +75,14 @@ private[core] final class ResolvingBinaryInstallerService(
     val validOptions  = validateEventedOptions(options)
     val validObserver = Objects.requireNonNull(eventObserver, "eventObserver must not be null")
     executeEventedRun(validOptions, validObserver): (run, eventContext) =>
-      StatefulApplyRunner.run(validOptions, run.prepared, installer, stateStore, eventContext)
+      StatefulApplyRunner.runWithResolvedState(
+        validOptions,
+        run.prepared,
+        run.stateFile,
+        installer,
+        stateStore,
+        eventContext
+      )
 
   def versions(options: InstallerOptions): InstallerResult =
     val validOptions = validateSelectionOptions(options)
@@ -139,13 +148,14 @@ private[core] final class ResolvingBinaryInstallerService(
         .left.map(error => failed(renderLockCommandError(error), eventContext))
       prepared <- resolveSelectedPreparedPlan(options)
         .left.map(error => failed(renderError(error), eventContext))
-      statePath <- validatedStatePath(options, prepared.plan)
+      stateFile <- validatedStatePath(options, prepared.plan)
         .left.map(error => failed(renderStateError(error), eventContext))
       validatedLock <- validateLockIfRequested(parsedLockPath, prepared)
         .left.map(error => failed(renderLockedApplyError(error), eventContext))
     yield
       val lockedPrepared = validatedLock.fold(prepared)(_.applyTo(prepared))
-      val safeStatePath  = statePath.map(RenderSafety.display(_, lockedPrepared.plan.redactions))
+      val safeStatePath  =
+        stateFile.map(file => RenderSafety.display(file.rawPath, lockedPrepared.plan.redactions))
       eventContext.emit(InstallerEvent.PlanReady(
         lockedPrepared.plan.tools.map(_.name),
         safeStatePath,
@@ -153,7 +163,7 @@ private[core] final class ResolvingBinaryInstallerService(
       ))
       PreparedEventedRun(
         lockedPrepared,
-        statePath,
+        stateFile,
         safeStatePath,
         validatedLock.map(_.provenance)
       )
@@ -189,7 +199,8 @@ private[core] final class ResolvingBinaryInstallerService(
       case NonFatal(error) => Left(profileInput match
           case ProfileInput.File(path) if path != null =>
             ConfigLoadError.ReadFailed(path, Diagnostics.describe(error))
-          case _ => ConfigLoadError.ParseFailed(Diagnostics.describe(error)))
+          case ProfileInput.File(_) | ProfileInput.Yaml(_) | null =>
+            ConfigLoadError.ParseFailed(Diagnostics.describe(error)))
 
   private def prepare(
       loadedProfile: Either[ConfigLoadError, BinaryDistributionProfile],
@@ -219,9 +230,11 @@ private[core] final class ResolvingBinaryInstallerService(
   private def validatedStatePath(
       options: InstallerOptions,
       plan: ResolvedPlan
-  ): Either[ApplyStateError.InvalidPath, Option[String]] =
+  ): Either[ApplyStateError.InvalidPath, Option[ResolvedStateFile]] =
     StatePathResolver.selected(options, plan).fold(Right(None)): rawPath =>
-      StatePathResolver.resolveInStore(rawPath, stateStore).map(_ => Some(rawPath))
+      StatePathResolver
+        .resolveInStore(rawPath, stateStore)
+        .map(resolvedPath => Some(ResolvedStateFile(rawPath, resolvedPath)))
 
   private def renderStateError(error: ApplyStateError): InstallerResult = InstallerResult(
     Vector(ApplyStateError.render(error, resolutionOptions.redactions)),
@@ -270,11 +283,7 @@ private[core] final class ResolvingBinaryInstallerService(
       options: InstallerOptions
   ): Either[LockCommandError, Option[Path]] = options.lockedApply match
     case LockedApplyMode.Disabled => Right(None)
-    case LockedApplyMode.Enabled  => LegacyPathParser
-        .parse(options.lockPath)
-        .left
-        .map(invalid => LockCommandError.InvalidPath(invalid.path, invalid.message))
-        .map(Some(_))
+    case LockedApplyMode.Enabled  => LockFileBuilder.parseOutputPath(options.lockPath).map(Some(_))
 
   private def validateLockIfRequested(
       parsedLockPath: Option[Path],

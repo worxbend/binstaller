@@ -15,7 +15,6 @@ import java.io.OutputStream
 import java.io.PrintWriter
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.nio.file.Path
 import scala.util.Try
 import scala.util.control.NonFatal
 
@@ -79,34 +78,6 @@ private[cli] object TerminalSudoCredentialProvider:
 
   /** Hard cap on interactive password length; bounds the caller-owned read buffer. */
   private[cli] val maxPasswordBytes: Int = 4096
-
-  private[cli] val sttyTimeoutMillis: Long = TtyEchoControl.sttyTimeoutMillis
-
-  private[cli] val trustedSttyPaths: Vector[String] = TtyEchoControl.trustedSttyPaths
-
-  private[cli] def resolveSttyExecutable(
-      candidates: Vector[String] = trustedSttyPaths
-  ): String = TtyEchoControl.resolveSttyExecutable(candidates)
-
-  private[cli] def minimalEnvironment(
-      env: Map[String, String] = sys.env
-  ): Map[String, String] = TtyEchoControl.minimalEnvironment(env)
-
-  private[cli] def withDeferredInterrupt[A](body: => A): A =
-    TtyEchoControl.withDeferredInterrupt(body)
-
-  private[cli] def withEchoRestoreHook[A](
-      setEcho: Boolean => Either[String, Unit],
-      registerShutdownHook: Thread => Unit,
-      unregisterShutdownHook: Thread => Unit
-  )(body: => A): A =
-    TtyEchoControl.withEchoRestoreHook(setEcho, registerShutdownHook, unregisterShutdownHook)(body)
-
-  private[cli] def runBoundedProcess(
-      argv: Vector[String],
-      inputFile: Option[Path],
-      timeoutMillis: Long
-  ): Either[String, Unit] = TtyEchoControl.runBoundedProcess(argv, inputFile, timeoutMillis)
 
   private[cli] def withDevTtyStreams(
       openInput: () => InputStream,

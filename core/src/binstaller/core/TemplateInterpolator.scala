@@ -156,6 +156,17 @@ private[core] object PlanTemplates:
       Vector(ValidationError(path, s"version '$name' must not have leading or trailing whitespace"))
     else Vector.empty
 
+  private def isHttpWhitespace(ch: Char): Boolean = ch == ' ' || ch == '\t' || ch == '\r' ||
+    ch == '\n'
+
+  def trimHttpWhitespace(value: String): String =
+    var start = 0
+    var end   = value.length
+    while start < end && isHttpWhitespace(value.charAt(start)) do start += 1
+    while end > start && isHttpWhitespace(value.charAt(end - 1)) do end -= 1
+    if start == 0 && end == value.length then value
+    else value.substring(start, end)
+
   def httpsUrlErrors(value: String, path: String): Vector[ValidationError] =
     RuntimeUrl.httpsUri(value) match
       case Right(_)      => Vector.empty

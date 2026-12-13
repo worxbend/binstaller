@@ -1761,32 +1761,14 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("metadata-interrupt")
       Files.writeString(tempRoot.resolve("file.bin"), "hello world")
 
-      val metaInterrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val metaWorker      = new Thread(() =>
-        Thread.currentThread().interrupt()
-        try
-          val _ = NioInstalledMetadataStore.computeFileChecksums(tempRoot)
-        catch case _: InterruptedException => metaInterrupted.set(true)
-      )
-      metaWorker.start()
-      metaWorker.join(5000L)
-      assert(!metaWorker.isAlive)
-      assert(metaInterrupted.get())
+      assertInterruptedOnWorker():
+        val _ = NioInstalledMetadataStore.computeFileChecksums(tempRoot)
 
-      val shaInterrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val shaWorker      = new Thread(() =>
-        Thread.currentThread().interrupt()
-        try
-          val _ = Sha256.digestStream(
-            java.io.ByteArrayInputStream("hello world".getBytes(StandardCharsets.UTF_8)),
-            1024L
-          )
-        catch case _: InterruptedException => shaInterrupted.set(true)
-      )
-      shaWorker.start()
-      shaWorker.join(5000L)
-      assert(!shaWorker.isAlive)
-      assert(shaInterrupted.get())
+      assertInterruptedOnWorker():
+        val _ = Sha256.digestStream(
+          java.io.ByteArrayInputStream("hello world".getBytes(StandardCharsets.UTF_8)),
+          1024L
+        )
 
     test("InstalledToolProbe passes normalized installDir paths consistently across probe methods"):
       val tempRoot     = tempDirectory("probe-normalized-path")

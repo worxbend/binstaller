@@ -152,11 +152,11 @@ object LockFile:
   given ReadWriter[LockFileTool] =
     PersistedJson.strictReadWriter(macroRW[LockFileTool], "lock tool"): tool =>
       PersistedJson.requireField(tool.name, "name")
-      PersistedJson.requireField(tool.resolvedVersion, "resolvedVersion")
-      PersistedJson.requireField(tool.versionProvenance, "versionProvenance")
+      PersistedJson.requireOptionField(tool.resolvedVersion, "resolvedVersion")
+      PersistedJson.requireOptionField(tool.versionProvenance, "versionProvenance")
       PersistedJson.requireField(tool.downloadProvenance, "downloadProvenance")
-      PersistedJson.requireField(tool.sizeBytes, "sizeBytes")
-      PersistedJson.requireField(tool.checksum, "checksum")
+      PersistedJson.requireOptionField(tool.sizeBytes, "sizeBytes")
+      PersistedJson.requireOptionField(tool.checksum, "checksum")
 
   /** JSON codec for complete lock files. */
   given ReadWriter[LockFile] =
@@ -220,7 +220,9 @@ private[core] object NioLockFileStore extends LockFileStore:
     if path == null then Left(LockFileError.WriteFailed(null, "lock path must not be null"))
     else
       val normalized = path.toAbsolutePath.normalize()
-      if lockFile == null then
+      if !LockFileBuilder.namesFilePath(path, normalized) then
+        Left(LockFileError.WriteFailed(normalized, "path must name a file"))
+      else if lockFile == null then
         Left(LockFileError.WriteFailed(normalized, "lock file must not be null"))
       else
         PersistedJson.writeJsonAtomically(normalized, lockFile)

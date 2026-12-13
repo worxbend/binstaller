@@ -4,6 +4,15 @@ import binstaller.config.YamlDecode.*
 
 private[config] object ToolSpecDecoder:
 
+  private[config] val checksumAlgorithmEnum =
+    YamlEnum(ChecksumAlgorithm.values.toVector, ChecksumAlgorithm.Sha256, _.value)
+
+  private[config] val checksumDiscoveryKindEnum =
+    YamlEnum(ChecksumDiscoveryKind.values.toVector, ChecksumDiscoveryKind.Sha256Sum, _.value)
+
+  private[config] val archiveTypeEnum =
+    YamlEnum(ArchiveType.values.toVector, ArchiveType.Zip, _.value)
+
   def decodeBinaryToolSpec(
       input: DecodeResult[YamlMap],
       entryPath: String
@@ -63,13 +72,8 @@ private[config] object ToolSpecDecoder:
             path,
             Set("algorithm", "value", "discover")
           ))
-          val algorithm = acc(enumValue(
-            requiredString(checksumMap, "algorithm", s"$path.algorithm"),
-            s"$path.algorithm",
-            ChecksumAlgorithm.values.toVector,
-            ChecksumAlgorithm.Sha256,
-            _.value
-          ))
+          val algorithm =
+            acc(requiredEnum(checksumMap, "algorithm", s"$path.algorithm", checksumAlgorithmEnum))
           val rawChecksum = acc(optionalString(checksumMap, "value", s"$path.value"))
           val discover    = acc(optionalChecksumDiscovery(checksumMap, s"$path.discover"))
           // Which keys the user wrote decides the "value or discover" shape rules, not what they
@@ -99,13 +103,7 @@ private[config] object ToolSpecDecoder:
       path: String
   ): DecodeResult[Option[ChecksumDiscoverySpec]] =
     optionalBlock(map, "discover", path, Set("type", "url", "file")): (sourceMap, acc) =>
-      val kind = acc(enumValue(
-        requiredString(sourceMap, "type", s"$path.type"),
-        s"$path.type",
-        ChecksumDiscoveryKind.values.toVector,
-        ChecksumDiscoveryKind.Sha256Sum,
-        _.value
-      ))
+      val kind = acc(requiredEnum(sourceMap, "type", s"$path.type", checksumDiscoveryKindEnum))
       val url  = acc(requiredString(sourceMap, "url", s"$path.url"))
       val file = acc(optionalString(sourceMap, "file", s"$path.file"))
       ChecksumDiscoverySpec(kind, url, file)
@@ -120,14 +118,8 @@ private[config] object ToolSpecDecoder:
 
   private def optionalArchive(map: YamlMap, path: String): DecodeResult[Option[ArchiveSpec]] =
     optionalBlock(map, "archive", path, Set("type", "extract")): (archiveMap, acc) =>
-      val archiveType = acc(enumValue(
-        requiredString(archiveMap, "type", s"$path.type"),
-        s"$path.type",
-        ArchiveType.values.toVector,
-        ArchiveType.Zip,
-        _.value
-      ))
-      val extract =
+      val archiveType = acc(requiredEnum(archiveMap, "type", s"$path.type", archiveTypeEnum))
+      val extract     =
         acc(decodeArchiveExtract(requiredMap(archiveMap, "extract", s"$path.extract"), path))
       ArchiveSpec(archiveType, extract)
 

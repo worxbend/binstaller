@@ -22,8 +22,6 @@ private[core] object SymlinkOwnershipValidator:
       normalizedLink: Path
   )
 
-  private final case class OrderedMessage(order: Int, message: String)
-
   def validate(
       indexedTools: Vector[IndexedResolvedTool],
       bystanderRawDirs: Vector[BystanderInstallDir]
@@ -82,26 +80,13 @@ private[core] object SymlinkOwnershipValidator:
       installDirs: PathOwnerIndex[ToolName]
   ): Vector[ValidationError] =
     val rawSymlinkPath = link.symlink.path
-    val insideMatches  = installDirs
-      .ownersAtOrAbove(link.normalizedLink)
-      .filter(_.owner != ownerName)
-      .map: matched =>
-        OrderedMessage(
-          matched.order,
-          s"symlink path '$rawSymlinkPath' must not target tool '${matched.owner.value}' installDir"
-        )
-    val ancestorMatches = installDirs
-      .ownersStrictlyBelow(link.normalizedLink)
-      .filter(_.owner != ownerName)
-      .map: matched =>
-        OrderedMessage(
-          matched.order,
-          s"symlink path '$rawSymlinkPath' must not collide with ancestor of tool '${matched.owner.value}' installDir"
-        )
-    (insideMatches ++ ancestorMatches)
-      .toVector
-      .sortBy(_.order)
-      .map(matched => ValidationError(errorPath, matched.message))
+    installDirs.orderedOverlaps(link.normalizedLink)(_ != ownerName).map: overlap =>
+      val message = overlap.kind match
+        case PathOverlapKind.AtOrAbove =>
+          s"symlink path '$rawSymlinkPath' must not target tool '${overlap.owner.value}' installDir"
+        case PathOverlapKind.StrictlyBelow =>
+          s"symlink path '$rawSymlinkPath' must not collide with ancestor of tool '${overlap.owner.value}' installDir"
+      ValidationError(errorPath, message)
 
   private def normalizedPath(raw: String): Option[Path] =
     Try(Path.of(raw).toAbsolutePath.normalize()).toOption

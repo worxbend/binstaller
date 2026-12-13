@@ -60,9 +60,9 @@ object InstalledMetadata:
       fileChecksums: Vector[InstalledFileChecksum]
   ): String =
     val validArtifact  = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
-    val validChecksums = Objects.requireNonNull(fileChecksums, "fileChecksums must not be null")
+    val validChecksums = requireValidFileChecksums(fileChecksums)
     val writer         = StringWriter()
-    writeChecksumFile(writer, validArtifact, validChecksums)
+    writeValidatedChecksumFile(writer, validArtifact, validChecksums)
     writer.toString
 
   /**
@@ -75,6 +75,29 @@ object InstalledMetadata:
 
   /** Stream `.binstaller-checksum` directly into `writer` as the single wire-format encoder. */
   private[core] def writeChecksumFile(
+      writer: Writer,
+      artifactSha256: Sha256Digest,
+      fileChecksums: Vector[InstalledFileChecksum]
+  ): Unit =
+    val validWriter    = Objects.requireNonNull(writer, "writer must not be null")
+    val validArtifact  = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
+    val validChecksums = requireValidFileChecksums(fileChecksums)
+    writeValidatedChecksumFile(validWriter, validArtifact, validChecksums)
+
+  private def requireValidFileChecksums(
+      fileChecksums: Vector[InstalledFileChecksum]
+  ): Vector[InstalledFileChecksum] =
+    val validChecksums = Objects.requireNonNull(fileChecksums, "fileChecksums must not be null")
+    validChecksums.foreach: entry =>
+      val validEntry = Objects.requireNonNull(entry, "fileChecksums must not contain null entries")
+      val _          = Objects.requireNonNull(
+        validEntry.relativePath,
+        "fileChecksum.relativePath must not be null"
+      )
+      val _ = Objects.requireNonNull(validEntry.sha256, "fileChecksum.sha256 must not be null")
+    validChecksums
+
+  private def writeValidatedChecksumFile(
       writer: Writer,
       artifactSha256: Sha256Digest,
       fileChecksums: Vector[InstalledFileChecksum]

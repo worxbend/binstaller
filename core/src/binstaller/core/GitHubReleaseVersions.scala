@@ -77,9 +77,11 @@ private[core] object GitHubReleaseVersions:
     fetched.flatMap(parseLatestTag)
 
   private def parseLatestTag(json: String): Either[String, String] =
-    Try(ujson.read(json)("tag_name").str.trim) match
-      case Success(value) if value.nonEmpty => Right(value)
-      case Success(_)                       => Left("empty tag_name")
+    Try(PlanTemplates.trimHttpWhitespace(ujson.read(json)("tag_name").str)) match
+      case Success(value) if value.isEmpty                        => Left("empty tag_name")
+      case Success(value) if value.exists(Character.isISOControl) =>
+        Left("tag_name contains control characters")
+      case Success(value) => Right(value)
       case Failure(error) => Left(s"invalid GitHub release JSON: ${Diagnostics.describe(error)}")
 
 private[core] final case class GitHubReleaseCandidate(

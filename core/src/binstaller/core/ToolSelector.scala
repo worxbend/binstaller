@@ -15,20 +15,6 @@ private[core] object ToolSelector:
     hostEntriesForNormalized(plan, HostPlatform.normalized(host.osFamily, host.architecture))
 
   /**
-   * Narrow the host entries to the ones `--only` and `--skip` keep.
-   *
-   * This works on the manifest, before anything is resolved. A deselected tool then costs no
-   * request, and a failure in its version source or its fields cannot fail the run. Its installDir
-   * is still compared with the selected ones; see `PlanResolver.resolve`.
-   */
-  def select(
-      plan: Vector[PlanEntry],
-      host: HostPlatform,
-      selection: ToolSelection
-  ): Either[ResolvePlanError.SelectionFailed, Vector[IndexedPlanEntry]] =
-    partitionForHost(plan, host, selection).map(_._1)
-
-  /**
    * Validate `selection` against `plan` for `host` and partition host-matching entries into
    * `(selected, bystanders)` in manifest order.
    */

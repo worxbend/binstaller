@@ -32,8 +32,10 @@ private[core] final class RemoteArtifactResolver(httpTextClient: HttpTextClient)
         ResolvedValue.valid(HttpTextResponse("", UrlProvenance.direct(resolvedUrl.value)))
       else
         fetchText(resolvedUrl.value) match
-          case Right(response) => ResolvedValue.valid(response.copy(text = response.text.trim))
-          case Left(error)     => ResolvedValue.invalid(
+          case Right(response) => ResolvedValue.valid(
+              response.copy(text = PlanTemplates.trimHttpWhitespace(response.text))
+            )
+          case Left(error) => ResolvedValue.invalid(
               HttpTextResponse(
                 "",
                 error.provenance.getOrElse(UrlProvenance.direct(resolvedUrl.value))

@@ -1568,3 +1568,330 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       assert(output == "before-interrupt")
       assert(stream.closed.get())
       assert(!Thread.currentThread().isInterrupted)
+
+    test(
+      "binstaller plan redacts sensitive runtime variables containing single quotes in symlink commands and checksum provenance"
+    ):
+      val secret        = "tok'en-secret-42"
+      val escapedSecret = secret.replace("'", "'\"'\"'")
+      val yaml          = s"""apiVersion: binstaller.io/v1alpha1
+                             |kind: BinaryDistributionProfile
+                             |metadata:
+                             |  name: single-quote-secret-plan
+                             |spec:
+                             |  policy:
+                             |    appsDir: /tmp/apps-$${DEPLOY_TOKEN}
+                             |    allowSudoSymlinks: true
+                             |  vars: {}
+                             |  versions:
+                             |    alpha: "1.0.0"
+                             |  plan:
+                             |    - name: alpha
+                             |      kind: binary-tool
+                             |      spec:
+                             |        versionRef: alpha
+                             |        installDir: $${appsDir}/alpha
+                             |        download:
+                             |          url: https://example.invalid/$${DEPLOY_TOKEN}/alpha
+                             |          filename: alpha
+                             |          checksum:
+                             |            algorithm: sha256
+                             |            value: ${"a" * 64}
+                             |        executables:
+                             |          - path: bin/alpha
+                             |        symlinks:
+                             |          - path: bin/link-$${DEPLOY_TOKEN}
+                             |            target: bin/alpha
+                             |          - path: /usr/local/bin/alpha-$${DEPLOY_TOKEN}
+                             |            target: bin/alpha
+                             |            sudo: true
+                             |""".stripMargin
+      val service = testResolvingService(
+        resolutionOptions = ResolutionOptions(
+          Map("DEPLOY_TOKEN" -> secret),
+          HostPlatform("linux", "x86_64")
+        ),
+        profileSource = ProfileSource.yamlText(yaml)
+      )
+
+      val result = service.plan(applyOptions(Path.of("inline-single-quote-secret.yaml")))
+      val output = result.lines.mkString("\n")
+
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(!output.contains(secret))
+      assert(!output.contains(escapedSecret))
+      assert(
+        output.contains(
+          "[local] ln -sfn '/tmp/apps-<redacted>/alpha/bin/alpha' '/tmp/apps-<redacted>/alpha/bin/link-<redacted>'"
+        )
+      )
+      assert(
+        output.contains(
+          "[sudo risk] sudo ln -sfn '/tmp/apps-<redacted>/alpha/bin/alpha' '/usr/local/bin/alpha-<redacted>'"
+        )
+      )
+
+      // PlanRenderer also redacts secrets in checksum provenance and tolerates null plan.redactions.
+      val digest         = binstaller.config.Sha256Digest.trusted("b" * 64)
+      val discoveredTool = directTool(Path.of("/tmp/apps/alpha")).copy(
+        download = ResolvedDownload(
+          url = s"https://example.invalid/$secret/alpha",
+          filename = "alpha",
+          checksum = Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            digest,
+            ResolvedChecksumSource.Discovered(
+              url = s"https://example.invalid/$secret/SHA256SUMS",
+              file = s"alpha-$secret",
+              provenance = UrlProvenance(
+                initialUrl = s"https://example.invalid/$secret/SHA256SUMS",
+                finalUrl = s"https://cdn.example.invalid/$secret/SHA256SUMS",
+                redirects = Vector(UrlRedirectHop(
+                  s"https://example.invalid/$secret/SHA256SUMS",
+                  s"https://cdn.example.invalid/$secret/SHA256SUMS",
+                  302
+                ))
+              )
+            )
+          )),
+          archive = None
+        )
+      )
+      val renderedPlan = PlanRenderer.render(
+        ResolvedPlan(
+          ResolvedPolicy.restricted("/tmp/apps"),
+          Vector(discoveredTool),
+          SensitiveValueRedactions(Vector(secret))
+        ),
+        statePath = None,
+        lockedProvenance = None
+      )
+      val renderedPlanText = renderedPlan.lines.mkString("\n")
+      assert(!renderedPlanText.contains(secret))
+      assert(
+        renderedPlanText.contains("discovered from https://example.invalid/<redacted>/SHA256SUMS")
+      )
+      assert(
+        renderedPlanText.contains("final url: https://cdn.example.invalid/<redacted>/SHA256SUMS")
+      )
+
+      // InstalledMetadata.writeChecksumFile rejects null entries/fields upfront before writing headers.
+      val validEntry = InstalledFileChecksum("bin/alpha", digest)
+      val badInputs  = Vector(
+        ("fileChecksums must not contain null entries", Vector(validEntry, null)),
+        (
+          "fileChecksum.relativePath must not be null",
+          Vector(validEntry, InstalledFileChecksum(null, digest))
+        ),
+        (
+          "fileChecksum.sha256 must not be null",
+          Vector(validEntry, InstalledFileChecksum("bin/beta", null))
+        )
+      )
+      badInputs.foreach: (expectedMsg, entries) =>
+        val writer = java.io.StringWriter()
+        val err    = assertThrows[NullPointerException]:
+          InstalledMetadata.writeChecksumFile(writer, digest, entries)
+        assert(Option(err.getMessage).exists(_.contains(expectedMsg)))
+        assert(writer.toString.isEmpty)
+
+    test(
+      "SudoCredentialRequest redacts sensitive values and scrubs control characters in destinationPath, targetPath, and operation"
+    ):
+      val secret = "sudo-req-secret-9412"
+      // installDir can carry both ISO controls (ESC, newline) and Unicode bidi overrides into
+      // targetPath; destinationPath can carry Unicode bidi/line-separator controls past
+      // PathSyntaxRules (which checks Character.isISOControl).
+      val rawInstallDir = Path.of(s"/tmp/apps-$secret-\u001b[31m\u202e\n/alpha")
+      val rawDestPath   = s"/usr/local/bin/alpha-$secret-\u202e\u2028link"
+      val tool          = directTool(rawInstallDir).copy(
+        symlinks = Vector(ResolvedSymlink(rawDestPath, "bin/alpha", SymlinkPrivilege.Sudo))
+      )
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val executor   = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+      val credentials = RecordingSudoCredentialProvider(Left(SudoCredentialError.Canceled))
+
+      val result = SymlinkInstaller.create(
+        ResolvedPolicy.restricted(rawInstallDir.toString)
+          .copy(allowSudoSymlinks = PolicyOverride.Enabled),
+        tool,
+        executor,
+        credentials,
+        new StubInstallFileSystem,
+        redactions
+      )
+
+      assert(result.isLeft)
+      assert(credentials.requests.size == 1)
+      val request        = credentials.requests.head
+      val resolvedDest   = Path.of(rawDestPath).toString
+      val resolvedTarget = rawInstallDir.toAbsolutePath.normalize().resolve("bin/alpha").toString
+      Vector(request.destinationPath, request.targetPath, request.operation).foreach: field =>
+        assert(!field.contains(secret))
+        assert(!field.contains("\u001b"))
+        assert(!field.contains("\u202e"))
+        assert(!field.contains("\u2028"))
+        assert(!field.contains("\n"))
+        assert(field.contains("<redacted>"))
+      assert(request.destinationPath == RenderSafety.terminalLine(resolvedDest, redactions))
+      assert(request.targetPath == RenderSafety.terminalLine(resolvedTarget, redactions))
+      assert(
+        request.operation == RenderSafety.terminalLine(
+          s"create sudo symlink $resolvedDest -> $resolvedTarget",
+          redactions
+        )
+      )
+
+    test(
+      "null, Right(null), and Left(null) returns from SudoCredentialProvider and CommandExecutor stay isolated under continueOnError and persist state"
+    ):
+      def twoToolContinueYaml(appsDir: Path, stateFile: String): String =
+        val alphaDir = appsDir.resolve("alpha")
+        val betaDir  = appsDir.resolve("beta")
+        s"""apiVersion: binstaller.io/v1alpha1
+           |kind: BinaryDistributionProfile
+           |metadata:
+           |  name: null-port-isolation
+           |spec:
+           |  policy:
+           |    appsDir: "$appsDir"
+           |    stateFile: "$stateFile"
+           |    allowSudoSymlinks: true
+           |    continueOnError: true
+           |  versions:
+           |    alpha: "1.0.0"
+           |    beta: "1.0.0"
+           |  plan:
+           |    - name: alpha
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: alpha
+           |        installDir: "$alphaDir"
+           |        createDirectories:
+           |          - bin
+           |        download:
+           |          url: "https://example.invalid/alpha"
+           |          filename: alpha
+           |        executables:
+           |          - path: bin/alpha
+           |        symlinks:
+           |          - path: /usr/local/bin/alpha
+           |            target: "$alphaDir/bin/alpha"
+           |            sudo: true
+           |    - name: beta
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: beta
+           |        installDir: "$betaDir"
+           |        createDirectories:
+           |          - bin
+           |        download:
+           |          url: "https://example.invalid/beta"
+           |          filename: beta
+           |        executables:
+           |          - path: bin/beta
+           |""".stripMargin
+
+      val client = RoutingBinaryDownloadClient(Map(
+        "https://example.invalid/alpha" -> Right("alpha-bin".getBytes(StandardCharsets.UTF_8)),
+        "https://example.invalid/beta"  -> Right("beta-bin".getBytes(StandardCharsets.UTF_8))
+      ))
+
+      def verifyContinueApply(
+          label: String,
+          executor: CommandExecutor,
+          credentials: SudoCredentialProvider,
+          expectedLineFragment: String
+      ): Unit =
+        val tempRoot  = tempDirectory(s"core-null-port-$label")
+        val appsDir   = Files.createDirectories(tempRoot.resolve("apps"))
+        val stateFile = "apply-state.json"
+        val config    = writeConfig(tempRoot, twoToolContinueYaml(appsDir, stateFile))
+        val service   = testResolvingService(
+          httpTextClient = FakeHttpTextClient(""),
+          installer = DirectBinaryInstaller(client, InstallFileSystem.nio, executor, credentials),
+          stateStore = ApplyStateStore.nio(appsDir)
+        )
+        val result   = service.apply(applyOptions(config))
+        val state    = loadState(appsDir, stateFile)
+        val rendered = result.lines.mkString("\n")
+        assert(result.status == InstallerRunStatus.Failed)
+        assert(rendered.contains(expectedLineFragment))
+        assert(rendered.contains("installed beta"))
+        assert(Files.readString(appsDir.resolve("beta/bin/beta")) == "beta-bin")
+        val byName = state.tools.map(t => t.name -> t).toMap
+        assert(byName(toolName("alpha")).status == ApplyStateToolStatus.Failed)
+        assert(byName(toolName("alpha")).message.exists(_.nonEmpty))
+        assert(byName(toolName("beta")).status == ApplyStateToolStatus.Completed)
+
+      val promptExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+
+      val badCredentialCases: Vector[(String, () => Either[SudoCredentialError, SudoPassword])] =
+        Vector(
+          ("cred-null", () => null.asInstanceOf[Either[SudoCredentialError, SudoPassword]]),
+          ("cred-right-null", () => Right(null.asInstanceOf[SudoPassword])),
+          ("cred-left-null", () => Left(null.asInstanceOf[SudoCredentialError]))
+        )
+      badCredentialCases.foreach: (label, reply) =>
+        val provider = new SudoCredentialProvider:
+          def requestSudoPassword(
+              request: SudoCredentialRequest
+          ): Either[SudoCredentialError, SudoPassword] = reply()
+        verifyContinueApply(
+          label,
+          promptExecutor,
+          provider,
+          "failed alpha: sudo credentials unavailable"
+        )
+
+      val badExecCases: Vector[(String, () => Either[CommandExecutionError, Unit])] = Vector(
+        ("null", () => null.asInstanceOf[Either[CommandExecutionError, Unit]]),
+        ("left-null", () => Left(null.asInstanceOf[CommandExecutionError]))
+      )
+      badExecCases.foreach: (label, reply) =>
+        // 1) Bad return on `sudo -n true` probe fails alpha without prompting and still installs beta.
+        val probeCreds =
+          RecordingSudoCredentialProvider(Right(SudoPassword.fromString("unused-probe-secret")))
+        val probeExec = new CommandExecutor:
+          def run(spec: CommandSpec): Either[CommandExecutionError, Unit] = reply()
+        verifyContinueApply(s"exec-probe-$label", probeExec, probeCreds, "failed alpha: symlink")
+        assert(probeCreds.requests.isEmpty)
+
+        // 2) Bad return on password-fed `sudo -S ln` fails alpha, destroys password, and installs beta.
+        val issuedPassword = SudoPassword.fromString(s"sudo-pw-$label")
+        val lnCreds        = RecordingSudoCredentialProvider(Right(issuedPassword))
+        val lnExec         = new CommandExecutor:
+          def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+            if spec.argv.contains("true") then
+              Left(CommandExecutionError(spec, "sudo password required", Some(1)))
+            else reply()
+        verifyContinueApply(s"exec-ln-$label", lnExec, lnCreds, "failed alpha: symlink")
+        assert(lnCreds.requests.size == 1)
+        val destroyedErr = assertThrows[IllegalStateException]:
+          issuedPassword.secret.writeLineTo(new java.io.ByteArrayOutputStream())
+        assert(Option(destroyedErr.getMessage).exists(_.contains("destroyed")))
+
+      // Also verify null exitCode on CommandExecutionError fails cleanly without prompting.
+      val nullExitRoot  = tempDirectory("core-null-exit-code")
+      val nullExitTool  = sudoSymlinkTool(Files.createDirectories(nullExitRoot.resolve("alpha")))
+      val nullExitCreds = RecordingSudoCredentialProvider(Right(SudoPassword.fromString("unused")))
+      val nullExitExec  = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          Left(CommandExecutionError(spec, "spawn error with null exitCode", null))
+      val nullExitRes = SymlinkInstaller.create(
+        ResolvedPolicy.restricted(nullExitRoot.toString)
+          .copy(allowSudoSymlinks = PolicyOverride.Enabled),
+        nullExitTool,
+        nullExitExec,
+        nullExitCreds,
+        InstallFileSystem.nio
+      )
+      assert(nullExitRes.left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) =>
+          msg.contains("spawn error with null exitCode")
+        case _ => false)
+      assert(nullExitCreds.requests.isEmpty)

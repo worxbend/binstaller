@@ -9,14 +9,17 @@ private[core] object PlanRenderer:
       plan: ResolvedPlan,
       statePath: Option[String],
       lockedProvenance: Option[LockedApplyProvenance]
-  ): InstallerResult = InstallerResult(
-    RenderSafety.displayLines(
-      header(plan, statePath, lockedProvenance) ++
-        plan.tools.zipWithIndex.flatMap(renderTool(_, lockedProvenance)),
-      plan.redactions
-    ),
-    InstallerRunStatus.Succeeded
-  )
+  ): InstallerResult =
+    val redactions =
+      if plan.redactions == null then SensitiveValueRedactions.empty else plan.redactions
+    InstallerResult(
+      RenderSafety.displayLines(
+        header(plan, statePath, lockedProvenance) ++
+          plan.tools.zipWithIndex.flatMap(renderTool(_, lockedProvenance, redactions)),
+        redactions
+      ),
+      InstallerRunStatus.Succeeded
+    )
 
   private def header(
       plan: ResolvedPlan,
@@ -48,19 +51,20 @@ private[core] object PlanRenderer:
 
   private def renderTool(
       indexedTool: (ResolvedTool, Int),
-      lockedProvenance: Option[LockedApplyProvenance]
+      lockedProvenance: Option[LockedApplyProvenance],
+      redactions: SensitiveValueRedactions
   ): Vector[String] =
     val (tool, index) = indexedTool
     Vector(
       "",
       s"${index + 1}. ${tool.name}",
       s"   destination: ${tool.installDir}",
-      s"   version: ${renderVersion(tool.version)}",
+      s"   version: ${renderVersion(tool.version, redactions)}",
       s"   download: ${tool.download.url}",
-      s"   checksum: ${renderChecksum(tool.download.checksum)}"
+      s"   checksum: ${renderChecksum(tool.download.checksum, redactions)}"
     ) ++ renderLockedProvenance(tool, lockedProvenance) ++
       renderCreateDirectories(tool) ++ renderStrategy(tool) ++ renderExecutables(tool) ++
-      renderSymlinks(tool)
+      renderSymlinks(tool, redactions)
 
   private def renderLockedProvenance(
       tool: ResolvedTool,
@@ -76,14 +80,20 @@ private[core] object PlanRenderer:
       ).toVector
     case None => Vector.empty
 
-  private def renderVersion(version: ResolvedVersion): String = version match
+  private def renderVersion(
+      version: ResolvedVersion,
+      redactions: SensitiveValueRedactions
+  ): String = version match
     case ResolvedVersion.Concrete(value, provenance) =>
-      s"concrete $value${UrlProvenance.redirectSuffix(provenance)}"
+      s"concrete $value${UrlProvenance.redirectSuffix(provenance, redactions)}"
     case dynamic @ ResolvedVersion.DynamicLatestUrl(_) => ResolvedVersion.render(dynamic)
 
-  private def renderChecksum(checksum: Option[ResolvedChecksum]): String = checksum match
+  private def renderChecksum(
+      checksum: Option[ResolvedChecksum],
+      redactions: SensitiveValueRedactions
+  ): String = checksum match
     case Some(value) =>
-      s"${value.algorithm.value} ${value.value} (${ResolvedChecksum.sourceDescription(value)})"
+      s"${value.algorithm.value} ${value.value} (${ResolvedChecksum.sourceDescription(value, redactions)})"
     case None => "missing (not configured) - NO integrity verification will be performed"
 
   private def renderCreateDirectories(tool: ResolvedTool): Vector[String] =
@@ -115,13 +125,20 @@ private[core] object PlanRenderer:
         val mode = executable.mode.map(value => s" mode ${value.value}").getOrElse("")
         s"     ${joinPath(tool.installDir, executable.path)}$mode"
 
-  private def renderSymlinks(tool: ResolvedTool): Vector[String] =
+  private def renderSymlinks(
+      tool: ResolvedTool,
+      redactions: SensitiveValueRedactions
+  ): Vector[String] =
     if tool.symlinks.isEmpty then Vector("   symlinks: none")
-    else Vector("   symlinks:") ++ tool.symlinks.map(renderSymlinkCommand(tool, _))
+    else Vector("   symlinks:") ++ tool.symlinks.map(renderSymlinkCommand(tool, _, redactions))
 
-  private def renderSymlinkCommand(tool: ResolvedTool, symlink: ResolvedSymlink): String =
-    val destination = SymlinkPaths.planText(tool.installDir, symlink.path)
-    val target      = SymlinkPaths.planText(tool.installDir, symlink.target)
+  private def renderSymlinkCommand(
+      tool: ResolvedTool,
+      symlink: ResolvedSymlink,
+      redactions: SensitiveValueRedactions
+  ): String =
+    val destination = redactions.redact(SymlinkPaths.planText(tool.installDir, symlink.path))
+    val target      = redactions.redact(SymlinkPaths.planText(tool.installDir, symlink.target))
     val command     = symlink.privilege match
       case SymlinkPrivilege.User => s"ln -sfn ${shellQuote(target)} ${shellQuote(destination)}"
       case SymlinkPrivilege.Sudo => s"sudo ln -sfn ${shellQuote(target)} ${shellQuote(destination)}"

@@ -1380,6 +1380,158 @@ object ConfigModuleTest extends TestSuite:
         )
       )
 
+    test(
+      "YamlDecode requiredEnum and optionalEnum handle valid, missing, wrong-typed, and invalid values"
+    ):
+      val archiveSpec = ToolSpecDecoder.archiveTypeEnum
+      assert(
+        YamlDecode.requiredEnum(Map("type" -> YamlValue.Str("tar.xz")), "type", "p", archiveSpec) ==
+          DecodeResult.valid(ArchiveType.TarXz)
+      )
+      assert(
+        YamlDecode.requiredEnum(Map.empty, "type", "p", archiveSpec) ==
+          DecodeResult.invalid(ArchiveType.Zip, "p", "required string is missing")
+      )
+      assert(
+        YamlDecode.requiredEnum(Map("type" -> YamlValue.Str("   ")), "type", "p", archiveSpec) ==
+          DecodeResult.invalid(ArchiveType.Zip, "p", "required string must not be empty")
+      )
+      assert(
+        YamlDecode.requiredEnum(Map("type" -> YamlValue.Num(7)), "type", "p", archiveSpec) ==
+          DecodeResult.invalid(ArchiveType.Zip, "p", "required string must be a string")
+      )
+      assert(
+        YamlDecode.requiredEnum(Map("type" -> YamlValue.Str("rar")), "type", "p", archiveSpec) ==
+          DecodeResult.invalid(
+            ArchiveType.Zip,
+            "p",
+            "unsupported value 'rar', expected one of zip, tar.gz, tar.xz"
+          )
+      )
+
+      val modeSpec = ManifestDecoder.policyModeEnum
+      assert(
+        YamlDecode.optionalEnum(Map.empty, "mode", "spec.policy.mode", modeSpec) ==
+          DecodeResult.valid(PolicyMode.Developer)
+      )
+      assert(
+        YamlDecode.optionalEnum(
+          Map("mode" -> YamlValue.Str("strict")),
+          "mode",
+          "spec.policy.mode",
+          modeSpec
+        ) == DecodeResult.valid(PolicyMode.Strict)
+      )
+      assert(
+        YamlDecode.optionalEnum(
+          Map("mode" -> YamlValue.Bool(true)),
+          "mode",
+          "spec.policy.mode",
+          modeSpec
+        ) ==
+          DecodeResult.invalid(PolicyMode.Developer, "spec.policy.mode", "value must be a string")
+      )
+      assert(
+        YamlDecode.optionalEnum(
+          Map("mode" -> YamlValue.Str("relaxed")),
+          "mode",
+          "spec.policy.mode",
+          modeSpec
+        ) == DecodeResult.invalid(
+          PolicyMode.Developer,
+          "spec.policy.mode",
+          "unsupported value 'relaxed', expected one of developer, strict"
+        )
+      )
+
+    test("invalid and missing manifest enum fields report exact paths and expected values"):
+      val invalidEnumsYaml = """apiVersion: example.invalid/v2
+                               |kind: UnknownKind
+                               |metadata:
+                               |  name: invalid-enums
+                               |spec:
+                               |  policy:
+                               |    mode: custom
+                               |    appsDir: "${HOME}/.apps"
+                               |  vars: {}
+                               |  versions:
+                               |    dyn:
+                               |      dynamic:
+                               |        type: polling
+                               |    res:
+                               |      resolver:
+                               |        type: dns-txt
+                               |        url: https://example.invalid/version.txt
+                               |  plan:
+                               |    - name: alpha
+                               |      kind: shell-script
+                               |      spec:
+                               |        versionRef: res
+                               |        installDir: "${appsDir}/alpha"
+                               |        download:
+                               |          url: https://example.invalid/alpha.rar
+                               |          filename: alpha.rar
+                               |          checksum:
+                               |            algorithm: md5
+                               |            discover:
+                               |              type: md5sum
+                               |              url: https://example.invalid/MD5SUMS
+                               |          archive:
+                               |            type: rar
+                               |            extract:
+                               |              files:
+                               |                - from: alpha
+                               |                  to: bin/alpha
+                               |        executables:
+                               |          - path: bin/alpha
+                               |""".stripMargin
+
+      val errors = validationErrors(invalidEnumsYaml)
+      assert(errors == Vector(
+        ValidationError(
+          "apiVersion",
+          "unsupported value 'example.invalid/v2', expected one of binstaller.io/v1alpha1"
+        ),
+        ValidationError(
+          "kind",
+          "unsupported value 'UnknownKind', expected one of BinaryDistributionProfile"
+        ),
+        ValidationError(
+          "spec.policy.mode",
+          "unsupported value 'custom', expected one of developer, strict"
+        ),
+        ValidationError(
+          "spec.versions.dyn.dynamic.type",
+          "unsupported value 'polling', expected one of latest-url"
+        ),
+        ValidationError(
+          "spec.versions.res.resolver.type",
+          "unsupported value 'dns-txt', expected one of http-text"
+        ),
+        ValidationError(
+          "spec.plan[0].kind",
+          "unsupported value 'shell-script', expected one of binary-tool"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.checksum.algorithm",
+          "unsupported value 'md5', expected one of sha256"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.checksum.discover.type",
+          "unsupported value 'md5sum', expected one of sha256sum"
+        ),
+        ValidationError(
+          "spec.plan[0].spec.download.archive.type",
+          "unsupported value 'rar', expected one of zip, tar.gz, tar.xz"
+        )
+      ))
+
+      val missingApiVersionErrors =
+        validationErrors(policyModeYaml("").replace("apiVersion: binstaller.io/v1alpha1\n", ""))
+      assert(missingApiVersionErrors == Vector(
+        ValidationError("apiVersion", "required string is missing")
+      ))
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

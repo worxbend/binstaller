@@ -114,7 +114,8 @@ private[core] object ToolApplyCoordinator:
  * manifest-ordered sequential finalization for an apply run.
  */
 private[core] final class ToolApplyCoordinator(
-    pipeline: ToolInstallPipeline,
+    preparer: ToolArtifactPreparer,
+    finalizer: ToolInstallFinalizer,
     fileSystem: InstallPathProbe & InstalledMetadataPort
 ):
 
@@ -220,7 +221,7 @@ private[core] final class ToolApplyCoordinator(
         // Supervision has joined every preparation task before cleanup, including cancellation or
         // early fail-fast termination. Cleanup is best effort: an I/O error while walking one
         // staged tree must not prevent attempts for the remaining trees or mask the original error.
-        resources.discardRemainingStages(pipeline)
+        resources.discardRemainingStages(preparer)
 
   // Stream manifest-ordered prepared results incrementally so each staged directory is replaced or
   // discarded as soon as it reaches the head of manifest order (bounding both in-flight downloads
@@ -232,14 +233,14 @@ private[core] final class ToolApplyCoordinator(
       resources: PreparationResources
   ): ObservedInstallResults = OrderedToolPreparer.runInOrder(
     tools,
-    pipeline,
+    preparer,
     context,
     resources,
     ObservedInstallResults.empty,
     cancellationEmission = CancellationEmission.DeferredToOuterOnAbort
   ): (current, prepared) =>
     val updated = finalizeOnePreparedResult(current, prepared, context)
-    resources.discardPrepared(prepared, pipeline)
+    resources.discardPrepared(prepared, preparer)
     val step =
       if shouldStop(context.policy, updated) then OrderedToolPreparer.BatchStep.Stop
       else OrderedToolPreparer.BatchStep.Continue
@@ -256,7 +257,7 @@ private[core] final class ToolApplyCoordinator(
     val failFast        = context.policy.continueOnError == PolicyOverride.Disabled
     val preparedResults = OrderedToolPreparer.runInOrder(
       tools,
-      pipeline,
+      preparer,
       context,
       resources,
       Vector.newBuilder[PreparedToolResult],
@@ -280,11 +281,11 @@ private[core] final class ToolApplyCoordinator(
   ): ObservedInstallResults = preparedResults.foldLeft(ObservedInstallResults.empty):
     (observed, prepared) =>
       if shouldStop(context.policy, observed) then
-        resources.discardPrepared(prepared, pipeline)
+        resources.discardPrepared(prepared, preparer)
         observed
       else
         val updated = finalizeOnePreparedResult(observed, prepared, context)
-        resources.discardPrepared(prepared, pipeline)
+        resources.discardPrepared(prepared, preparer)
         updated
 
   private def finalizeOnePreparedResult(
@@ -304,7 +305,7 @@ private[core] final class ToolApplyCoordinator(
       finalizeOutcome(observed, tool, verbose, context)(Left(error))
     case PreparedToolResult.Ready(tool, stagedInstall, download, verbose) =>
       finalizeOutcome(observed, tool, verbose, context)(
-        pipeline.completePreparedTool(
+        finalizer.completePreparedTool(
           context.policy,
           tool,
           stagedInstall,

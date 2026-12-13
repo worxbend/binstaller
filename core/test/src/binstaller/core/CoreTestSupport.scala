@@ -237,6 +237,47 @@ private[core] trait CoreTestSupport
                 val _ = descendant.destroyForcibly()
             val _ = handle.destroyForcibly()
 
+  protected def runWorkers(
+      tasks: Seq[() => Unit],
+      timeout: Duration = Duration.ofSeconds(5)
+  ): Unit =
+    val failure   = java.util.concurrent.atomic.AtomicReference[Throwable](null)
+    val timeoutMs = math.max(1L, timeout.toMillis)
+    val threads   = tasks.zipWithIndex.map: (task, idx) =>
+      val thread = new Thread(() => task(), s"binstaller-test-worker-$idx")
+      thread.setDaemon(true)
+      thread.setUncaughtExceptionHandler: (_, thrown) =>
+        val _ = failure.compareAndSet(null, thrown)
+      thread
+    try
+      threads.foreach(_.start())
+      val deadlineNanos = System.nanoTime() + timeout.toNanos
+      threads.foreach: thread =>
+        val remainingNanos = deadlineNanos - System.nanoTime()
+        if thread.isAlive && remainingNanos > 0L then
+          thread.join(math.max(1L, (remainingNanos + 999_999L) / 1_000_000L))
+      Option(failure.get()).foreach(throw _)
+      assert(threads.forall(!_.isAlive))
+    finally
+      threads.foreach: thread =>
+        if thread.isAlive then
+          thread.interrupt()
+          thread.join(timeoutMs)
+
+  protected def assertInterruptedOnWorker(
+      timeout: Duration = Duration.ofSeconds(5)
+  )(action: => Unit): Unit =
+    val interrupted = java.util.concurrent.atomic.AtomicBoolean(false)
+    runWorkers(
+      Seq(() =>
+        Thread.currentThread().interrupt()
+        try action
+        catch case _: InterruptedException => interrupted.set(true)
+      ),
+      timeout
+    )
+    assert(interrupted.get())
+
 /**
  * Per-suite temp directory tracker so concurrently running suites only delete their own paths.
  *

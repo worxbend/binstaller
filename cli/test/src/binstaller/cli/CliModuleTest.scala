@@ -40,6 +40,7 @@ import binstaller.core.VersionTransitionOutcome
 import binstaller.core.LockFileStore
 import binstaller.core.LockedApplyMode
 import binstaller.core.LockOptions
+import binstaller.core.RenderSafety
 import binstaller.core.RenderedTerminalLine
 import binstaller.core.ResetState
 import binstaller.core.ResolutionOptions
@@ -702,6 +703,56 @@ object CliModuleTest extends TestSuite:
       val styledStub = CliVersionsOutput.colorLines(stubSingleLine, CliOutputStyle.Ansi)
       assert(styledStub.size == 1)
       assert(styledStub.map(stripAnsi) == stubSingleLine.lines)
+
+    test(
+      "CliVersionsOutput.colorLines scrubs ANSI/OSC escapes, bidi overrides, and controls while preserving alignment"
+    ):
+      val dirtyTitle = "binstaller\u001b]0;pwned\u0007 \u001b[31mversions\u202e\nnext\trow\r"
+      val dirtyRow   = VersionSummaryRow(
+        packageName = "pkg\u001b]0;title\u0007\u202e\n",
+        version = "1.0\u001b[31m\t\r\u009b32m",
+        newer = NewerVersionStatus.Available("2.0\u001b]0;osc\u0007\u202e\n\u001b[35m")
+      )
+      val cleanRow = VersionSummaryRow("alpha", "0.9.0", NewerVersionStatus.UpToDate)
+      val rows     = Vector(dirtyRow, cleanRow)
+      val layout   = VersionSummaryRow.layoutFor(VersionSummaryRow.header +: rows)
+      val result   = InstallerResult(
+        lines = Vector(dirtyTitle),
+        status = InstallerRunStatus.Succeeded,
+        versionRows = rows
+      )
+
+      val ansiLines = CliVersionsOutput.colorLines(result, CliOutputStyle.Ansi)
+      assert(ansiLines.size == 4)
+      assert(ansiLines.forall(_.contains("\u001b[")))
+
+      val plainLines = ansiLines.map(stripAnsi)
+      val forbidden  = Set('\u001b', '\u0007', '\u009b', '\u202e', '\r', '\n', '\t')
+      assert(plainLines.forall(line => !line.exists(forbidden.contains)))
+      assert(plainLines(0) == RenderSafety.terminalLine(dirtyTitle))
+      assert(plainLines(1) == VersionSummaryRow.renderPlainRow(VersionSummaryRow.header, layout))
+      assert(plainLines(2) == VersionSummaryRow.renderPlainRow(dirtyRow, layout))
+      assert(plainLines(3) == VersionSummaryRow.renderPlainRow(cleanRow, layout))
+
+      val emptyHeaderResult = InstallerResult(
+        lines = Vector(dirtyTitle, "package  version  newer version", "trailing note"),
+        status = InstallerRunStatus.Succeeded,
+        versionRows = Vector.empty
+      )
+      val styledEmptyHeader = CliVersionsOutput.colorLines(emptyHeaderResult, CliOutputStyle.Ansi)
+      assert(styledEmptyHeader.size == 3)
+      assert(stripAnsi(styledEmptyHeader(0)) == RenderSafety.terminalLine(dirtyTitle))
+      assert(!stripAnsi(styledEmptyHeader(0)).exists(forbidden.contains))
+
+      val singleLineResult = InstallerResult(
+        lines = Vector(dirtyTitle),
+        status = InstallerRunStatus.Succeeded,
+        versionRows = Vector.empty
+      )
+      val styledSingle = CliVersionsOutput.colorLines(singleLineResult, CliOutputStyle.Ansi)
+      assert(styledSingle.size == 1)
+      assert(stripAnsi(styledSingle(0)) == RenderSafety.terminalLine(dirtyTitle))
+      assert(!stripAnsi(styledSingle(0)).exists(forbidden.contains))
 
     test("versions honours --only and reports an unknown tool"):
       // `versions` used to resolve the whole manifest and ignore the selection flags, so a caller
@@ -2425,17 +2476,17 @@ object CliModuleTest extends TestSuite:
       assert(overflowResult.isLeft)
       assert(overflowOut.toString(StandardCharsets.UTF_8).endsWith("sudo password: \n"))
 
-      assert(TerminalSudoCredentialProvider.minimalEnvironment().keySet == Set("PATH"))
-      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map.empty) == Map(
+      assert(TtyEchoControl.minimalEnvironment().keySet == Set("PATH"))
+      assert(TtyEchoControl.minimalEnvironment(Map.empty) == Map(
         "PATH" -> "/usr/bin:/bin"
       ))
-      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map("PATH" -> "")) == Map(
+      assert(TtyEchoControl.minimalEnvironment(Map("PATH" -> "")) == Map(
         "PATH" -> "/usr/bin:/bin"
       ))
-      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map("PATH" -> "   ")) == Map(
+      assert(TtyEchoControl.minimalEnvironment(Map("PATH" -> "   ")) == Map(
         "PATH" -> "/usr/bin:/bin"
       ))
-      assert(TerminalSudoCredentialProvider.minimalEnvironment(Map("PATH" -> "/custom/bin")) == Map(
+      assert(TtyEchoControl.minimalEnvironment(Map("PATH" -> "/custom/bin")) == Map(
         "PATH" -> "/custom/bin"
       ))
 
@@ -2450,7 +2501,7 @@ object CliModuleTest extends TestSuite:
       )
       val nonExec = Files.writeString(sttyRoot.resolve("stty-noexec"), "not exec")
       assert(
-        TerminalSudoCredentialProvider.resolveSttyExecutable(Vector(
+        TtyEchoControl.resolveSttyExecutable(Vector(
           sttyRoot.resolve("missing").toString,
           sttyDir.toString,
           nonExec.toString,
@@ -2458,7 +2509,7 @@ object CliModuleTest extends TestSuite:
         )) == fakeStty.toString
       )
       assert(
-        TerminalSudoCredentialProvider.resolveSttyExecutable(Vector(
+        TtyEchoControl.resolveSttyExecutable(Vector(
           sttyRoot.resolve("missing").toString,
           sttyDir.toString,
           nonExec.toString
@@ -2496,7 +2547,7 @@ object CliModuleTest extends TestSuite:
       assert(consoleResult.isRight)
       assert(consoleChars.forall(_ == '\u0000'))
 
-      val timedOut = TerminalSudoCredentialProvider.runBoundedProcess(
+      val timedOut = TtyEchoControl.runBoundedProcess(
         argv = Vector("sleep", "10"),
         inputFile = None,
         timeoutMillis = 100L
@@ -2558,7 +2609,7 @@ object CliModuleTest extends TestSuite:
       val markerFile = tempRoot.resolve("should-not-spawn")
       Thread.currentThread().interrupt()
       try
-        val skipped = TerminalSudoCredentialProvider.runBoundedProcess(
+        val skipped = TtyEchoControl.runBoundedProcess(
           argv = Vector("/bin/sh", "-c", s"touch '${markerFile.toAbsolutePath}'"),
           inputFile = None,
           timeoutMillis = 5_000L
@@ -2585,7 +2636,7 @@ object CliModuleTest extends TestSuite:
               if !enabled then Right(())
               else
                 assert(!Thread.currentThread().isInterrupted)
-                val res = TerminalSudoCredentialProvider.runBoundedProcess(
+                val res = TtyEchoControl.runBoundedProcess(
                   argv = Vector("/bin/sh", "-c", "exit 0"),
                   inputFile = None,
                   timeoutMillis = 5_000L
@@ -2614,7 +2665,7 @@ object CliModuleTest extends TestSuite:
 
       // 1) Primary IOException is preserved and the registered shutdown hook is removed.
       val ioError = assertThrows[IOException]:
-        val _ = TerminalSudoCredentialProvider.withEchoRestoreHook(
+        val _ = TtyEchoControl.withEchoRestoreHook(
           setEcho = throwingEchoRestore,
           registerShutdownHook = hook => registeredHook.set(Some(hook)),
           unregisterShutdownHook = hook => unregisteredHook.set(Some(hook))
@@ -2649,7 +2700,7 @@ object CliModuleTest extends TestSuite:
 
       try
         val interruptError = assertThrows[InterruptedException]:
-          val _ = TerminalSudoCredentialProvider.withEchoRestoreHook(
+          val _ = TtyEchoControl.withEchoRestoreHook(
             setEcho = checkingThrowingEchoRestore,
             registerShutdownHook = hook => registeredHook.set(Some(hook)),
             unregisterShutdownHook = hook => unregisteredHook.set(Some(hook))
@@ -2684,6 +2735,182 @@ object CliModuleTest extends TestSuite:
         assert(Thread.currentThread().isInterrupted)
       finally
         val _ = Thread.interrupted()
+
+    test(
+      "TtyEchoControl.runBoundedProcess covers inputFile, non-zero exit, spawn failure, timeout reaping, and mid-wait interrupt reaping"
+    ):
+      val tempRoot = tempDirectory("cli-tty-bounded-process")
+
+      // (a) inputFile = Some(existingFile) wires stdin; inputFile = Some(missingFile) fails cleanly.
+      val existingInput = Files.writeString(tempRoot.resolve("stdin.txt"), "echo-stdin-payload\n")
+      val capturedOut   = tempRoot.resolve("captured.txt")
+      val withInput     = TtyEchoControl.runBoundedProcess(
+        argv = Vector("/bin/sh", "-c", "cat > \"$1\"", "_", capturedOut.toAbsolutePath.toString),
+        inputFile = Some(existingInput),
+        timeoutMillis = 5_000L
+      )
+      assert(withInput == Right(()))
+      assert(Files.readString(capturedOut) == "echo-stdin-payload\n")
+
+      val missingInput = tempRoot.resolve("missing-stdin.txt")
+      val withMissing  = TtyEchoControl.runBoundedProcess(
+        argv = Vector("/bin/sh", "-c", "exit 0"),
+        inputFile = Some(missingInput),
+        timeoutMillis = 5_000L
+      )
+      assert(withMissing match
+        case Left(msg) => msg.startsWith("/bin/sh -c exit 0 failed (") && msg.endsWith(")")
+        case Right(_)  => false)
+
+      // (b) Non-zero exit status formatting.
+      val nonZero = TtyEchoControl.runBoundedProcess(
+        argv = Vector("/bin/sh", "-c", "exit 42"),
+        inputFile = None,
+        timeoutMillis = 5_000L
+      )
+      assert(nonZero == Left("/bin/sh -c exit 42 exited with status 42"))
+
+      // (c) Nonexistent executable spawn failure.
+      val missingExe = tempRoot.resolve("no-such-stty").toAbsolutePath.toString
+      val spawnFail  = TtyEchoControl.runBoundedProcess(
+        argv = Vector(missingExe, "-echo"),
+        inputFile = None,
+        timeoutMillis = 5_000L
+      )
+      assert(spawnFail match
+        case Left(msg) => msg.startsWith(s"$missingExe -echo failed (") && msg.endsWith(")")
+        case Right(_)  => false)
+
+      // (d) Timeout kills and reaps the child PID before returning.
+      def forceReapIfPresent(pidFile: Path): Unit = if Files.exists(pidFile) then
+        scala.util.Try(Files.readString(pidFile).trim.toLong).foreach: pid =>
+          ProcessHandle.of(pid).ifPresent: handle =>
+            val _ = handle.destroyForcibly()
+
+      val timeoutPidFile = tempRoot.resolve("timeout.pid")
+      val pidScript      = "echo $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 60"
+      try
+        val timedOut = TtyEchoControl.runBoundedProcess(
+          argv = Vector("/bin/sh", "-c", pidScript, "_", timeoutPidFile.toAbsolutePath.toString),
+          inputFile = None,
+          timeoutMillis = 300L
+        )
+        assert(timedOut.left.exists(_.endsWith(" timed out")))
+        assert(Files.exists(timeoutPidFile))
+        val timedOutPid = Files.readString(timeoutPidFile).trim.toLong
+        assert(!ProcessHandle.of(timedOutPid).map(_.isAlive).orElse(false))
+      finally forceReapIfPresent(timeoutPidFile)
+
+      // (e) Mid-wait interruption on a background thread reaps the child, restores the interrupt
+      //     flag, and returns Left("... interrupted").
+      val interruptPidFile = tempRoot.resolve("interrupt.pid")
+      val outcomeRef       =
+        java.util.concurrent.atomic.AtomicReference[Option[Either[String, Unit]]](None)
+      val interruptedAfterRef  = java.util.concurrent.atomic.AtomicBoolean(false)
+      val workerTask: Runnable = () =>
+        val res = TtyEchoControl.runBoundedProcess(
+          argv = Vector("/bin/sh", "-c", pidScript, "_", interruptPidFile.toAbsolutePath.toString),
+          inputFile = None,
+          timeoutMillis = 10_000L
+        )
+        interruptedAfterRef.set(Thread.currentThread().isInterrupted)
+        val _ = Thread.interrupted()
+        outcomeRef.set(Some(res))
+      val worker = Thread(workerTask, "tty-bounded-process-interrupt-test")
+      worker.setDaemon(true)
+      try
+        worker.start()
+        val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L)
+        while System.nanoTime() < deadlineNanos &&
+          (!Files.exists(interruptPidFile) ||
+            (worker.getState != Thread.State.TIMED_WAITING &&
+              worker.getState != Thread.State.WAITING))
+        do Thread.sleep(5L)
+        assert(Files.exists(interruptPidFile))
+        assert(
+          worker.getState == Thread.State.TIMED_WAITING || worker.getState == Thread.State.WAITING
+        )
+
+        worker.interrupt()
+        worker.join(5_000L)
+        assert(!worker.isAlive)
+        assert(interruptedAfterRef.get())
+        assert(outcomeRef.get().exists(_.left.exists(_.endsWith(" interrupted"))))
+        val interruptedPid = Files.readString(interruptPidFile).trim.toLong
+        assert(!ProcessHandle.of(interruptedPid).map(_.isAlive).orElse(false))
+      finally
+        if worker.isAlive then
+          worker.interrupt()
+          worker.join(2_000L)
+        forceReapIfPresent(interruptPidFile)
+
+    test(
+      "TtyEchoControl.withEchoRestoreHook tolerates IllegalStateException during hook registration and unregistration on normal and throwing paths"
+    ):
+      val restoreCalls = java.util.concurrent.atomic.AtomicInteger(0)
+      def recordEchoRestore(enabled: Boolean): Either[String, Unit] =
+        assert(enabled)
+        val _ = restoreCalls.incrementAndGet()
+        Right(())
+      def failShutdownHook(hook: Thread): Unit =
+        val _ = hook
+        throw IllegalStateException("Shutdown in progress")
+
+      // 1) registerShutdownHook throws IllegalStateException on normal path.
+      val unregisteredOnRegFail = java.util.concurrent.atomic.AtomicBoolean(false)
+      val regFailNormal         = TtyEchoControl.withEchoRestoreHook(
+        setEcho = recordEchoRestore,
+        registerShutdownHook = failShutdownHook,
+        unregisterShutdownHook = _ => unregisteredOnRegFail.set(true)
+      )("normal-ok")
+      assert(regFailNormal == "normal-ok")
+      assert(restoreCalls.get() == 1)
+      assert(unregisteredOnRegFail.get())
+
+      // 2) Both registerShutdownHook and unregisterShutdownHook throw IllegalStateException on normal path.
+      restoreCalls.set(0)
+      val bothFailNormal = TtyEchoControl.withEchoRestoreHook(
+        setEcho = recordEchoRestore,
+        registerShutdownHook = failShutdownHook,
+        unregisterShutdownHook = failShutdownHook
+      )("both-ok")
+      assert(bothFailNormal == "both-ok")
+      assert(restoreCalls.get() == 1)
+
+      // 3) Both registerShutdownHook and unregisterShutdownHook throw IllegalStateException on throwing path.
+      restoreCalls.set(0)
+      val bothFailError = assertThrows[IOException]:
+        val _ = TtyEchoControl.withEchoRestoreHook(
+          setEcho = recordEchoRestore,
+          registerShutdownHook = failShutdownHook,
+          unregisterShutdownHook = failShutdownHook
+        )(throw IOException("primary body failure"))
+      assert(Option(bothFailError.getMessage).contains("primary body failure"))
+      assert(restoreCalls.get() == 1)
+
+      // 4) unregisterShutdownHook throws IllegalStateException on normal and throwing paths.
+      restoreCalls.set(0)
+      val registered      = java.util.concurrent.atomic.AtomicBoolean(false)
+      val unregFailNormal = TtyEchoControl.withEchoRestoreHook(
+        setEcho = recordEchoRestore,
+        registerShutdownHook = _ => registered.set(true),
+        unregisterShutdownHook = failShutdownHook
+      )("unreg-ok")
+      assert(unregFailNormal == "unreg-ok")
+      assert(registered.get())
+      assert(restoreCalls.get() == 1)
+
+      restoreCalls.set(0)
+      registered.set(false)
+      val unregFailError = assertThrows[IOException]:
+        val _ = TtyEchoControl.withEchoRestoreHook(
+          setEcho = recordEchoRestore,
+          registerShutdownHook = _ => registered.set(true),
+          unregisterShutdownHook = failShutdownHook
+        )(throw IOException("primary unreg failure"))
+      assert(Option(unregFailError.getMessage).contains("primary unreg failure"))
+      assert(registered.get())
+      assert(restoreCalls.get() == 1)
 
     test(
       "TerminalSudoCredentialProvider.requestSudoPassword handles console, /dev/tty echo toggle, unavailable tty, and echo failure"

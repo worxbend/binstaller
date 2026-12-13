@@ -2,6 +2,7 @@ package binstaller.cli
 
 import binstaller.core.InstallerResult
 import binstaller.core.NewerVersionStatus
+import binstaller.core.RenderSafety
 import binstaller.core.VersionSummaryRow
 
 /**
@@ -27,15 +28,20 @@ private[cli] object CliVersionsOutput:
     if !outputStyle.supportsAnsi then result.lines
     else
       result.lines match
-        case title +: _ if result.versionRows.nonEmpty =>
-          val trailing = result.lines.drop(2 + result.versionRows.size)
-          (boldColor(title, fansi.Color.Magenta, outputStyle) +:
-            colorTable(result.versionRows, outputStyle)) ++ trailing
-        case title +: headerLine +: trailing if headerLine == plainEmptyHeaderLine =>
-          val styledHeader = colorHeader(VersionSummaryRow.header, emptyHeaderLayout, outputStyle)
-          boldColor(title, fansi.Color.Magenta, outputStyle) +: styledHeader +: trailing
-        case title +: rest => boldColor(title, fansi.Color.Magenta, outputStyle) +: rest
-        case empty         => empty
+        case title +: rest =>
+          val styledTitle =
+            boldColor(RenderSafety.terminalLine(title), fansi.Color.Magenta, outputStyle)
+          if result.versionRows.nonEmpty then
+            val trailing = result.lines.drop(2 + result.versionRows.size)
+            (styledTitle +: colorTable(result.versionRows, outputStyle)) ++ trailing
+          else
+            rest match
+              case headerLine +: trailing if headerLine == plainEmptyHeaderLine =>
+                val styledHeader =
+                  colorHeader(VersionSummaryRow.header, emptyHeaderLayout, outputStyle)
+                styledTitle +: styledHeader +: trailing
+              case _ => styledTitle +: rest
+        case empty => empty
 
   private def colorTable(
       rows: Vector[VersionSummaryRow],
@@ -66,12 +72,14 @@ private[cli] object CliVersionsOutput:
       outputStyle: CliOutputStyle
   ): String =
     val packageColor = if index % 2 == 0 then fansi.Color.Blue else fansi.Color.Cyan
-    s"${outputStyle.color(row.packageName.padTo(layout.packageWidth, ' '))(packageColor)}  " +
-      s"${outputStyle.color(row.version.padTo(layout.versionWidth, ' '))(fansi.Color.Yellow)}  " +
+    val safePackage  = RenderSafety.terminalLine(row.packageName)
+    val safeVersion  = RenderSafety.terminalLine(row.version)
+    s"${outputStyle.color(safePackage.padTo(layout.packageWidth, ' '))(packageColor)}  " +
+      s"${outputStyle.color(safeVersion.padTo(layout.versionWidth, ' '))(fansi.Color.Yellow)}  " +
       colorNewerVersion(row.newer, outputStyle)
 
   private def colorNewerVersion(status: NewerVersionStatus, outputStyle: CliOutputStyle): String =
-    val text = NewerVersionStatus.render(status)
+    val text = RenderSafety.terminalLine(NewerVersionStatus.render(status))
     status match
       case NewerVersionStatus.UpToDate     => outputStyle.color(text)(fansi.Color.Blue)
       case NewerVersionStatus.Unknown      => outputStyle.color(text)(fansi.Color.Yellow)

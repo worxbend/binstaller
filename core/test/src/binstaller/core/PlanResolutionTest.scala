@@ -1617,3 +1617,63 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
         "p",
         ResolvedVersion.Concrete("")
       ).size == 1)
+
+    test(
+      "http-text version resolution trims ASCII whitespace and rejects leading or trailing C0 control characters"
+    ):
+      assert(PlanTemplates.trimHttpWhitespace("") == "")
+      assert(PlanTemplates.trimHttpWhitespace(" \t\r\n ") == "")
+      val clean = "v1.33.0"
+      assert(PlanTemplates.trimHttpWhitespace(clean) eq clean)
+      assert(PlanTemplates.trimHttpWhitespace(" \tv1.33.0\r\n ") == "v1.33.0")
+      assert(PlanTemplates.trimHttpWhitespace("\u001bv1.33.0") == "\u001bv1.33.0")
+      assert(PlanTemplates.trimHttpWhitespace("v1.33.0\u0000") == "v1.33.0\u0000")
+      assert(PlanTemplates.trimHttpWhitespace(" \t\u0007v1.33.0\u0008\r\n") ==
+        "\u0007v1.33.0\u0008")
+      assert(PlanTemplates.trimHttpWhitespace("\u000bv1.33.0\u000c") == "\u000bv1.33.0\u000c")
+
+      val profile = ConfigModule.loadString(kubectlResolverYaml) match
+        case Right(value) => value
+        case Left(error)  => abort(s"expected valid config, got $error")
+
+      Vector("v1.33.0", "  v1.33.0\n", "\tv1.33.0\r\n", " \t v1.33.0 \r\n ").foreach: validBody =>
+        val plan = PlanResolver.resolve(
+          profile,
+          testResolutionOptions,
+          FakeHttpTextClient(validBody)
+        ) match
+          case Right(value) => value
+          case Left(error)  => abort(s"expected resolved plan for valid body, got $error")
+        assert(ResolvedVersion.render(onlyTool(plan).version) == "v1.33.0")
+
+      val emptyErrors = PlanResolver.resolve(
+        profile,
+        testResolutionOptions,
+        FakeHttpTextClient(" \t\r\n ")
+      ) match
+        case Left(ResolvePlanError.ValidationFailed(errors)) => errors
+        case other => abort(s"expected empty-version error, got $other")
+      assert(emptyErrors.exists: error =>
+        error.path == "spec.versions.kubectl.resolver.url" &&
+          error.message.contains("did not resolve to a concrete value"))
+
+      Vector(
+        "\u001bv1.33.0",
+        "v1.33.0\u001b",
+        "\u0000v1.33.0",
+        "v1.33.0\u0000",
+        "\u0007v1.33.0",
+        "v1.33.0\u0008",
+        "\u000bv1.33.0",
+        "v1.33.0\u000c",
+        "  \u001bv1.33.0\r\n"
+      ).foreach: hostileBody =>
+        PlanResolver.resolve(
+          profile,
+          testResolutionOptions,
+          FakeHttpTextClient(hostileBody)
+        ) match
+          case Left(ResolvePlanError.ValidationFailed(errors)) => assert(errors.exists: error =>
+              error.path == "spec.versions.kubectl.resolver.url" &&
+                error.message.contains("control characters"))
+          case other => abort(s"expected control-character rejection, got $other")

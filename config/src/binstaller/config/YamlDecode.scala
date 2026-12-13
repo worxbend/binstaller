@@ -11,6 +11,15 @@ private[config] enum YamlValue:
   case Null
   case Other(value: Any)
 
+private[config] final case class YamlEnum[A](
+    values: Vector[A],
+    fallback: A,
+    render: A => String
+):
+  val expectedValues: String = values.map(render).mkString(", ")
+
+  def find(raw: String): Option[A] = values.find(candidate => render(candidate) == raw)
+
 private[config] object YamlDecode:
   type YamlMap = Map[String, YamlValue]
 
@@ -103,28 +112,28 @@ private[config] object YamlDecode:
     case YamlValue.Sequence(list) => DecodeResult.valid(list)
     case _                        => invalidList(path)
 
-  def enumValue[A](
-      input: DecodeResult[String],
+  def requiredEnum[A](
+      map: YamlMap,
+      key: String,
       path: String,
-      values: Vector[A],
-      fallback: A,
-      render: A => String
+      spec: YamlEnum[A]
   ): DecodeResult[A] =
-    if input.issues.nonEmpty then DecodeResult(fallback, input.issues)
-    else matchEnum(input.value, path, values, fallback, render)
+    val input = requiredString(map, key, path)
+    if input.issues.nonEmpty then DecodeResult(spec.fallback, input.issues)
+    else matchEnum(input.value, path, spec)
 
-  def optionalEnumValue[A](
-      input: DecodeResult[Option[String]],
+  def optionalEnum[A](
+      map: YamlMap,
+      key: String,
       path: String,
-      values: Vector[A],
-      fallback: A,
-      render: A => String
+      spec: YamlEnum[A]
   ): DecodeResult[A] =
-    if input.issues.nonEmpty then DecodeResult(fallback, input.issues)
+    val input = optionalString(map, key, path)
+    if input.issues.nonEmpty then DecodeResult(spec.fallback, input.issues)
     else
       input.value match
-        case None        => DecodeResult.valid(fallback)
-        case Some(value) => matchEnum(value, path, values, fallback, render)
+        case None        => DecodeResult.valid(spec.fallback)
+        case Some(value) => matchEnum(value, path, spec)
 
   def unknownKeyErrors(
       map: YamlMap,
@@ -193,13 +202,11 @@ private[config] object YamlDecode:
   private def matchEnum[A](
       value: String,
       path: String,
-      values: Vector[A],
-      fallback: A,
-      render: A => String
-  ): DecodeResult[A] = values.find(candidate => render(candidate) == value) match
+      spec: YamlEnum[A]
+  ): DecodeResult[A] = spec.find(value) match
     case Some(candidate) => DecodeResult.valid(candidate)
     case None            => DecodeResult.invalid(
-        fallback,
+        spec.fallback,
         path,
-        s"unsupported value '$value', expected one of ${values.map(render).mkString(", ")}"
+        s"unsupported value '$value', expected one of ${spec.expectedValues}"
       )

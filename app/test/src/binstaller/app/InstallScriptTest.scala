@@ -55,6 +55,17 @@ object InstallScriptTest extends TestSuite:
 
   private final case class ScriptResult(exitCode: Int, output: String)
 
+  private enum HashTool:
+    case Default
+    case ShasumShim(argsLog: Path)
+    case NoneAvailable
+
+  private final case class ScriptEnv(
+      home: Option[String],
+      installDir: Option[String],
+      extra: Map[String, String] = Map.empty
+  )
+
   private final case class FakeBinSpec(
       os: String = "Darwin",
       arch: String = "arm64",
@@ -62,7 +73,8 @@ object InstallScriptTest extends TestSuite:
       lddScript: Option[String] = None,
       cosignScript: Option[String] = None,
       tarScript: Option[String] = None,
-      latestRedirectUrl: Option[String] = None
+      latestRedirectUrl: Option[String] = None,
+      hashTool: HashTool = HashTool.Default
   )
 
   private def shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
@@ -102,6 +114,34 @@ object InstallScriptTest extends TestSuite:
       .map(dir => Path.of(dir, name))
       .find(p => Files.isRegularFile(p) && Files.isExecutable(p))
 
+  private def findHostHashTool(): (String, Path) = findSystemTool("sha256sum")
+    .map(p => ("sha256sum", p))
+    .orElse(findSystemTool("shasum").map(p => ("shasum", p)))
+    .getOrElse(abort("neither sha256sum nor shasum found in PATH"))
+
+  private def installHashTool(fakeBin: Path, hashTool: HashTool): Unit = hashTool match
+    case HashTool.Default =>
+      val (name, path) = findHostHashTool()
+      val _            = Files.createSymbolicLink(fakeBin.resolve(name), path)
+    case HashTool.ShasumShim(argsLog) =>
+      val delegateCmd = findHostHashTool() match
+        case ("sha256sum", path) => s"exec ${shellSingleQuote(path.toString)} -- \"$$4\""
+        case (_, path)           => s"exec ${shellSingleQuote(path.toString)} \"$$@\""
+      writeExecutableShim(
+        fakeBin,
+        "shasum",
+        s"""#!/bin/sh
+           |set -eu
+           |printf '%s\\n' "$$@" > ${shellSingleQuote(argsLog.toAbsolutePath.toString)}
+           |if [ "$$#" -ne 4 ] || [ "$$1" != "-a" ] || [ "$$2" != "256" ] || [ "$$3" != "--" ]; then
+           |  printf 'unexpected shasum args: %s\\n' "$$*" >&2
+           |  exit 1
+           |fi
+           |$delegateCmd
+           |""".stripMargin
+      )
+    case HashTool.NoneAvailable => ()
+
   private def prepareFakeBin(
       root: Path,
       fixturesDir: Path,
@@ -120,11 +160,7 @@ object InstallScriptTest extends TestSuite:
     findSystemTool("gunzip").foreach: tool =>
       val _ = Files.createSymbolicLink(fakeBin.resolve("gunzip"), tool)
 
-    val hashTool = findSystemTool("sha256sum")
-      .map(p => ("sha256sum", p))
-      .orElse(findSystemTool("shasum").map(p => ("shasum", p)))
-      .getOrElse(abort("neither sha256sum nor shasum found in PATH"))
-    val _ = Files.createSymbolicLink(fakeBin.resolve(hashTool._1), hashTool._2)
+    installHashTool(fakeBin, spec.hashTool)
 
     writeExecutableShim(
       fakeBin,
@@ -252,11 +288,10 @@ object InstallScriptTest extends TestSuite:
     val result = runBoundedProcess(pb, timeoutSeconds = 10L, label = "tar")
     if result.exitCode != 0 then abort(s"tar failed (exit=${result.exitCode}): ${result.output}")
 
-  private def runInstallScript(
+  private def runInstallScriptWith(
       cwd: Path,
       fakeBin: Path,
-      installDir: String,
-      extraEnv: Map[String, String] = Map.empty
+      scriptEnv: ScriptEnv
   ): ScriptResult =
     val shPath = findSystemTool("sh").getOrElse(Path.of("/bin/sh"))
     val pb     = ProcessBuilder(shPath.toString, installScriptPath.toAbsolutePath.toString)
@@ -264,12 +299,45 @@ object InstallScriptTest extends TestSuite:
     val env    = pb.environment()
     env.clear()
     val _ = env.put("PATH", fakeBin.toAbsolutePath.toString)
-    val _ = env.put("HOME", cwd.toAbsolutePath.toString)
+    scriptEnv.home.foreach: home =>
+      val _ = env.put("HOME", home)
     val _ = env.put("BINSTALLER_VERSION", version)
-    val _ = env.put("BINSTALLER_INSTALL_DIR", installDir)
-    extraEnv.foreach: (key, value) =>
+    scriptEnv.installDir.foreach: dir =>
+      val _ = env.put("BINSTALLER_INSTALL_DIR", dir)
+    scriptEnv.extra.foreach: (key, value) =>
       val _ = env.put(key, value)
     runBoundedProcess(pb, timeoutSeconds = 15L, label = "install.sh")
+
+  private def runInstallScript(
+      cwd: Path,
+      fakeBin: Path,
+      installDir: String,
+      extraEnv: Map[String, String] = Map.empty
+  ): ScriptResult = runInstallScriptWith(
+    cwd,
+    fakeBin,
+    ScriptEnv(
+      home = Some(cwd.toAbsolutePath.toString),
+      installDir = Some(installDir),
+      extra = extraEnv
+    )
+  )
+
+  private def assertScriptSucceeded(label: String, result: ScriptResult): Unit =
+    if result.exitCode != 0 then
+      abort(
+        s"expected install.sh success for $label, got exit=${result.exitCode}: ${result.output}"
+      )
+
+  private def assertScriptFailed(
+      label: String,
+      result: ScriptResult,
+      expectedFragment: String
+  ): Unit =
+    if result.exitCode == 0 then
+      abort(s"expected install.sh failure for $label, got exit=0: ${result.output}")
+    if !result.output.contains(expectedFragment) then
+      abort(s"expected '$expectedFragment' for $label, got: ${result.output}")
 
   private def buildValidArchive(
       root: Path,
@@ -761,3 +829,185 @@ object InstallScriptTest extends TestSuite:
         System.nanoTime() < deadline
       do Thread.sleep(20L)
       assert(!ProcessHandle.of(descendantPid).map(_.isAlive).orElse(false))
+
+    test(
+      "install.sh falls back to shasum -a 256 when sha256sum is absent and fails when neither exists"
+    ):
+      val root       = tempDirectory("install-shasum-fallback")
+      val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+      val installDir = root.resolve("out-bin")
+      val argsLog    = root.resolve("shasum-args.txt")
+      val _          = buildValidRelease(root, fixtures, "#!/bin/sh\necho shasum-fallback\n")
+      val fakeBin    = prepareFakeBin(
+        root,
+        fixtures,
+        FakeBinSpec(hashTool = HashTool.ShasumShim(argsLog))
+      )
+
+      val result = runInstallScript(root, fakeBin, installDir.toAbsolutePath.toString)
+      assertScriptSucceeded("shasum-fallback", result)
+      val installed = installDir.resolve("binstaller")
+      assert(Files.isRegularFile(installed, LinkOption.NOFOLLOW_LINKS))
+      assert(Files.isExecutable(installed))
+      assert(Files.readString(installed).contains("shasum-fallback"))
+      assert(Files.readString(argsLog).linesIterator.toVector ==
+        Vector("-a", "256", "--", archiveName))
+
+      val missingRoot       = tempDirectory("install-no-hash-tool")
+      val missingFixtures   = Files.createDirectories(missingRoot.resolve("fixtures"))
+      val missingInstallDir = missingRoot.resolve("out-bin")
+      val _          = buildValidRelease(missingRoot, missingFixtures, "#!/bin/sh\necho no-hash\n")
+      val missingBin = prepareFakeBin(
+        missingRoot,
+        missingFixtures,
+        FakeBinSpec(hashTool = HashTool.NoneAvailable)
+      )
+
+      val missingResult = runInstallScript(
+        missingRoot,
+        missingBin,
+        missingInstallDir.toAbsolutePath.toString
+      )
+      assertScriptFailed(
+        "no-hash-tool",
+        missingResult,
+        "neither sha256sum nor shasum is available to verify the download"
+      )
+      assert(!Files.exists(missingInstallDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+    test("install.sh anchors a relative BINSTALLER_INSTALL_DIR to the caller working directory"):
+      val root      = tempDirectory("install-relative-dir")
+      val callerCwd = Files.createDirectories(root.resolve("caller-cwd"))
+      val fixtures  = Files.createDirectories(root.resolve("fixtures"))
+      val _         = buildValidRelease(root, fixtures, "#!/bin/sh\necho relative-dir\n")
+      val fakeBin   = prepareFakeBin(root, fixtures)
+
+      val result = runInstallScript(callerCwd, fakeBin, "nested/bin")
+      assertScriptSucceeded("relative-install-dir", result)
+      val installed = callerCwd.resolve("nested/bin/binstaller")
+      assert(Files.isRegularFile(installed, LinkOption.NOFOLLOW_LINKS))
+      assert(Files.isExecutable(installed))
+      assert(Files.readString(installed).contains("relative-dir"))
+      assert(result.output.contains(installed.toRealPath().toString))
+
+    test("install.sh fails when HOME is unset for default install dir or BINSTALLER_UPDATE_PATH=1"):
+      val defaultRoot     = tempDirectory("install-unset-home-default")
+      val defaultFixtures = Files.createDirectories(defaultRoot.resolve("fixtures"))
+      val defaultBin      = prepareFakeBin(defaultRoot, defaultFixtures)
+
+      val defaultResult = runInstallScriptWith(
+        defaultRoot,
+        defaultBin,
+        ScriptEnv(home = None, installDir = None)
+      )
+      assertScriptFailed(
+        "unset-home-default-dir",
+        defaultResult,
+        "HOME is not set; set BINSTALLER_INSTALL_DIR explicitly"
+      )
+
+      val rcRoot       = tempDirectory("install-unset-home-update-path")
+      val rcFixtures   = Files.createDirectories(rcRoot.resolve("fixtures"))
+      val rcInstallDir = rcRoot.resolve("out-bin")
+      val _            = buildValidRelease(rcRoot, rcFixtures, "#!/bin/sh\necho unset-home-rc\n")
+      val rcBin        = prepareFakeBin(rcRoot, rcFixtures)
+
+      val rcResult = runInstallScriptWith(
+        rcRoot,
+        rcBin,
+        ScriptEnv(
+          home = None,
+          installDir = Some(rcInstallDir.toAbsolutePath.toString),
+          extra = Map("BINSTALLER_UPDATE_PATH" -> "1")
+        )
+      )
+      assertScriptFailed(
+        "unset-home-update-path",
+        rcResult,
+        "HOME is not set; cannot update shell rc files"
+      )
+
+    test("install.sh rejects unsupported operating systems and architectures"):
+      Vector(
+        (
+          "unsupported-os",
+          FakeBinSpec(os = "FreeBSD", arch = "x86_64"),
+          "unsupported OS: FreeBSD (supported: Linux and macOS)"
+        ),
+        (
+          "unsupported-arch-linux",
+          FakeBinSpec(os = "Linux", arch = "riscv64"),
+          "unsupported architecture: riscv64"
+        ),
+        (
+          "unsupported-arch-macos",
+          FakeBinSpec(os = "Darwin", arch = "i386"),
+          "unsupported architecture: i386"
+        )
+      ).foreach: (label, spec, expectedError) =>
+        val root       = tempDirectory(s"install-platform-$label")
+        val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+        val installDir = root.resolve("out-bin")
+        val fakeBin    = prepareFakeBin(root, fixtures, spec)
+        val result     = runInstallScript(root, fakeBin, installDir.toAbsolutePath.toString)
+
+        assertScriptFailed(label, result, expectedError)
+        assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+    test("install.sh rejects non-hex and wrong-length SHA-256 digests"):
+      val invalidDigestMessage = "checksum file contains an invalid SHA-256 digest"
+      Vector(
+        ("non-hex", s"${"g" + "0" * 63}  $archiveName\n"),
+        ("too-short-63", s"${"a" * 63}  $archiveName\n"),
+        ("too-long-65", s"${"a" * 65}  $archiveName\n"),
+        ("empty-digest", s"  $archiveName\n")
+      ).foreach: (label, badChecksum) =>
+        val root       = tempDirectory(s"install-digest-$label")
+        val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+        val installDir = root.resolve("out-bin")
+        val _          = buildValidArchive(root, fixtures, "#!/bin/sh\necho digest\n")
+        val _          = Files.writeString(fixtures.resolve(s"$archiveName.sha256"), badChecksum)
+        val fakeBin    = prepareFakeBin(root, fixtures)
+        val result     = runInstallScript(root, fakeBin, installDir.toAbsolutePath.toString)
+
+        assertScriptFailed(label, result, invalidDigestMessage)
+        assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+
+    test("install.sh handles leading-zero and multi-segment glibc version comparisons"):
+      val linuxTarget = "linux-amd64"
+      Vector(
+        (
+          "leading-zero-2.09-rejected",
+          "2.09",
+          Some("glibc 2.09 is too old; binstaller requires glibc 2.39 or newer")
+        ),
+        (
+          "multi-segment-2.38.9-rejected",
+          "2.38.9",
+          Some("glibc 2.38.9 is too old; binstaller requires glibc 2.39 or newer")
+        ),
+        ("multi-segment-2.39.0-accepted", "2.39.0", None),
+        ("multi-segment-2.39.1-accepted", "2.39.1", None),
+        ("major-bump-3.0-accepted", "3.0", None)
+      ).foreach: (label, glibcVersion, expectedError) =>
+        val root       = tempDirectory(s"install-glibc-edge-$label")
+        val fixtures   = Files.createDirectories(root.resolve("fixtures"))
+        val installDir = root.resolve("out-bin")
+        val _          = buildValidRelease(root, fixtures, s"#!/bin/sh\necho $label\n", linuxTarget)
+        val spec       = FakeBinSpec(
+          os = "Linux",
+          arch = "x86_64",
+          getconfScript = Some(s"#!/bin/sh\nprintf 'glibc $glibcVersion\\n'\n")
+        )
+        val fakeBin = prepareFakeBin(root, fixtures, spec)
+        val result  = runInstallScript(root, fakeBin, installDir.toAbsolutePath.toString)
+
+        expectedError match
+          case Some(fragment) =>
+            assertScriptFailed(label, result, fragment)
+            assert(!Files.exists(installDir.resolve("binstaller"), LinkOption.NOFOLLOW_LINKS))
+          case None =>
+            assertScriptSucceeded(label, result)
+            val installed = installDir.resolve("binstaller")
+            assert(Files.isRegularFile(installed, LinkOption.NOFOLLOW_LINKS))
+            assert(Files.readString(installed).contains(label))

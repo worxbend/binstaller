@@ -474,3 +474,71 @@ object SymlinkPathsTest extends TestSuite with CoreTestSupport:
           OrderedPathOwner[CharSequence]("second", 1)
         )
       )
+
+    test("DisjointPathTracker preserves first-recorded order across interleaved re-recordings"):
+      val tracker = DisjointPathTracker[String]()
+      tracker.record(Path.of("/apps/shared/a1"), "alpha")
+      tracker.record(Path.of("/apps/shared/b1"), "beta")
+      tracker.record(Path.of("/apps/shared/a2"), "alpha")
+      tracker.record(Path.of("/apps/shared/c1"), "gamma")
+      tracker.record(Path.of("/apps/shared/b2"), "beta")
+
+      assert(tracker.nestedConflictOwner(Path.of("/apps/shared")) == Some("alpha"))
+      assert(tracker.nestedConflictOwnerWhere(Path.of("/apps/shared"))(_ != "alpha") ==
+        Some("beta"))
+      assert(
+        tracker.nestedConflictOwnerWhere(Path.of("/apps/shared"))(owner =>
+          owner != "alpha" && owner != "beta"
+        ) == Some("gamma")
+      )
+
+    test("PathOwnerIndex orderedOwnersAtOrAbove and orderedOverlaps sort deterministically"):
+      val empty: PathOwnerIndex[String] = PathOwnerIndex.fromOrdered(Vector.empty)
+      assert(empty.orderedOwnersAtOrAbove(Path.of("/apps/suite")).isEmpty)
+      assert(empty.orderedOverlaps(Path.of("/apps/suite")).isEmpty)
+
+      val index: PathOwnerIndex[String] = PathOwnerIndex.build(Vector(
+        (Path.of("/apps/suite/alpha"), "alpha", 10),
+        (Path.of("/apps/suite"), "suite", 2),
+        (Path.of("/apps/suite/beta"), "beta", 5),
+        (Path.of("/apps"), "root", 8)
+      ))
+
+      assert(index.orderedOwnersAtOrAbove(Path.of("/apps/suite")) == Vector("suite", "root"))
+      assert(index.orderedOwnersAtOrAbove(Path.of("/apps/suite"))(_ != "suite") == Vector("root"))
+      assert(
+        index.orderedOverlaps(Path.of("/apps/suite")) == Vector(
+          PathOverlap(PathOverlapKind.AtOrAbove, "suite"),
+          PathOverlap(PathOverlapKind.StrictlyBelow, "beta"),
+          PathOverlap(PathOverlapKind.AtOrAbove, "root"),
+          PathOverlap(PathOverlapKind.StrictlyBelow, "alpha")
+        )
+      )
+      assert(
+        index.orderedOverlaps(Path.of("/apps/suite"))(_ != "suite") == Vector(
+          PathOverlap(PathOverlapKind.StrictlyBelow, "beta"),
+          PathOverlap(PathOverlapKind.AtOrAbove, "root"),
+          PathOverlap(PathOverlapKind.StrictlyBelow, "alpha")
+        )
+      )
+
+      val tied: PathOwnerIndex[String] = PathOwnerIndex.build(Vector(
+        (Path.of("/apps/suite/child"), "child", 1),
+        (Path.of("/apps/suite"), "parent", 1)
+      ))
+      assert(
+        tied.orderedOverlaps(Path.of("/apps/suite")) == Vector(
+          PathOverlap(PathOverlapKind.AtOrAbove, "parent"),
+          PathOverlap(PathOverlapKind.StrictlyBelow, "child")
+        )
+      )
+
+      val widened: PathOwnerIndex[CharSequence] = index
+      assert(widened.orderedOwnersAtOrAbove(Path.of("/apps/suite")) == Vector("suite", "root"))
+      assert(
+        widened.orderedOverlaps(Path.of("/apps/suite"))(_.toString != "root") == Vector(
+          PathOverlap[CharSequence](PathOverlapKind.AtOrAbove, "suite"),
+          PathOverlap[CharSequence](PathOverlapKind.StrictlyBelow, "beta"),
+          PathOverlap[CharSequence](PathOverlapKind.StrictlyBelow, "alpha")
+        )
+      )

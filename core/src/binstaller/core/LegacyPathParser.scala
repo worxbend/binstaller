@@ -11,6 +11,7 @@ private[core] object LegacyPathParser:
 
   def parse(rawPath: String): Either[InvalidLegacyPath, Path] =
     if rawPath == null then Left(InvalidLegacyPath("<null>", "path must not be null"))
+    else if rawPath.isEmpty then Left(InvalidLegacyPath(rawPath, "path must name a file"))
     else
       Path
         .of(rawPath)

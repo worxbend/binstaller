@@ -8,10 +8,8 @@ import java.nio.charset.StandardCharsets
 import java.net.http.HttpClient
 import java.time.Duration
 import java.util.Objects
-import scala.util.Failure
-import scala.util.Success
-import scala.util.Try
 import scala.util.Using
+import scala.util.control.NonFatal
 
 /** Expected failure from a text version resolver. */
 final case class HttpTextError(
@@ -83,7 +81,7 @@ private[core] final class JdkHttpTextClient private (
           onOversized = _ =>
             HttpTextError(
               url,
-              s"text response exceeds max allowed $maxResponseBytes bytes",
+              oversizedMessage(maxResponseBytes),
               Some(result.provenance)
             ),
           onTimeout = HttpTextError(url, timeoutMessage, Some(result.provenance)),
@@ -100,29 +98,33 @@ private[core] final class JdkHttpTextClient private (
   private def timeoutMessage: String =
     s"text response body timed out after ${TimeoutDuration.format(bodyTimeout)}"
 
+  private def oversizedMessage(maxBytes: Long): String =
+    s"text response exceeds max allowed $maxBytes bytes"
+
   private def readBounded(
       input: InputStream,
       maxBytes: Long,
       initialCapacity: Int
-  ): Either[String, String] = Try:
-    val output = ByteArrayOutputStream(initialCapacity)
-    val buffer = Array.ofDim[Byte](8192)
-    var total  = 0L
-    if Thread.currentThread().isInterrupted then
-      throw new InterruptedException("text response read interrupted")
-    var count = input.read(buffer)
-    while count != -1 do
+  ): Either[String, String] =
+    try
+      val output   = ByteArrayOutputStream(initialCapacity)
+      val buffer   = Array.ofDim[Byte](8192)
+      var total    = 0L
+      var exceeded = false
       if Thread.currentThread().isInterrupted then
         throw new InterruptedException("text response read interrupted")
-      total += count
-      if total > maxBytes then
-        throw IllegalArgumentException(s"text response exceeds max allowed $maxBytes bytes")
-      output.write(buffer, 0, count)
-      count = input.read(buffer)
-    output.toString(StandardCharsets.UTF_8)
-  match
-    case Success(text)  => Right(text)
-    case Failure(error) => Left(Diagnostics.describe(error))
+      var count = input.read(buffer)
+      while count != -1 && !exceeded do
+        if Thread.currentThread().isInterrupted then
+          throw new InterruptedException("text response read interrupted")
+        total += count
+        if total > maxBytes then exceeded = true
+        else
+          output.write(buffer, 0, count)
+          count = input.read(buffer)
+      if exceeded then Left(oversizedMessage(maxBytes))
+      else Right(output.toString(StandardCharsets.UTF_8))
+    catch case NonFatal(error) => Left(Diagnostics.describe(error))
 
 private[core] object JdkHttpTextClient:
 

@@ -691,16 +691,18 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
 
       val before   = DownloadArtifactFiles.registeredExitDeletionCount
       val realFile = Files.createTempFile(dir, "binstaller-download-", ".artifact")
-      DownloadArtifactFiles.exitDeletion(realFile)
-      assert(DownloadArtifactFiles.registeredExitDeletionCount == before + 1)
-      BinaryDownloadArtifact(
-        realFile,
-        UrlProvenance.direct("https://example.invalid/alpha"),
-        Sha256Digest.trusted("a" * 64),
-        0L
-      ).discard()
-      assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
-      assert(!Files.exists(realFile))
+      try
+        DownloadArtifactFiles.exitDeletion(realFile)
+        assert(DownloadArtifactFiles.registeredExitDeletionCount == before + 1)
+        BinaryDownloadArtifact(
+          realFile,
+          UrlProvenance.direct("https://example.invalid/alpha"),
+          Sha256Digest.trusted("a" * 64),
+          0L
+        ).discard()
+        assert(DownloadArtifactFiles.registeredExitDeletionCount == before)
+        assert(!Files.exists(realFile))
+      finally DownloadArtifactFiles.discard(realFile)
 
     test("JDK metadata and text clients fast-reject oversized Content-Length without reading body"):
       val readCalled = AtomicBoolean(false)

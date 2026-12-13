@@ -9,7 +9,7 @@ import scala.collection.mutable
  */
 private[core] final class DisjointPathTracker[A]:
   private val byPath          = mutable.HashMap.empty[Path, A]
-  private val strictAncestors = mutable.HashMap.empty[Path, mutable.ArrayBuffer[A]]
+  private val strictAncestors = mutable.HashMap.empty[Path, mutable.LinkedHashSet[A]]
 
   def exactOwner(path: Path): Option[A] = byPath.get(path)
 
@@ -49,12 +49,17 @@ private[core] final class DisjointPathTracker[A]:
   def record(path: Path, owner: A): Unit =
     val _ = byPath.getOrElseUpdate(path, owner)
     SafePaths.strictAncestors(path).foreach: ancestor =>
-      val owners = strictAncestors.getOrElseUpdate(ancestor, mutable.ArrayBuffer.empty)
-      if !owners.contains(owner) then
-        val _ = owners += owner
+      val _ = strictAncestors.getOrElseUpdate(ancestor, mutable.LinkedHashSet.empty) += owner
 
 /** An owner recorded in a [[PathOwnerIndex]] together with its stable reporting order. */
 private[core] final case class OrderedPathOwner[+A](owner: A, order: Int)
+
+/** Direction of a hierarchy overlap reported by [[PathOwnerIndex.orderedOverlaps]]. */
+private[core] enum PathOverlapKind:
+  case AtOrAbove, StrictlyBelow
+
+/** An overlapping owner match returned in reporting order by [[PathOwnerIndex.orderedOverlaps]]. */
+private[core] final case class PathOverlap[+A](kind: PathOverlapKind, owner: A)
 
 /**
  * Immutable multi-owner path hierarchy index unifying exact/enclosing and strict-descendant lookups
@@ -75,7 +80,50 @@ private[core] final class PathOwnerIndex[+A] private (
   def ownersStrictlyBelow(path: Path): Iterator[OrderedPathOwner[A]] =
     underAncestor.getOrElse(path, Vector.empty).iterator
 
+  /** Owners whose recorded path equals or encloses `path`, sorted by reporting order. */
+  def orderedOwnersAtOrAbove(path: Path): Vector[A] = orderedOwnersAtOrAbove(path)(_ => true)
+
+  /**
+   * Owners matching `predicate` whose recorded path equals or encloses `path`, sorted by reporting
+   * order.
+   */
+  def orderedOwnersAtOrAbove(path: Path)(predicate: A => Boolean): Vector[A] = ownersAtOrAbove(path)
+    .filter(matched => predicate(matched.owner))
+    .toVector
+    .sortBy(_.order)
+    .map(_.owner)
+
+  /**
+   * All overlapping owners (equal, enclosing, or strictly nested) for `path`, sorted by reporting
+   * order.
+   */
+  def orderedOverlaps(path: Path): Vector[PathOverlap[A]] = orderedOverlaps(path)(_ => true)
+
+  /**
+   * All overlapping owners matching `predicate` (equal, enclosing, or strictly nested) for `path`,
+   * sorted by reporting order.
+   */
+  def orderedOverlaps(path: Path)(predicate: A => Boolean): Vector[PathOverlap[A]] =
+    val atOrAbove =
+      PathOwnerIndex.taggedOverlaps(ownersAtOrAbove(path), PathOverlapKind.AtOrAbove, predicate)
+    val strictlyBelow = PathOwnerIndex.taggedOverlaps(
+      ownersStrictlyBelow(path),
+      PathOverlapKind.StrictlyBelow,
+      predicate
+    )
+    (atOrAbove ++ strictlyBelow).toVector.sortBy(_.order).map(_.overlap)
+
 private[core] object PathOwnerIndex:
+
+  private final case class OrderedOverlap[+A](order: Int, overlap: PathOverlap[A])
+
+  private def taggedOverlaps[A](
+      entries: Iterator[OrderedPathOwner[A]],
+      kind: PathOverlapKind,
+      predicate: A => Boolean
+  ): Iterator[OrderedOverlap[A]] = entries.collect:
+    case matched if predicate(matched.owner) =>
+      OrderedOverlap(matched.order, PathOverlap(kind, matched.owner))
 
   def build[A](entries: IterableOnce[(Path, A, Int)]): PathOwnerIndex[A] =
     val byPath        = mutable.HashMap.empty[Path, mutable.ArrayBuffer[OrderedPathOwner[A]]]

@@ -14,6 +14,7 @@ import binstaller.config.SymlinkPrivilege
 import binstaller.config.ValidationError
 
 import java.nio.file.Path
+import java.util.Objects
 
 /**
  * Variable-resolution inputs and display redaction policy for manifest resolution.
@@ -266,19 +267,33 @@ enum ResolvedChecksumSource:
 object ResolvedChecksum:
 
   /** Render the checksum source for user-facing diagnostics. */
-  def sourceDescription(checksum: ResolvedChecksum): String = checksum.source match
-    case ResolvedChecksumSource.Configured                        => "configured in manifest"
-    case ResolvedChecksumSource.Discovered(url, file, provenance) =>
-      s"discovered from $url for $file" + UrlProvenance.redirectSuffix(Some(provenance)) +
-        "; trust-on-first-use: fetched from the same release, not independent integrity"
-    case ResolvedChecksumSource.Locked(lockPath) => s"pinned by lock file $lockPath"
+  def sourceDescription(checksum: ResolvedChecksum): String =
+    sourceDescription(checksum, SensitiveValueRedactions.empty)
+
+  /** Render the checksum source for user-facing diagnostics with redactions and terminal safety. */
+  def sourceDescription(
+      checksum: ResolvedChecksum,
+      redactions: SensitiveValueRedactions
+  ): String =
+    val description = requireChecksumSource(checksum) match
+      case ResolvedChecksumSource.Configured                        => "configured in manifest"
+      case ResolvedChecksumSource.Discovered(url, file, provenance) =>
+        s"discovered from $url for $file" +
+          UrlProvenance.redirectSuffix(Option(provenance), redactions) +
+          "; trust-on-first-use: fetched from the same release, not independent integrity"
+      case ResolvedChecksumSource.Locked(lockPath) => s"pinned by lock file $lockPath"
+    RenderSafety.terminalLine(description, redactions)
 
   /** What to do about a mismatch: the advice names the file that holds the expected digest. */
-  def mismatchSuggestion(checksum: ResolvedChecksum): String = checksum.source match
+  def mismatchSuggestion(checksum: ResolvedChecksum): String = requireChecksumSource(checksum) match
     case ResolvedChecksumSource.Configured | ResolvedChecksumSource.Discovered(_, _, _) =>
       "verify the downloaded artifact before updating the manifest checksum"
     case ResolvedChecksumSource.Locked(_) =>
       "verify the downloaded artifact before updating the lock file with `binstaller lock`"
+
+  private def requireChecksumSource(checksum: ResolvedChecksum): ResolvedChecksumSource =
+    val validChecksum = Objects.requireNonNull(checksum, "checksum must not be null")
+    Objects.requireNonNull(validChecksum.source, "checksum.source must not be null")
 
 /** Resolved archive mappings paired with the original archive declaration. */
 final case class ResolvedArchive(

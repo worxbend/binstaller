@@ -1504,17 +1504,13 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         redactions
       )
 
-      val threads = (0 until 4).map: idx =>
-        new Thread(() =>
+      runWorkers((0 until 4).map: idx =>
+        () =>
           var i = 0
           while i < 200 do
             val url = if (i + idx) % 2 == 0 then urlA else urlB
             observer.onProgress(BinaryDownloadProgress.Advanced(url, i.toLong, Some(200L)))
-            i += 1
-        )
-      threads.foreach(_.start())
-      threads.foreach(_.join(5000L))
-      assert(threads.forall(!_.isAlive))
+            i += 1)
       val urls = observed.asScala.toVector
       assert(urls.size == 800)
       assert(urls.forall(u => u == safeA || u == safeB))
@@ -1895,12 +1891,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val policy = ResolvedPolicy.restricted(appsDir.toString).copy(
         continueOnError = binstaller.config.PolicyOverride.Disabled
       )
-      val pipeline = ToolInstallPipeline(
-        downloadClient,
-        InstallFileSystem.nio,
-        CommandExecutor.process,
-        SudoCredentialProvider.unavailable
-      )
+      val preparer  = ToolArtifactPreparer(downloadClient, InstallFileSystem.nio)
       val resources = PreparationResources()
       val context   = ApplyRunContext(
         policy = policy,
@@ -1911,7 +1902,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
 
       val prepared = OrderedToolPreparer.runInOrder(
         Vector(alpha, beta, gamma),
-        pipeline,
+        preparer,
         context,
         resources,
         Vector.empty[PreparedToolResult]
@@ -2399,3 +2390,117 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         "beta"  -> ApplyStateToolStatus.Completed,
         "alpha" -> ApplyStateToolStatus.Completed
       ))
+
+    test(
+      "ApplyStateStore rejects [null] JSON and programmatic Some(null) for optional ApplyStateTool fields"
+    ):
+      val tempRoot  = tempDirectory("core-state-option-nulls")
+      val store     = ApplyStateStore.nio(tempRoot)
+      val statePath = tempRoot.resolve("some-null.state.json")
+
+      val tamperedPayloads = Vector(
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":[null],"message":null,"download":null}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":null,"message":[null],"download":null}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","status":"completed","installDir":null,"message":null,"download":[null]}]}"""
+      )
+      tamperedPayloads.zipWithIndex.foreach: (json, idx) =>
+        val path = tempRoot.resolve(s"bad-opt-$idx.state.json")
+        Files.writeString(path, json)
+        assert(store.load(path) match
+          case Left(_: ApplyStateError.DecodeFailed) => true
+          case other => abort(s"expected DecodeFailed for payload $idx ($json), got $other"))
+
+      val baseTool = ApplyStateTool(
+        name = toolName("alpha"),
+        status = ApplyStateToolStatus.Completed,
+        installDir = Some("/tmp/apps/alpha"),
+        message = None,
+        download = None
+      )
+      val someNullCases = Vector(
+        "installDir" -> baseTool.copy(installDir = Some(null)),
+        "message"    -> baseTool.copy(message = Some(null)),
+        "download"   -> baseTool.copy(download = Some(null))
+      )
+      someNullCases.foreach: (fieldName, badTool) =>
+        val badState = ApplyState(ApplyState.schemaVersion, "profile", "fp", Vector(badTool))
+        store.save(statePath, badState) match
+          case Left(ApplyStateError.WriteFailed(path, message)) =>
+            assert(path == statePath)
+            assert(message.contains(s"field '$fieldName' must not contain null"))
+          case other => abort(s"expected WriteFailed for $fieldName, got $other")
+
+      val nullOptionState = ApplyState(
+        ApplyState.schemaVersion,
+        "profile",
+        "fp",
+        Vector(baseTool.copy(installDir = null))
+      )
+      store.save(statePath, nullOptionState) match
+        case Left(ApplyStateError.WriteFailed(path, message)) =>
+          assert(path == statePath)
+          assert(message.contains("field 'installDir' must not be null"))
+        case other => abort(s"expected WriteFailed for null installDir, got $other")
+
+      assert(!Files.exists(statePath))
+      assert(!hasTempStateFile(tempRoot, "some-null.state.json"))
+
+      val validState = ApplyState(ApplyState.schemaVersion, "profile", "fp", Vector(baseTool))
+      assert(store.save(statePath, validState) == Right(()))
+      assert(store.load(statePath) == Right(Some(validState)))
+
+    test(
+      "applyWithEvents queries ApplyStateStore.cwd only once and preserves state-path rendering"
+    ):
+      val tempRoot      = tempDirectory("core-state-cwd-once")
+      val stateFile     = "single-cwd.state.json"
+      val config        = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+      val delegate      = ApplyStateStore.nio(tempRoot)
+      val cwdCalls      = java.util.concurrent.atomic.AtomicInteger(0)
+      val countingStore = new ApplyStateStore:
+        def cwd: Path =
+          val _ = cwdCalls.incrementAndGet()
+          delegate.cwd
+        def load(path: Path): Either[ApplyStateError, Option[ApplyState]]      = delegate.load(path)
+        def save(path: Path, state: ApplyState): Either[ApplyStateError, Unit] =
+          delegate.save(path, state)
+      val service = testResolvingService(
+        httpTextClient = FakeHttpTextClient(""),
+        installer =
+          DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
+        stateStore = countingStore
+      )
+
+      val firstObserver = RecordingInstallerEventObserver()
+      val firstResult   = service.applyWithEvents(applyOptions(config), firstObserver)
+      assert(firstResult.status == InstallerRunStatus.Succeeded)
+      assert(cwdCalls.get() == 1)
+      assert(Files.isRegularFile(tempRoot.resolve(stateFile)))
+      assert(firstObserver.events.exists:
+        case InstallerEvent.PlanReady(_, Some(path), _) => path == stateFile
+        case _                                          => false)
+      assert(firstObserver.events.exists:
+        case InstallerEvent.LogLine(None, line, _) => line == s"state file: $stateFile"
+        case _                                     => false)
+      assert(firstObserver.events.exists:
+        case InstallerEvent.StateLoading(path, _) => path == stateFile
+        case _                                    => false)
+      assert(firstObserver.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 2, 0, 0, Some(path), _, _) =>
+          path == stateFile
+        case _ => false)
+
+      val secondObserver = RecordingInstallerEventObserver()
+      val secondResult   = service.applyWithEvents(applyOptions(config), secondObserver)
+      val resolvedString = tempRoot.resolve(stateFile).toAbsolutePath.normalize().toString
+      assert(secondResult.status == InstallerRunStatus.Succeeded)
+      assert(secondResult.skippedTools == 2)
+      assert(cwdCalls.get() == 2)
+      assert(secondObserver.events.exists:
+        case InstallerEvent.ToolSkipped(_, "already completed in state", Some(path), _) => path ==
+            resolvedString
+        case _ => false)
+      assert(secondObserver.events.exists:
+        case InstallerEvent.Summary(InstallerRunStatus.Succeeded, 0, 0, 2, Some(path), _, _) =>
+          path == stateFile
+        case _ => false)

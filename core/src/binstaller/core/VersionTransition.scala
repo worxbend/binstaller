@@ -3,6 +3,7 @@ package binstaller.core
 import binstaller.config.ToolName
 
 import java.nio.file.Path
+import java.util.Objects
 import scala.util.control.NonFatal
 
 /** Outcome classification for a tool's version transition during an apply run. */
@@ -26,11 +27,15 @@ object VersionTransition:
       previousVersion: Option[String],
       targetVersion: String
   ): VersionTransition =
-    val outcome = previousVersion match
-      case None                                => VersionTransitionOutcome.Installed
-      case Some(prev) if prev == targetVersion => VersionTransitionOutcome.Reinstalled
-      case Some(_)                             => VersionTransitionOutcome.Updated
-    VersionTransition(toolName, previousVersion, targetVersion, outcome)
+    val validToolName        = Objects.requireNonNull(toolName, "toolName must not be null")
+    val validPreviousVersion =
+      Objects.requireNonNull(previousVersion, "previousVersion must not be null")
+    val validTargetVersion = Objects.requireNonNull(targetVersion, "targetVersion must not be null")
+    val outcome            = validPreviousVersion match
+      case None                                     => VersionTransitionOutcome.Installed
+      case Some(prev) if prev == validTargetVersion => VersionTransitionOutcome.Reinstalled
+      case Some(_)                                  => VersionTransitionOutcome.Updated
+    VersionTransition(validToolName, validPreviousVersion, validTargetVersion, outcome)
 
   /** Render a transition in `tool: prev -> target (outcome)` form. */
   def render(transition: VersionTransition): String =
@@ -41,19 +46,28 @@ object VersionTransition:
       transition: VersionTransition,
       redactions: SensitiveValueRedactions
   ): String =
-    val tool     = RenderSafety.terminalLine(transition.toolName.value, redactions)
-    val previous =
-      RenderSafety.terminalLine(transition.previousVersion.getOrElse("none"), redactions)
-    val target = RenderSafety.terminalLine(transition.targetVersion, redactions)
-    s"$tool: $previous -> $target (${outcomeLabel(transition.outcome)})"
+    val validTransition = Objects.requireNonNull(transition, "transition must not be null")
+    val validToolName   =
+      Objects.requireNonNull(validTransition.toolName, "transition.toolName must not be null")
+    val validPrevious = Objects.requireNonNull(
+      validTransition.previousVersion,
+      "transition.previousVersion must not be null"
+    )
+    val validOutcome =
+      Objects.requireNonNull(validTransition.outcome, "transition.outcome must not be null")
+    val tool     = RenderSafety.terminalLine(validToolName.value, redactions)
+    val previous = RenderSafety.terminalLine(validPrevious.getOrElse("none"), redactions)
+    val target   = RenderSafety.terminalLine(validTransition.targetVersion, redactions)
+    s"$tool: $previous -> $target (${outcomeLabel(validOutcome)})"
 
   /** Stable lowercase label for a transition outcome. */
-  def outcomeLabel(outcome: VersionTransitionOutcome): String = outcome match
-    case VersionTransitionOutcome.Installed   => "installed"
-    case VersionTransitionOutcome.Updated     => "updated"
-    case VersionTransitionOutcome.Reinstalled => "reinstalled"
-    case VersionTransitionOutcome.Skipped     => "skipped"
-    case VersionTransitionOutcome.Failed      => "failed"
+  def outcomeLabel(outcome: VersionTransitionOutcome): String =
+    Objects.requireNonNull(outcome, "outcome must not be null") match
+      case VersionTransitionOutcome.Installed   => "installed"
+      case VersionTransitionOutcome.Updated     => "updated"
+      case VersionTransitionOutcome.Reinstalled => "reinstalled"
+      case VersionTransitionOutcome.Skipped     => "skipped"
+      case VersionTransitionOutcome.Failed      => "failed"
 
   private[core] def targetVersion(
       tool: ResolvedTool,

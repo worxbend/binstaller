@@ -1044,18 +1044,9 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
         Vector(ResolvedExtractMapping("pkg/bin/alpha", "bin/alpha")),
         Vector.empty
       )
-      val interrupted = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val worker      = new Thread(() =>
-        Thread.currentThread().interrupt()
-        try
-          val _ =
-            InstallFileSystem.nio.stageArchiveFromFile(installDir, Vector.empty, archive, artifact)
-        catch case _: InterruptedException => interrupted.set(true)
-      )
-      worker.start()
-      worker.join(5000L)
-      assert(!worker.isAlive)
-      assert(interrupted.get())
+      assertInterruptedOnWorker():
+        val _ =
+          InstallFileSystem.nio.stageArchiveFromFile(installDir, Vector.empty, archive, artifact)
       assert(!hasStagedInstall(tempRoot.resolve("apps"), "alpha"))
 
     test("TarStreamReader rejects corrupt tar octal size headers with domain diagnostic"):

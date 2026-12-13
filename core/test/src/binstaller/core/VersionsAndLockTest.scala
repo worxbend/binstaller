@@ -1,8 +1,12 @@
 package binstaller.core
 
+import binstaller.config.BinaryToolSpec
 import binstaller.config.ChecksumAlgorithm
 import binstaller.config.ConfigLoadError
 import binstaller.config.ConfigModule
+import binstaller.config.DownloadSpec
+import binstaller.config.PlanEntry
+import binstaller.config.PlanKind
 import binstaller.config.Sha256Digest
 import utest.*
 
@@ -2400,3 +2404,287 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val applyInt = assertThrows[InterruptedException]:
         val _ = interruptService.applyWithEvents(opts, InstallerEventObserver.none)
       assert(applyInt.getMessage == "profile interrupted")
+
+    test(
+      "LockFileStore rejects [null] JSON and programmatic Some(null) for optional LockFileTool fields"
+    ):
+      val tempRoot   = tempDirectory("core-lock-option-nulls")
+      val store      = LockFileStore.nio
+      val lockPath   = tempRoot.resolve("some-null.lock.json")
+      val normalized = lockPath.toAbsolutePath.normalize()
+
+      val tamperedPayloads = Vector(
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":[null],"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":null,"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":[null],"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":null,"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":[null],"checksum":null,"dynamicSource":false}]}""",
+        """{"schemaVersion":1,"profileName":"p","manifestFingerprint":"fp","tools":[{"name":"alpha","resolvedVersion":null,"versionProvenance":null,"downloadProvenance":{"initialUrl":"https://a","finalUrl":"https://a","redirects":[]},"sizeBytes":null,"checksum":[null],"dynamicSource":false}]}"""
+      )
+      tamperedPayloads.zipWithIndex.foreach: (json, idx) =>
+        val path = tempRoot.resolve(s"bad-opt-$idx.lock.json")
+        Files.writeString(path, json)
+        assert(store.load(path) match
+          case Left(_: LockFileError.DecodeFailed) => true
+          case other => abort(s"expected DecodeFailed for payload $idx ($json), got $other"))
+
+      val baseTool = LockFileTool(
+        name = toolName("alpha"),
+        resolvedVersion = Some("1.0.0"),
+        versionProvenance = None,
+        downloadProvenance = UrlProvenance.direct("https://example.invalid/alpha"),
+        sizeBytes = Some(0L),
+        checksum = None,
+        dynamicSource = false
+      )
+      val someNullCases = Vector(
+        "resolvedVersion"   -> baseTool.copy(resolvedVersion = Some(null)),
+        "versionProvenance" -> baseTool.copy(versionProvenance = Some(null)),
+        "sizeBytes"         -> baseTool.copy(sizeBytes = Some(null).asInstanceOf[Option[Long]]),
+        "checksum"          -> baseTool.copy(checksum = Some(null))
+      )
+      someNullCases.foreach: (fieldName, badTool) =>
+        val badLock = LockFile(LockFile.schemaVersion, "profile", "fp", Vector(badTool))
+        store.save(lockPath, badLock) match
+          case Left(LockFileError.WriteFailed(path, message)) =>
+            assert(path == normalized)
+            assert(message.contains(s"field '$fieldName' must not contain null"))
+          case other => abort(s"expected WriteFailed for $fieldName, got $other")
+
+      val nullOptionLock = LockFile(
+        LockFile.schemaVersion,
+        "profile",
+        "fp",
+        Vector(baseTool.copy(sizeBytes = null))
+      )
+      store.save(lockPath, nullOptionLock) match
+        case Left(LockFileError.WriteFailed(path, message)) =>
+          assert(path == normalized)
+          assert(message.contains("field 'sizeBytes' must not be null"))
+        case other => abort(s"expected WriteFailed for null sizeBytes, got $other")
+
+      assert(!Files.exists(lockPath))
+
+      val validLock = LockFile(LockFile.schemaVersion, "profile", "fp", Vector(baseTool))
+      assert(store.save(lockPath, validLock) == Right(()))
+      assert(store.load(lockPath) == Right(validLock))
+
+    test(
+      "non-file and directory lock paths fail offline with zero network calls and zero writes outside CWD"
+    ):
+      val tempRoot      = tempDirectory("core-lock-nonfile-paths")
+      val config        = writeConfig(tempRoot, lockYaml(tempRoot))
+      val httpCalls     = java.util.concurrent.atomic.AtomicInteger(0)
+      val metadataCalls = java.util.concurrent.atomic.AtomicInteger(0)
+      val storeLoads    = java.util.concurrent.atomic.AtomicInteger(0)
+      val storeSaves    = java.util.concurrent.atomic.AtomicInteger(0)
+      val httpClient    = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          val _ = httpCalls.incrementAndGet()
+          Left(HttpTextError(url, "must not make HTTP calls"))
+      val metadataClient = new BinaryMetadataClient:
+        def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
+          val _ = metadataCalls.incrementAndGet()
+          Left(BinaryMetadataError(url, "must not inspect metadata"))
+      val recordingStore = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] =
+          val _ = storeLoads.incrementAndGet()
+          Left(LockFileError.Missing(path))
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+          val _ = storeSaves.incrementAndGet()
+          Right(())
+      val service = testResolvingService(
+        httpTextClient = httpClient,
+        installer = DirectBinaryInstaller(
+          FakeBinaryDownloadClient.failure("must not download"),
+          InstallFileSystem.nio
+        ),
+        stateStore = ApplyStateStore.nio(tempRoot),
+        metadataClient = metadataClient,
+        lockFileStore = recordingStore
+      )
+
+      val badRawPaths = Vector("", ".", "./.", "..", "/", "dir/.", "foo/..", "/tmp/..")
+      badRawPaths.foreach: badPath =>
+        service.lock(LockRequest(ProfileInput.File(config), Path.of(badPath))) match
+          case Left(LockCommandError.InvalidPath(_, msg)) => assert(msg == "path must name a file")
+          case other => abort(s"expected InvalidPath for typed lock '$badPath', got $other")
+
+        val cliLock = service.lock(applyOptions(config), LockOptions(badPath))
+        assert(cliLock.status == InstallerRunStatus.Failed)
+        assert(cliLock.lines.exists(_.contains("path must name a file")))
+
+        val lockedOpts = applyOptions(config).copy(
+          lockPath = badPath,
+          lockedApply = LockedApplyMode.Enabled
+        )
+        val planRes  = service.plan(lockedOpts)
+        val applyRes = service.apply(lockedOpts)
+        assert(planRes.status == InstallerRunStatus.Failed)
+        assert(planRes.lines.exists(_.contains("path must name a file")))
+        assert(applyRes.status == InstallerRunStatus.Failed)
+        assert(applyRes.lines.exists(_.contains("path must name a file")))
+
+      assert(httpCalls.get() == 0)
+      assert(metadataCalls.get() == 0)
+      assert(storeLoads.get() == 0)
+      assert(storeSaves.get() == 0)
+      assert(!Files.exists(tempRoot.resolve("apps")))
+
+      // Valid relative, dotfile, and parent-traversing file paths remain accepted.
+      Vector(
+        "./valid.lock.json",
+        "../valid.lock.json",
+        "dir/../valid.lock.json",
+        ".binstaller.lock.json"
+      )
+        .foreach: goodPath =>
+          assert(LockFileBuilder.parseOutputPath(goodPath).isRight)
+
+      // NioLockFileStore.save directly rejects non-file paths without creating temp files in CWD or parent.
+      val sampleLock   = LockFile(LockFile.schemaVersion, "profile", "fp", Vector.empty)
+      val subDir       = Files.createDirectory(tempRoot.resolve("isolated-sub"))
+      val tempCheckDir = Files.createDirectory(subDir.resolve("nested"))
+      val badNioPaths  = badRawPaths.map(Path.of(_)) ++ Vector(
+        tempCheckDir.resolve("."),
+        tempCheckDir.resolve("..")
+      )
+      def listEntries(dir: Path): java.util.Set[Path] =
+        scala.util.Using.resource(Files.list(dir))(_.collect(java.util.stream.Collectors.toSet()))
+
+      val cwd          = Path.of("").toAbsolutePath.normalize()
+      val cwdParent    = Option(cwd.getParent)
+      val beforeCwd    = listEntries(cwd)
+      val beforeParent = cwdParent.map(listEntries)
+
+      badNioPaths.foreach: badPath =>
+        val expectedNormalized = badPath.toAbsolutePath.normalize()
+        LockFileStore.nio.save(badPath, sampleLock) match
+          case Left(LockFileError.WriteFailed(path, msg)) =>
+            assert(path == expectedNormalized)
+            assert(msg == "path must name a file")
+          case other =>
+            abort(s"expected WriteFailed for NioLockFileStore.save '$badPath', got $other")
+
+      assert(listEntries(cwd) == beforeCwd)
+      cwdParent.foreach(p => assert(beforeParent.contains(listEntries(p))))
+      assert(listEntries(subDir) == java.util.Set.of(tempCheckDir))
+      assert(listEntries(tempCheckDir).isEmpty)
+
+    test(
+      "GitHub latest-release tag parsing trims ASCII whitespace and rejects C0 control characters"
+    ):
+      val plan = resolve(sameRepoGitHubYaml)
+      def statusesForTag(rawTag: String): Map[binstaller.config.ToolName, NewerVersionStatus] =
+        val json   = ujson.Obj("tag_name" -> rawTag).render()
+        val client = new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Right(HttpTextResponse(json, UrlProvenance.direct(url)))
+        GitHubReleaseVersions.versionStatusByTool(plan, client)
+
+      Vector("v0.41.0", " v0.41.0\n", "\tv0.41.0\r\n", " \t v0.41.0 \r\n ").foreach: validTag =>
+        assert(statusesForTag(validTag) == Map(
+          toolName("jujutsu")     -> NewerVersionStatus.Available("v0.41.0"),
+          toolName("jujutsu-alt") -> NewerVersionStatus.Available("v0.41.0")
+        ))
+
+      Vector(
+        " \t\r\n ",
+        "\u001bv0.41.0",
+        "v0.41.0\u001b",
+        "\u0000v0.41.0",
+        "v0.41.0\u0000",
+        "\u0007v0.41.0",
+        "v0.41.0\u0008",
+        "\u000bv0.41.0",
+        "v0.41.0\u000c",
+        " \u001bv0.41.0\r\n",
+        "v0.41.0\u001b[2J"
+      ).foreach: rejectedTag =>
+        assert(statusesForTag(rejectedTag) == Map(
+          toolName("jujutsu")     -> NewerVersionStatus.Unknown,
+          toolName("jujutsu-alt") -> NewerVersionStatus.Unknown
+        ))
+
+    test(
+      "LockFileMerge.merge enforces compatibility gates and preserves manifest and custom order"
+    ):
+      def planEntry(name: String): PlanEntry = PlanEntry(
+        name = toolName(name),
+        kind = PlanKind.BinaryTool,
+        description = None,
+        when = None,
+        spec = BinaryToolSpec(
+          versionRef = name,
+          installDir = s"/tmp/apps/$name",
+          createDirectories = Vector.empty,
+          download = DownloadSpec(s"https://example.invalid/$name", name, None, None),
+          executables = Vector.empty,
+          symlinks = Vector.empty
+        )
+      )
+
+      def lockTool(name: String, version: String): LockFileTool = LockFileTool(
+        name = toolName(name),
+        resolvedVersion = Some(version),
+        versionProvenance = None,
+        downloadProvenance = UrlProvenance.direct(s"https://example.invalid/$name-$version"),
+        sizeBytes = Some(10L),
+        checksum = None,
+        dynamicSource = false
+      )
+
+      val plan    = Vector(planEntry("alpha"), planEntry("beta"), planEntry("gamma"))
+      val written = LockFile(
+        LockFile.schemaVersion,
+        "workstation",
+        "fp-1",
+        Vector(lockTool("beta", "2.1.0"))
+      )
+
+      // Compatible merge restores manifest order when existing entries are out of order.
+      val outOfOrderExisting = LockFile(
+        LockFile.schemaVersion,
+        "workstation",
+        "fp-1",
+        Vector(
+          lockTool("gamma", "3.0.0"),
+          lockTool("beta", "2.0.0"),
+          lockTool("alpha", "1.0.0")
+        )
+      )
+      val reordered = LockFileMerge.merge(written, Some(outOfOrderExisting), plan)
+      assert(reordered.keptEntries == 2)
+      assert(reordered.lockFile.tools.map(t => t.name.value -> t.resolvedVersion) == Vector(
+        "alpha" -> Some("1.0.0"),
+        "beta"  -> Some("2.1.0"),
+        "gamma" -> Some("3.0.0")
+      ))
+
+      // Hand-edited entries absent from the manifest stay in their original relative order at the end.
+      val withHandEdited = outOfOrderExisting.copy(tools =
+        Vector(
+          lockTool("custom-z", "9.0.0"),
+          lockTool("gamma", "3.0.0"),
+          lockTool("beta", "2.0.0"),
+          lockTool("custom-a", "8.0.0"),
+          lockTool("alpha", "1.0.0")
+        )
+      )
+      val mergedCustom = LockFileMerge.merge(written, Some(withHandEdited), plan)
+      assert(mergedCustom.keptEntries == 4)
+      assert(mergedCustom.lockFile.tools.map(t => t.name.value -> t.resolvedVersion) == Vector(
+        "alpha"    -> Some("1.0.0"),
+        "beta"     -> Some("2.1.0"),
+        "gamma"    -> Some("3.0.0"),
+        "custom-z" -> Some("9.0.0"),
+        "custom-a" -> Some("8.0.0")
+      ))
+
+      // Incompatible or absent existing locks are replaced without keeping entries.
+      val nonMergingInputs = Vector(
+        None,
+        Some(outOfOrderExisting.copy(schemaVersion = LockFile.schemaVersion + 1)),
+        Some(outOfOrderExisting.copy(profileName = "other-profile")),
+        Some(outOfOrderExisting.copy(manifestFingerprint = "fp-other"))
+      )
+      nonMergingInputs.foreach: existingOpt =>
+        assert(LockFileMerge.merge(written, existingOpt, plan) == MergedLockFile(written, 0))

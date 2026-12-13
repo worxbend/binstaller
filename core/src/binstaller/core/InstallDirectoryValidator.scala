@@ -39,8 +39,6 @@ private[core] object InstallDirectoryValidator:
       installDir: Path
   )
 
-  private final case class OrderedMessage(order: Int, message: String)
-
   private def installDirPath(index: Int): String = s"spec.plan[$index].spec.installDir"
 
   private def normalizeActiveTools(
@@ -91,14 +89,11 @@ private[core] object InstallDirectoryValidator:
       item: ComparableActiveTool,
       activeIndex: PathOwnerIndex[ToolName]
   ): Vector[ValidationError] = activeIndex
-    .ownersAtOrAbove(item.installDir)
-    .filter(_.owner != item.toolName)
-    .toVector
-    .sortBy(_.order)
-    .map: matched =>
+    .orderedOwnersAtOrAbove(item.installDir)(_ != item.toolName)
+    .map: owner =>
       ValidationError(
         installDirPath(item.manifestIndex),
-        s"installDir must not be nested inside tool '${matched.owner}' installDir"
+        s"installDir must not be nested inside tool '$owner' installDir"
       )
 
   // A bystander whose installDir does not come out as a clean path is left out, because it is not
@@ -128,20 +123,14 @@ private[core] object InstallDirectoryValidator:
   ): Vector[ValidationError] = entry.comparablePath match
     case None             => Vector.empty
     case Some(installDir) =>
-      val nestedMatches = bystanders.ownersAtOrAbove(installDir).map: matched =>
-        OrderedMessage(
-          matched.order,
-          s"installDir must not be nested inside tool '${matched.owner.value}' installDir"
-        )
-      val containingMatches = bystanders.ownersStrictlyBelow(installDir).map: matched =>
-        OrderedMessage(
-          matched.order,
-          s"installDir must not contain the installDir of tool '${matched.owner.value}'"
-        )
-      (nestedMatches ++ containingMatches)
-        .toVector
-        .sortBy(_.order)
-        .map(matched => ValidationError(installDirPath(entry.manifestIndex), matched.message))
+      val errorPath = installDirPath(entry.manifestIndex)
+      bystanders.orderedOverlaps(installDir).map: overlap =>
+        val message = overlap.kind match
+          case PathOverlapKind.AtOrAbove =>
+            s"installDir must not be nested inside tool '${overlap.owner.value}' installDir"
+          case PathOverlapKind.StrictlyBelow =>
+            s"installDir must not contain the installDir of tool '${overlap.owner.value}'"
+        ValidationError(errorPath, message)
 
   private def normalizedBarePath(value: String): Option[Path] =
     Try(Path.of(value).toAbsolutePath.normalize()).toOption

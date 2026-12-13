@@ -63,11 +63,14 @@ object VersionSummaryRow:
       layout: Layout,
       redactions: SensitiveValueRedactions
   ): String =
-    val safePackage = RenderSafety.terminalLine(row.packageName, redactions)
-    val safeVersion = RenderSafety.terminalLine(row.version, redactions)
-    val safeNewer   = RenderSafety.terminalLine(NewerVersionStatus.render(row.newer), redactions)
-    s"${safePackage.padTo(layout.packageWidth, ' ')}  " +
-      s"${safeVersion.padTo(layout.versionWidth, ' ')}  " +
+    val validRow    = Objects.requireNonNull(row, "row must not be null")
+    val validLayout = Objects.requireNonNull(layout, "layout must not be null")
+    val validNewer  = Objects.requireNonNull(validRow.newer, "row.newer must not be null")
+    val safePackage = RenderSafety.terminalLine(validRow.packageName, redactions)
+    val safeVersion = RenderSafety.terminalLine(validRow.version, redactions)
+    val safeNewer   = RenderSafety.terminalLine(NewerVersionStatus.render(validNewer), redactions)
+    s"${safePackage.padTo(validLayout.packageWidth, ' ')}  " +
+      s"${safeVersion.padTo(validLayout.versionWidth, ' ')}  " +
       safeNewer
 
 /** Whether a newer upstream release is known for a tool. */
@@ -86,7 +89,8 @@ enum NewerVersionStatus:
 object NewerVersionStatus:
 
   /** The `newer version` column text: a tag, `-` for up to date, or `?` when unknown. */
-  def render(status: NewerVersionStatus): String = status match
-    case NewerVersionStatus.UpToDate       => "-"
-    case NewerVersionStatus.Unknown        => "?"
-    case NewerVersionStatus.Available(tag) => tag
+  def render(status: NewerVersionStatus): String =
+    Objects.requireNonNull(status, "status must not be null") match
+      case NewerVersionStatus.UpToDate       => "-"
+      case NewerVersionStatus.Unknown        => "?"
+      case NewerVersionStatus.Available(tag) => tag

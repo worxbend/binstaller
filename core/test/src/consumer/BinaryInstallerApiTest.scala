@@ -1102,8 +1102,7 @@ object BinaryInstallerApiTest extends TestSuite:
         val stateTarget = tempDir.resolve("a.state.json")
         assert(stateStore.save(stateTarget, null) ==
           Left(ApplyStateError.WriteFailed(stateTarget, "apply state must not be null")))
-      finally
-        val _ = java.nio.file.Files.deleteIfExists(tempDir)
+      finally deleteRecursivelyBestEffort(tempDir)
 
       // CommandSpec.toString, CommandExecutionError.toString, and ResolutionOptions.toString redaction + null safety.
       val secretToken = "super-secret-cmd-42"
@@ -1657,6 +1656,180 @@ object BinaryInstallerApiTest extends TestSuite:
         assertNpeMessage(optMsg)(PlanResolver.resolve(profile, badOpts, http))
         assertNpeMessage(optMsg)(PlanResolver.resolve(profile, badOpts, http, ToolSelection.all))
 
+    test(
+      "ResolvedChecksum, VersionSummaryRow, VersionTransition, and InstalledMetadata enforce null boundaries and checksum redaction"
+    ):
+      def assertNpeMessage(expectedMessage: String)(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(Option(err.getMessage).exists(_.contains(expectedMessage)))
+
+      val digest     = Sha256Digest.fromString(checksum).toOption.get
+      val alpha      = ToolName.fromString("alpha").toOption.get
+      val secret     = "checksum-secret-42"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+
+      // ResolvedChecksum.sourceDescription: byte-identical clean output, redaction overload, control scrubbing, null guards.
+      val configuredChecksum =
+        ResolvedChecksum(ChecksumAlgorithm.Sha256, digest, ResolvedChecksumSource.Configured)
+      assert(ResolvedChecksum.sourceDescription(configuredChecksum) == "configured in manifest")
+      assert(
+        ResolvedChecksum.sourceDescription(configuredChecksum, redactions) ==
+          "configured in manifest"
+      )
+      assert(
+        ResolvedChecksum.sourceDescription(configuredChecksum, null) == "configured in manifest"
+      )
+
+      val cleanLockPath  = Path.of("/tmp/clean.lock.json")
+      val lockedChecksum = ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digest,
+        ResolvedChecksumSource.Locked(cleanLockPath)
+      )
+      assert(
+        ResolvedChecksum.sourceDescription(lockedChecksum) == s"pinned by lock file $cleanLockPath"
+      )
+
+      val secretLockPath = Path.of(s"/tmp/lock-$secret.json")
+      val secretLocked   = ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digest,
+        ResolvedChecksumSource.Locked(secretLockPath)
+      )
+      assert(
+        ResolvedChecksum.sourceDescription(secretLocked, redactions) ==
+          "pinned by lock file /tmp/lock-<redacted>.json"
+      )
+
+      val dirtyProvenance = UrlProvenance(
+        initialUrl = s"https://example.invalid/$secret/SHA256SUMS",
+        finalUrl = s"https://cdn.example.invalid/$secret/SHA256SUMS?sig=ephemeral",
+        redirects = Vector(UrlRedirectHop(
+          s"https://example.invalid/$secret/SHA256SUMS",
+          s"https://cdn.example.invalid/$secret/SHA256SUMS?sig=ephemeral",
+          302
+        ))
+      )
+      val dirtyDiscovered = ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digest,
+        ResolvedChecksumSource.Discovered(
+          url = s"https://example.invalid/$secret/SHA256SUMS\u001b[31m\nspoof",
+          file = s"alpha-$secret\u202e\tbin",
+          provenance = dirtyProvenance
+        )
+      )
+      val scrubbedOneArg = ResolvedChecksum.sourceDescription(dirtyDiscovered)
+      assert(!scrubbedOneArg.contains("\u001b"))
+      assert(!scrubbedOneArg.contains("\u202e"))
+      assert(!scrubbedOneArg.contains("\n"))
+      assert(!scrubbedOneArg.contains("\t"))
+      assert(!scrubbedOneArg.contains("sig=ephemeral"))
+      assert(scrubbedOneArg.contains(secret))
+
+      val redactedTwoArg = ResolvedChecksum.sourceDescription(dirtyDiscovered, redactions)
+      assert(!redactedTwoArg.contains(secret))
+      assert(!redactedTwoArg.contains("\u001b"))
+      assert(!redactedTwoArg.contains("\u202e"))
+      assert(!redactedTwoArg.contains("\n"))
+      assert(!redactedTwoArg.contains("\t"))
+      assert(!redactedTwoArg.contains("sig=ephemeral"))
+      assert(
+        redactedTwoArg.contains("discovered from https://example.invalid/<redacted>/SHA256SUMS")
+      )
+      assert(redactedTwoArg.contains("for alpha-<redacted>? bin"))
+      assert(
+        redactedTwoArg.contains("final url: https://cdn.example.invalid/<redacted>/SHA256SUMS")
+      )
+      assert(ResolvedChecksum.sourceDescription(dirtyDiscovered, null) == scrubbedOneArg)
+
+      val nullSourceChecksum = ResolvedChecksum(ChecksumAlgorithm.Sha256, digest, null)
+      assertNpeMessage("checksum must not be null")(ResolvedChecksum.sourceDescription(null))
+      assertNpeMessage("checksum must not be null")(
+        ResolvedChecksum.sourceDescription(null, redactions)
+      )
+      assertNpeMessage("checksum.source must not be null")(
+        ResolvedChecksum.sourceDescription(nullSourceChecksum)
+      )
+      assertNpeMessage("checksum.source must not be null")(
+        ResolvedChecksum.sourceDescription(nullSourceChecksum, redactions)
+      )
+      assertNpeMessage("checksum must not be null")(ResolvedChecksum.mismatchSuggestion(null))
+      assertNpeMessage("checksum.source must not be null")(
+        ResolvedChecksum.mismatchSuggestion(nullSourceChecksum)
+      )
+
+      // VersionSummaryRow.renderPlainRow and NewerVersionStatus.render null guards + null redactions tolerance.
+      val validRow         = VersionSummaryRow("alpha", "1.0.0", NewerVersionStatus.UpToDate)
+      val validLayout      = VersionSummaryRow.layoutFor(Vector(VersionSummaryRow.header, validRow))
+      val rowWithNullNewer = VersionSummaryRow("alpha", "1.0.0", null)
+      assert(
+        VersionSummaryRow.renderPlainRow(validRow, validLayout, null) ==
+          VersionSummaryRow.renderPlainRow(validRow, validLayout)
+      )
+      assertNpeMessage("row must not be null")(VersionSummaryRow.renderPlainRow(null, validLayout))
+      assertNpeMessage("row must not be null")(
+        VersionSummaryRow.renderPlainRow(null, validLayout, redactions)
+      )
+      assertNpeMessage("layout must not be null")(VersionSummaryRow.renderPlainRow(validRow, null))
+      assertNpeMessage("layout must not be null")(
+        VersionSummaryRow.renderPlainRow(validRow, null, redactions)
+      )
+      assertNpeMessage("row.newer must not be null")(
+        VersionSummaryRow.renderPlainRow(rowWithNullNewer, validLayout)
+      )
+      assertNpeMessage("row.newer must not be null")(
+        VersionSummaryRow.renderPlainRow(rowWithNullNewer, validLayout, redactions)
+      )
+      assertNpeMessage("status must not be null")(NewerVersionStatus.render(null))
+
+      // VersionTransition.{forCompleted, render, outcomeLabel} null guards + null redactions tolerance.
+      val validTransition = VersionTransition.forCompleted(alpha, Some("1.0.0"), "2.0.0")
+      assert(
+        VersionTransition.render(validTransition, null) == VersionTransition.render(validTransition)
+      )
+      assertNpeMessage("toolName must not be null")(
+        VersionTransition.forCompleted(null, None, "1.0.0")
+      )
+      assertNpeMessage("previousVersion must not be null")(
+        VersionTransition.forCompleted(alpha, null, "1.0.0")
+      )
+      assertNpeMessage("targetVersion must not be null")(
+        VersionTransition.forCompleted(alpha, None, null)
+      )
+      assertNpeMessage("transition must not be null")(VersionTransition.render(null))
+      assertNpeMessage("transition must not be null")(VersionTransition.render(null, redactions))
+      val nullToolTransition =
+        VersionTransition(null, None, "1.0.0", VersionTransitionOutcome.Installed)
+      val nullPrevTransition =
+        VersionTransition(alpha, null, "1.0.0", VersionTransitionOutcome.Installed)
+      val nullOutcomeTransition = VersionTransition(alpha, None, "1.0.0", null)
+      assertNpeMessage("transition.toolName must not be null")(
+        VersionTransition.render(nullToolTransition)
+      )
+      assertNpeMessage("transition.previousVersion must not be null")(
+        VersionTransition.render(nullPrevTransition)
+      )
+      assertNpeMessage("transition.outcome must not be null")(
+        VersionTransition.render(nullOutcomeTransition)
+      )
+      assertNpeMessage("outcome must not be null")(VersionTransition.outcomeLabel(null))
+
+      // InstalledMetadata.renderChecksumFile upfront null-element and null-field guards.
+      val validEntry        = InstalledFileChecksum("bin/alpha", digest)
+      val withNullEntry     = Vector(validEntry, null)
+      val withNullPathEntry = Vector(validEntry, InstalledFileChecksum(null, digest))
+      val withNullShaEntry  = Vector(validEntry, InstalledFileChecksum("bin/beta", null))
+      assertNpeMessage("fileChecksums must not contain null entries")(
+        InstalledMetadata.renderChecksumFile(digest, withNullEntry)
+      )
+      assertNpeMessage("fileChecksum.relativePath must not be null")(
+        InstalledMetadata.renderChecksumFile(digest, withNullPathEntry)
+      )
+      assertNpeMessage("fileChecksum.sha256 must not be null")(
+        InstalledMetadata.renderChecksumFile(digest, withNullShaEntry)
+      )
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),
@@ -1792,6 +1965,15 @@ object BinaryInstallerApiTest extends TestSuite:
 
   private object RecordingStateStore:
     def apply(): RecordingStateStore = new RecordingStateStore
+
+  private def deleteRecursivelyBestEffort(root: Path): Unit =
+    val _ = scala.util.Try:
+      if java.nio.file.Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS) then
+        scala.util.Using.resource(java.nio.file.Files.walk(root)): stream =>
+          stream
+            .sorted(java.util.Comparator.reverseOrder())
+            .forEach: path =>
+              val _ = scala.util.Try(java.nio.file.Files.deleteIfExists(path))
 
   private final class ConsumerDecorator(underlying: InstallFileSystem)
       extends DelegatingInstallFileSystem(underlying):

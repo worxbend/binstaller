@@ -41,18 +41,19 @@ private[core] object StaleTempSweeper:
   def sweepStaleSiblings(parent: Path, name: String): Unit =
     val _ = Try:
       if Files.isDirectory(parent) then
+        val prefixes    = TempKind.values.map(prefix(name, _))
+        val staleBefore = Instant.now().minus(staleTempThreshold)
         Using.resource(Files.list(parent)): stream =>
           stream.iterator().asScala.foreach: candidate =>
             val candidateName = Option(candidate.getFileName).map(_.toString).getOrElse("")
-            val isTemp        =
-              TempKind.values.exists(kind => candidateName.startsWith(prefix(name, kind)))
-            if isTemp && isStaleTemp(candidate) then
+            val isTemp        = prefixes.exists(candidateName.startsWith)
+            if isTemp && isStaleTemp(candidate, staleBefore) then
               val _ = SafePaths.deleteRecursively(candidate)
 
-  private def isStaleTemp(path: Path): Boolean =
+  private def isStaleTemp(path: Path, staleBefore: Instant): Boolean =
     Try(Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toInstant)
       .toOption
-      .exists(modified => modified.isBefore(Instant.now().minus(staleTempThreshold)))
+      .exists(_.isBefore(staleBefore))
 
 private[core] class NioInstallFileSystemImpl(onWarning: String => Unit) extends InstallFileSystem:
   private val replacement = StagedReplacement(onWarning)
