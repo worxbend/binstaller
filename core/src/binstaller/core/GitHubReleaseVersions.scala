@@ -133,13 +133,13 @@ private[core] object VersionOrdering:
     case _ => None
 
   private def compareNumbers(left: Vector[BigInt], right: Vector[BigInt]): VersionOrder =
-    val size   = left.size.max(right.size)
-    val zero   = BigInt(0)
-    val padded = left.padTo(size, zero).zip(right.padTo(size, zero))
-    padded.collectFirst:
-      case (leftValue, rightValue) if leftValue > rightValue => VersionOrder.Greater
-      case (leftValue, rightValue) if leftValue < rightValue => VersionOrder.Less
-    .getOrElse(VersionOrder.Equal)
+    val zero = BigInt(0)
+    left.iterator
+      .zipAll(right.iterator, zero, zero)
+      .collectFirst:
+        case (leftValue, rightValue) if leftValue > rightValue => VersionOrder.Greater
+        case (leftValue, rightValue) if leftValue < rightValue => VersionOrder.Less
+      .getOrElse(VersionOrder.Equal)
 
   private def comparePrerelease(
       left: Option[Vector[String]],

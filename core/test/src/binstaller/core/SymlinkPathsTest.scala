@@ -220,3 +220,36 @@ object SymlinkPathsTest extends TestSuite with CoreTestSupport:
           )
           .left.exists(_.toString.contains("duplicate symlink path"))
       )
+
+    test(
+      "SymlinkPaths.CollisionIndex preserves declaration-order diagnostics across nested and ancestor paths"
+    ):
+      val root =
+        tempDirectory("symlink-collision-index").resolve("apps/tool").toAbsolutePath.normalize()
+      val index = SymlinkPaths.collisionIndex(
+        normalizedRoot = root,
+        executablePaths = Vector("bin/sub/alpha", "bin"),
+        archiveFilePaths = Vector("etc/config.toml"),
+        createDirectories = Vector("share/data"),
+        archiveDirectoryPaths = Vector(".", "lib/plugins")
+      )
+
+      // Ancestor of first declared executable wins over second exact entry at `bin`.
+      assert(
+        index.installCollision(root.resolve("bin"))
+          .exists(_.contains("ancestor of declared executable 'bin/sub/alpha'"))
+      )
+      // Nested under declared executable file is rejected.
+      assert(
+        index.installCollision(root.resolve("bin/sub/alpha/nested"))
+          .exists(_.contains("nested under declared executable 'bin/sub/alpha'"))
+      )
+      // Symlink nested inside a declared directory (not overwriting it) is allowed.
+      assert(index.installCollision(root.resolve("share/data/link")).isEmpty)
+      // Symlink at an unrelated absolute sudo path is allowed.
+      assert(index.installCollision(Path.of("/usr/local/bin/tool-alias")).isEmpty)
+      // Symlink targeting strict ancestor of installRoot collides with first executable.
+      assert(
+        index.installCollision(root.getParent)
+          .exists(_.contains("ancestor of declared executable 'bin/sub/alpha'"))
+      )

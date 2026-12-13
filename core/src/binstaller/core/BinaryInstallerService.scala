@@ -72,8 +72,8 @@ object BinaryInstallerService:
    * Create the production resolving service with the default installer and cwd state store.
    *
    * Defers allocating an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]] until the
-   * first download; prefer [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when
-   * deterministic HTTP client cleanup matters.
+   * first download; prefer [[BinaryInstaller.useDefault]] or [[BinaryInstaller.use]] with
+   * [[BinaryInstallerConfig]] when deterministic HTTP client cleanup matters.
    */
   def resolving(httpTextClient: HttpTextClient): BinaryInstaller =
     resolving(httpTextClient, DirectBinaryInstaller.default)
@@ -83,8 +83,8 @@ object BinaryInstallerService:
    * host-platform tests.
    *
    * Defers allocating an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]] until the
-   * first download; prefer [[BinaryInstaller.useWith]] when deterministic HTTP client cleanup
-   * matters.
+   * first download; prefer [[BinaryInstaller.use]] with [[BinaryInstallerConfig]] when
+   * deterministic HTTP client cleanup matters.
    */
   def resolving(
       httpTextClient: HttpTextClient,
@@ -99,8 +99,8 @@ object BinaryInstallerService:
    * Create the production resolving service with explicit sudo credential handling.
    *
    * Defers allocating an unmanaged `HttpClient` via [[DirectBinaryInstaller.default]] until the
-   * first download; prefer [[BinaryInstaller.useDefault]] or [[BinaryInstaller.useWith]] when
-   * deterministic HTTP client cleanup matters.
+   * first download; prefer [[BinaryInstaller.useDefault]] or [[BinaryInstaller.use]] with
+   * [[BinaryInstallerConfig]] when deterministic HTTP client cleanup matters.
    */
   def resolving(
       httpTextClient: HttpTextClient,
@@ -113,9 +113,9 @@ object BinaryInstallerService:
    *
    * Every default reproduces the production wiring without eagerly allocating an unmanaged
    * `HttpClient` (the default `metadataClient` opens and closes its own `HttpClient` per call). For
-   * production use with a single shared managed `HttpClient`, prefer [[BinaryInstaller.useWith]].
-   * `profileSource = ProfileSource.yamlText(...)` lets a test drive a whole command from an
-   * in-memory manifest, without a temporary directory.
+   * production use with a single shared managed `HttpClient`, prefer [[BinaryInstaller.use]] with
+   * [[BinaryInstallerConfig]]. `profileSource = ProfileSource.yamlText(...)` lets a test drive a
+   * whole command from an in-memory manifest, without a temporary directory.
    */
   def resolving(
       httpTextClient: HttpTextClient,

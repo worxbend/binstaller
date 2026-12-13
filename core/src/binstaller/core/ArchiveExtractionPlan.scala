@@ -93,7 +93,7 @@ private[core] object ArchiveCopyPlan:
       target: Path,
       rawTarget: String
   ): Either[String, Unit] =
-    if ResolvedPathValidator.isReservedMetadataPath(normalizedStaging, target) then
+    if InstalledMetadata.isReservedMetadataPath(normalizedStaging, target) then
       Left(s"archive target must not target reserved binstaller metadata: $rawTarget")
     else Right(())
 
@@ -164,7 +164,7 @@ private[core] final class ExtractionRun(
     val directoryTargets = plan.directoryPrefixes.flatMap(resolveDirectoryTarget(name, _))
     val targets          = fileTarget ++ directoryTargets
     targets.foreach: target =>
-      if ResolvedPathValidator.isReservedMetadataPath(normalizedStagingDir, target) then
+      if InstalledMetadata.isReservedMetadataPath(normalizedStagingDir, target) then
         throw IllegalArgumentException(
           s"archive member must not target reserved binstaller metadata: $name"
         )

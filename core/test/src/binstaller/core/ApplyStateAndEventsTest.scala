@@ -878,7 +878,11 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       Files.createDirectories(betaDir.resolve("bin"))
       Files.write(betaDir.resolve("bin/beta"), betaBytes)
       val betaSha = binstaller.config.Sha256Digest.trusted(sha256(betaBytes))
-      assert(InstalledMetadata.writeToStagingDir(betaDir, "dynamic latest-url", betaSha).isRight)
+      assert(NioInstalledMetadataStore.writeToStagingDir(
+        betaDir,
+        "dynamic latest-url",
+        betaSha
+      ).isRight)
 
       val yaml = s"""apiVersion: binstaller.io/v1alpha1
                     |kind: BinaryDistributionProfile
@@ -952,7 +956,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val alphaDir  = tempRoot.resolve("apps/alpha")
       Files.createDirectories(alphaDir.resolve("bin"))
       Files.write(alphaDir.resolve("bin/alpha"), v2Bytes)
-      assert(InstalledMetadata.writeToStagingDir(alphaDir, "2.0.0", v2Sha).isRight)
+      assert(NioInstalledMetadataStore.writeToStagingDir(alphaDir, "2.0.0", v2Sha).isRight)
 
       val yaml = s"""apiVersion: binstaller.io/v1alpha1
                     |kind: BinaryDistributionProfile
@@ -1226,7 +1230,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       Files.writeString(alphaBin, "alpha-payload")
       Files.writeString(betaBin, "beta-payload")
       val alphaSha = digest(sha256("alpha-payload".getBytes(StandardCharsets.UTF_8)))
-      assert(InstalledMetadata.writeToStagingDir(alphaDir, "1.0.0", alphaSha).isRight)
+      assert(NioInstalledMetadataStore.writeToStagingDir(alphaDir, "1.0.0", alphaSha).isRight)
 
       val alphaTool = directTool(alphaDir).copy(
         name = binstaller.config.ToolName.trusted("alpha"),

@@ -623,6 +623,24 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(BinaryMetadataClient.jdk.metadata("http://example.invalid/a").isLeft)
       assert(HttpTextClient.jdk.getTextWithProvenance("http://example.invalid/a").isLeft)
 
+    test("BinaryInstallerConfig and BinaryInstaller.use reject null boundaries fail-fast"):
+      val cfg                            = BinaryInstallerConfig.default
+      def expectNpe(thunk: => Any): Unit =
+        val err = assertThrows[NullPointerException] { val _ = thunk }
+        assert(err.getMessage != null && err.getMessage.contains("must not be null"))
+
+      expectNpe(cfg.withSudoCredentials(null))
+      expectNpe(cfg.withStateStore(null))
+      expectNpe(cfg.withLockFileStore(null))
+      expectNpe(cfg.withResolutionOptions(null))
+      expectNpe(cfg.withProfileSource(null))
+      expectNpe(cfg.withFileSystem(null))
+      expectNpe(cfg.withCommandExecutor(null))
+      expectNpe(cfg.withDownloadLimits(null))
+      expectNpe(BinaryInstaller.use(null)(_ => ()))
+      expectNpe(BinaryInstaller.use(cfg)(null))
+      expectNpe(BinaryInstaller.useWith(fileSystem = null)(_ => ()))
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),

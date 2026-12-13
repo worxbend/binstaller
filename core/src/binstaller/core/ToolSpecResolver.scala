@@ -193,53 +193,66 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       createDirectories: Vector[String],
       archiveDirectoryPaths: Vector[String]
   ): ResolvedValue[Vector[ResolvedSymlink]] =
-    val seenLinkPaths = mutable.HashSet.empty[Path]
-    val installRoot   = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
-    val resolved      = spec.symlinks.zipWithIndex.map:
+    val seenLinkPaths  = mutable.HashSet.empty[Path]
+    val installRoot    = Try(Path.of(installDir).toAbsolutePath.normalize()).toOption
+    val collisionIndex = installRoot.map(
+      SymlinkPaths.collisionIndex(
+        _,
+        executablePaths,
+        archiveFilePaths,
+        createDirectories,
+        archiveDirectoryPaths
+      )
+    )
+    val resolved = spec.symlinks.zipWithIndex.map:
       case (symlink, index) =>
-        val acc        = ResolvedValue.Accumulator()
-        val pathPath   = s"$specPath.symlinks[$index].path"
-        val targetPath = s"$specPath.symlinks[$index].target"
-        val path       = template.resolve(
-          symlink.path,
-          pathPath,
-          ResolvedPathValidator.symlinkPath(_, _, installDir, symlink.privilege)
-        )
-        val target = template.resolve(
-          symlink.target,
-          targetPath,
-          ResolvedPathValidator.symlinkTarget(_, _, installDir)
-        )
-        val resolvedSymlink =
-          ResolvedSymlink(acc.record(path), acc.record(target), symlink.privilege)
-        if path.errors.isEmpty then
-          installRoot
-            .flatMap(SymlinkPaths.linkPath(_, resolvedSymlink.path, symlink.privilege).toOption)
-            .map(_.toAbsolutePath.normalize())
-            .foreach: normalizedLink =>
-              if !seenLinkPaths.add(normalizedLink) then
-                acc.recordErrors(Vector(ValidationError(
-                  pathPath,
-                  s"duplicate symlink path '${resolvedSymlink.path}'"
-                )))
-        // Comparing the ends means anything only once each end resolved on its own.
-        val distinctErrors =
-          if path.errors.isEmpty && target.errors.isEmpty then
-            ResolvedPathValidator.distinctSymlinkEnds(resolvedSymlink, pathPath, installDir)
-          else Vector.empty
-        acc.recordErrors(distinctErrors)
-        if path.errors.isEmpty && distinctErrors.isEmpty then
-          acc.recordErrors(
-            ResolvedPathValidator.symlinkInstallCollisions(
-              resolvedSymlink,
+        val acc              = ResolvedValue.Accumulator()
+        val pathPath         = s"$specPath.symlinks[$index].path"
+        val targetPath       = s"$specPath.symlinks[$index].target"
+        val interpolatedPath = template.resolve(symlink.path, pathPath)
+        val linkResult       =
+          if interpolatedPath.errors.nonEmpty then Left(interpolatedPath.errors)
+          else
+            ResolvedPathValidator.validateAndResolveSymlinkPath(
+              interpolatedPath.value,
               pathPath,
+              installRoot,
               installDir,
-              executablePaths,
-              archiveFilePaths,
-              createDirectories,
-              archiveDirectoryPaths
+              symlink.privilege
             )
+        linkResult.left.foreach(acc.recordErrors)
+
+        val interpolatedTarget = template.resolve(symlink.target, targetPath)
+        val targetResult       =
+          if interpolatedTarget.errors.nonEmpty then Left(interpolatedTarget.errors)
+          else
+            ResolvedPathValidator.validateAndResolveSymlinkTarget(
+              interpolatedTarget.value,
+              targetPath,
+              installRoot,
+              installDir
+            )
+        targetResult.left.foreach(acc.recordErrors)
+
+        val resolvedSymlink =
+          ResolvedSymlink(interpolatedPath.value, interpolatedTarget.value, symlink.privilege)
+        linkResult.foreach: normalizedLink =>
+          if !seenLinkPaths.add(normalizedLink) then
+            acc.recordErrors(Vector(ValidationError(
+              pathPath,
+              s"duplicate symlink path '${resolvedSymlink.path}'"
+            )))
+          // Comparing the ends means anything only once each end resolved on its own.
+          val distinctErrors = targetResult.fold(
+            _ => Vector.empty,
+            normalizedTarget =>
+              ResolvedPathValidator.distinctSymlinkEnds(normalizedLink, normalizedTarget, pathPath)
           )
+          acc.recordErrors(distinctErrors)
+          if distinctErrors.isEmpty then
+            collisionIndex
+              .flatMap(_.installCollision(normalizedLink))
+              .foreach(message => acc.recordErrors(Vector(ValidationError(pathPath, message))))
         acc.result(resolvedSymlink)
     ResolvedValue.sequence(resolved)
 

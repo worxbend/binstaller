@@ -119,34 +119,18 @@ object InstalledMetadata:
       artifactSha256.filter(_ => collected.nonEmpty).map(_ -> collected)
     else None
 
-  /** Delegates to [[NioInstalledMetadataStore.computeFileChecksums]]. */
-  private[core] def computeFileChecksums(root: Path)
-      : Either[String, Vector[InstalledFileChecksum]] =
-    NioInstalledMetadataStore.computeFileChecksums(root)
+  /** Whether a normalized relative path targets one of binstaller's reserved metadata files. */
+  private[core] def isReservedMetadataTarget(normalizedRelative: Path): Boolean =
+    normalizedRelative.getNameCount >= 1 &&
+      metadataFileNames.contains(normalizedRelative.getName(0).toString)
 
-  /** Delegates to [[NioInstalledMetadataStore.writeToStagingDir]]. */
-  private[core] def writeToStagingDir(
-      stagingDir: Path,
-      version: String,
-      artifactSha256: Sha256Digest
-  ): Either[String, InstalledMetadata] =
-    NioInstalledMetadataStore.writeToStagingDir(stagingDir, version, artifactSha256)
-
-  /** Delegates to [[NioInstalledMetadataStore.readVersion]]. */
-  private[core] def readVersion(installDir: Path): Option[String] =
-    NioInstalledMetadataStore.readVersion(installDir)
-
-  /** Delegates to [[NioInstalledMetadataStore.read]]. */
-  private[core] def read(installDir: Path): Option[InstalledMetadata] =
-    NioInstalledMetadataStore.read(installDir)
-
-  /** Delegates to [[NioInstalledMetadataStore.verifyChecksums]]. */
-  private[core] def verifyChecksums(installDir: Path, metadata: InstalledMetadata): Boolean =
-    NioInstalledMetadataStore.verifyChecksums(installDir, metadata)
-
-  /** Delegates to [[NioInstalledMetadataStore.hasAnyMetadataFile]]. */
-  private[core] def hasAnyMetadataFile(installDir: Path): Boolean =
-    NioInstalledMetadataStore.hasAnyMetadataFile(installDir)
+  /** Whether `resolved` sits inside `installRoot` at or beneath a reserved metadata filename. */
+  private[core] def isReservedMetadataPath(installRoot: Path, resolved: Path): Boolean =
+    val normalizedRoot     = installRoot.toAbsolutePath.normalize()
+    val normalizedResolved = resolved.toAbsolutePath.normalize()
+    normalizedResolved.startsWith(normalizedRoot) &&
+    normalizedResolved != normalizedRoot &&
+    isReservedMetadataTarget(normalizedRoot.relativize(normalizedResolved))
 
   /** Normalize a relative path string into `/`-separated form for checksum coverage matching. */
   private[core] def normalizeRelativePathString(rawPath: String): Option[String] =

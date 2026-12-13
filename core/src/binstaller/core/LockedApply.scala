@@ -317,7 +317,7 @@ private[core] object LockedApplyValidator:
   ): Either[String, Unit] = metadataClient.metadata(tool.download.url) match
     case Left(error) => Left(
         s"tool '${tool.name}' download metadata could not be verified for " +
-          s"${tool.download.url}: ${error.message}"
+          s"${tool.download.url}: ${error.message}${UrlProvenance.redirectSuffix(error.provenance)}"
       )
     case Right(metadata) => provenanceDriftProblem(tool, lockedTool, metadata)
         .orElse(sizeDriftProblem(tool, lockedTool, metadata))

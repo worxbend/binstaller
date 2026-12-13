@@ -71,6 +71,16 @@ private[core] object InstalledToolProbe:
     val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
     tool.symlinks.forall(installedSymlinkMatches(installRoot, _, fileSystem))
 
+  /** How strictly on-disk metadata must be verified for stateful resume skips. */
+  enum MetadataVerification:
+    case Required, IfPresent
+
+  private final case class DeclaredTargets(
+      files: mutable.HashSet[String],
+      dirPrefixes: mutable.HashSet[String],
+      requiresAnyFile: Boolean
+  )
+
   /**
    * Whether `tool` is already installed and verified up-to-date before downloading its artifact.
    *
@@ -81,14 +91,14 @@ private[core] object InstalledToolProbe:
       tool: ResolvedTool,
       fileSystem: InstallPathProbe & InstalledMetadataPort
   ): Boolean = preDownloadExpectedVersion(tool).exists: expectedVersion =>
-    val installDir = Path.of(tool.installDir)
-    fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
-    artifactsAndLinksPresent(tool, fileSystem) &&
-    fileSystem.readInstalledMetadata(installDir).exists: installed =>
-      installed.version == expectedVersion &&
-        configuredChecksumMatches(tool, installed) &&
-        declaredFilesCoveredByMetadata(tool, installed) &&
-        fileSystem.verifyInstalledChecksums(installDir, installed)
+    val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
+    metadataMatches(
+      tool,
+      installDir,
+      expectedVersion,
+      fileSystem,
+      beforeFullCheck = artifactsAndLinksPresent(tool, fileSystem)
+    )(configuredChecksumMatches(tool, _))
 
   /**
    * Whether `tool` is already installed and matches a freshly downloaded artifact digest.
@@ -102,14 +112,28 @@ private[core] object InstalledToolProbe:
       fileSystem: InstallPathProbe & InstalledMetadataPort
   ): Boolean =
     val expectedVersion = ResolvedVersion.render(tool.version)
-    val installDir      = Path.of(tool.installDir)
-    fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
-    artifactsAndLinksPresent(tool, fileSystem) &&
-    fileSystem.readInstalledMetadata(installDir).exists: installed =>
-      installed.version == expectedVersion &&
-        installed.artifactSha256 == artifactSha256 &&
-        declaredFilesCoveredByMetadata(tool, installed) &&
-        fileSystem.verifyInstalledChecksums(installDir, installed)
+    val installDir      = Path.of(tool.installDir).toAbsolutePath.normalize()
+    metadataMatches(
+      tool,
+      installDir,
+      expectedVersion,
+      fileSystem,
+      beforeFullCheck = artifactsAndLinksPresent(tool, fileSystem)
+    )(_.artifactSha256 == artifactSha256)
+
+  /**
+   * Whether `tool`'s installed files, directories, symlinks, and metadata satisfy state-resume skip
+   * invariants.
+   */
+  def isStatefulInstallPresent(
+      tool: ResolvedTool,
+      fileSystem: InstallPathProbe & InstalledMetadataPort,
+      metadataVerification: MetadataVerification
+  ): Boolean =
+    val metadataOk = metadataVerification match
+      case MetadataVerification.Required  => metadataConsistent(tool, fileSystem)
+      case MetadataVerification.IfPresent => metadataConsistentIfPresent(tool, fileSystem)
+    artifactsAndLinksPresent(tool, fileSystem) && metadataOk
 
   /**
    * Whether on-disk metadata exists and agrees with `tool` under a non-symlink `installDir`.
@@ -124,7 +148,9 @@ private[core] object InstalledToolProbe:
     val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
     !fileSystem.isSymbolicLink(installDir) &&
     fileSystem.hasInstalledMetadata(installDir) &&
-    verifyInstalledMetadata(tool, installDir, fileSystem)
+    metadataMatches(tool, installDir, ResolvedVersion.render(tool.version), fileSystem)(
+      configuredChecksumMatches(tool, _)
+    )
 
   /**
    * Whether on-disk metadata agrees with `tool` when any metadata file is present.
@@ -141,58 +167,78 @@ private[core] object InstalledToolProbe:
     val installDir = Path.of(tool.installDir).toAbsolutePath.normalize()
     if fileSystem.isSymbolicLink(installDir) then false
     else if !fileSystem.hasInstalledMetadata(installDir) then true
-    else verifyInstalledMetadata(tool, installDir, fileSystem)
+    else
+      metadataMatches(tool, installDir, ResolvedVersion.render(tool.version), fileSystem)(
+        configuredChecksumMatches(tool, _)
+      )
 
-  private def verifyInstalledMetadata(
+  private def metadataMatches(
       tool: ResolvedTool,
-      installDir: Path,
-      fileSystem: InstallPathProbe & InstalledMetadataPort
-  ): Boolean =
-    val expectedVersion = ResolvedVersion.render(tool.version)
-    fileSystem.readInstalledVersion(installDir).contains(expectedVersion) &&
-    fileSystem.readInstalledMetadata(installDir).exists: installed =>
-      installed.version == expectedVersion &&
-        configuredChecksumMatches(tool, installed) &&
-        declaredFilesCoveredByMetadata(tool, installed) &&
-        fileSystem.verifyInstalledChecksums(installDir, installed)
+      normalizedInstallDir: Path,
+      expectedVersion: String,
+      fileSystem: InstalledMetadataPort,
+      beforeFullCheck: => Boolean = true
+  )(checksumMatches: InstalledMetadata => Boolean): Boolean =
+    fileSystem.readInstalledVersion(normalizedInstallDir).contains(expectedVersion) &&
+      beforeFullCheck &&
+      fileSystem.readInstalledMetadata(normalizedInstallDir).exists: installed =>
+        installed.version == expectedVersion &&
+          checksumMatches(installed) &&
+          declaredFilesCoveredByMetadata(tool, installed) &&
+          fileSystem.verifyInstalledChecksums(normalizedInstallDir, installed)
 
   private def declaredFilesCoveredByMetadata(
       tool: ResolvedTool,
       installed: InstalledMetadata
-  ): Boolean =
+  ): Boolean = collectDeclaredTargets(tool).exists: targets =>
+    if targets.requiresAnyFile && installed.fileChecksums.isEmpty then false
+    else if targets.files.isEmpty && targets.dirPrefixes.isEmpty then true
+    else allTargetsCovered(targets, installed.fileChecksums)
+
+  private def collectDeclaredTargets(tool: ResolvedTool): Option[DeclaredTargets] =
+    for
+      files                      <- collectDeclaredFiles(tool)
+      (dirPrefixes, requiresAny) <- collectDeclaredDirectories(tool)
+    yield DeclaredTargets(files, dirPrefixes, requiresAny)
+
+  private def collectDeclaredFiles(tool: ResolvedTool): Option[mutable.HashSet[String]] =
     val declaredPaths = tool.executables.iterator.map(_.path) ++
       tool.download.archive.iterator.flatMap(_.files.iterator).map(_.to)
-    val remainingFiles = mutable.HashSet.empty[String]
-    var allValid       = true
-    while declaredPaths.hasNext && allValid do
+    val files = mutable.HashSet.empty[String]
+    var valid = true
+    while declaredPaths.hasNext && valid do
       InstalledMetadata.normalizeRelativePathString(declaredPaths.next()) match
-        case Some(normalized) => val _ = remainingFiles.add(normalized)
-        case None             => allValid = false
+        case Some(normalized) => val _ = files.add(normalized)
+        case None             => valid = false
+    Option.when(valid)(files)
 
-    val declaredDirs = tool.download.archive.iterator.flatMap(_.directories.iterator).map(_.to)
-    val remainingDirPrefix = mutable.HashSet.empty[String]
-    var requiresAnyFile    = false
-    while declaredDirs.hasNext && allValid do
+  private def collectDeclaredDirectories(
+      tool: ResolvedTool
+  ): Option[(mutable.HashSet[String], Boolean)] =
+    val declaredDirs    = tool.download.archive.iterator.flatMap(_.directories.iterator).map(_.to)
+    val dirPrefixes     = mutable.HashSet.empty[String]
+    var requiresAnyFile = false
+    var valid           = true
+    while declaredDirs.hasNext && valid do
       RelativeInstallPath.fromString(declaredDirs.next(), allowCurrentDirectory = true) match
-        case Left(_)          => allValid = false
+        case Left(_)          => valid = false
         case Right(validated) =>
           if validated.path.toString.isEmpty then requiresAnyFile = true
           else
-            val prefix = s"${InstalledMetadata.normalizeRelativePath(validated.path)}/"
-            val _      = remainingDirPrefix.add(prefix)
+            val _ = dirPrefixes.add(s"${InstalledMetadata.normalizeRelativePath(validated.path)}/")
+    Option.when(valid)(dirPrefixes -> requiresAnyFile)
 
-    if !allValid then false
-    else if requiresAnyFile && installed.fileChecksums.isEmpty then false
-    else if remainingFiles.isEmpty && remainingDirPrefix.isEmpty then true
-    else
-      val iter = installed.fileChecksums.iterator
-      while iter.hasNext && (remainingFiles.nonEmpty || remainingDirPrefix.nonEmpty) do
-        val raw = iter.next().relativePath
-        InstalledMetadata.normalizeEntryPath(raw).foreach: path =>
-          val _ = remainingFiles.remove(path)
-          if remainingDirPrefix.nonEmpty then
-            remainingDirPrefix.filterInPlace(prefix => !path.startsWith(prefix))
-      remainingFiles.isEmpty && remainingDirPrefix.isEmpty
+  private def allTargetsCovered(
+      targets: DeclaredTargets,
+      checksums: Vector[InstalledFileChecksum]
+  ): Boolean =
+    val iter = checksums.iterator
+    while iter.hasNext && (targets.files.nonEmpty || targets.dirPrefixes.nonEmpty) do
+      InstalledMetadata.normalizeEntryPath(iter.next().relativePath).foreach: path =>
+        val _ = targets.files.remove(path)
+        if targets.dirPrefixes.nonEmpty then
+          targets.dirPrefixes.filterInPlace(prefix => !path.startsWith(prefix))
+    targets.files.isEmpty && targets.dirPrefixes.isEmpty
 
   private def preDownloadExpectedVersion(tool: ResolvedTool): Option[String] = tool.version match
     case ResolvedVersion.Concrete(value, _)  => Some(value)

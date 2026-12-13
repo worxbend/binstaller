@@ -8,11 +8,13 @@ import java.util.HexFormat
 
 private[core] object Sha256:
 
+  private[core] val bufferBytes: Int = 64 * 1024
+
   private val hexFormat: HexFormat = HexFormat.of()
 
   def newMessageDigest(): MessageDigest = MessageDigest.getInstance("SHA-256")
 
-  def newBuffer(): Array[Byte] = Array.ofDim[Byte](64 * 1024)
+  def newBuffer(): Array[Byte] = Array.ofDim[Byte](bufferBytes)
 
   def digest(bytes: Array[Byte]): String =
     val digest = newMessageDigest().digest(bytes)

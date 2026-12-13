@@ -9,6 +9,8 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
+import ox.CancellableFork
+import ox.OxUnsupervised
 import ox.forkCancellable
 import ox.unsupervised
 import scala.annotation.tailrec
@@ -28,24 +30,37 @@ import scala.util.control.NonFatal
 private[core] final class LazyManagedHttpClient(
     create: () => HttpClient = () => RuntimeHttpClient.create()
 ) extends AutoCloseable:
-  private val lock               = new Object
-  private var client: HttpClient = null
-  private var closed: Boolean    = false
+
+  private enum State:
+    case Uninitialized
+    case Open(client: HttpClient)
+    case Closed
+
+  private val lock         = new Object
+  private var state: State = State.Uninitialized
 
   def acquire(): HttpClient = lock.synchronized:
-    if closed then throw new IllegalStateException("HTTP client scope has been closed")
-    if client == null then client = create()
-    client
+    state match
+      case State.Closed => throw new IllegalStateException("HTTP client scope has been closed")
+      case State.Open(client)  => client
+      case State.Uninitialized =>
+        val created = create()
+        state = State.Open(created)
+        created
 
-  private[core] def isInitialized: Boolean = lock.synchronized(client != null)
+  private[core] def isInitialized: Boolean = lock.synchronized:
+    state match
+      case State.Open(_)                      => true
+      case State.Uninitialized | State.Closed => false
 
   override def close(): Unit =
     val toClose = lock.synchronized:
-      closed = true
-      val existing = client
-      client = null
+      val existing = state match
+        case State.Open(client)                 => Some(client)
+        case State.Uninitialized | State.Closed => None
+      state = State.Closed
       existing
-    if toClose != null then toClose.close()
+    toClose.foreach(_.close())
 
 private[core] object RuntimeHttpClient:
   val requestTimeout: Duration = Duration.ofSeconds(30)
@@ -99,22 +114,17 @@ private[core] object RuntimeHttpClient:
   )(read: RuntimeHttpResponse => Either[E, A]): Either[E, A] = RuntimeUrl.httpsUri(url) match
     case Left(message)     => Left(error(message, None))
     case Right(initialUri) =>
-      val startNanos  = nanoTime()
-      val budgetNanos = RuntimeHttpBody.clampPositiveNanos(timeout)
-      val followed    =
-        try
-          Right(follow(
-            clientProvider,
-            url,
-            hostGuard,
-            initialUri,
-            Vector.empty,
-            maxRedirects,
-            startNanos,
-            budgetNanos,
-            timeout,
-            nanoTime
-          ))
+      val session = RedirectSession(
+        clientProvider = clientProvider,
+        initialUrl = url,
+        hostGuard = hostGuard,
+        startNanos = nanoTime(),
+        budgetNanos = RuntimeHttpBody.clampPositiveNanos(timeout),
+        totalTimeout = timeout,
+        nanoTime = nanoTime
+      )
+      val followed =
+        try Right(session.follow(initialUri, Vector.empty, maxRedirects))
         catch
           case interrupted: InterruptedException => throw interrupted
           case NonFatal(cause)                   => Left(Diagnostics.describe(cause))
@@ -136,62 +146,66 @@ private[core] object RuntimeHttpClient:
           Left(error(message, Option.when(provenance.redirected)(provenance)))
         case Left(message) => Left(error(message, None))
 
-  // Lives beside `withSuccessfulStream` rather than nested inside it so redirect-chain state stays
-  // flat and `@tailrec`. Tracks a cumulative deadline across all hops rather than resetting the
-  // full request timeout on every redirect.
-  @tailrec
-  private def follow(
+  // Encapsulates the call-invariant request/deadline state so redirect-chain recursion stays
+  // flat and `@tailrec` while lazily acquiring the `HttpClient` at most once after hop 0 passes
+  // `hostGuard`. Tracks a cumulative deadline across all hops rather than resetting the full
+  // request timeout on every redirect.
+  private final class RedirectSession(
       clientProvider: () => HttpClient,
       initialUrl: String,
       hostGuard: String => Either[String, Unit],
-      current: URI,
-      redirects: Vector[UrlRedirectHop],
-      remaining: Int,
       startNanos: Long,
       budgetNanos: Long,
       totalTimeout: Duration,
       nanoTime: () => Long
-  ): Either[(String, UrlProvenance), RuntimeHttpResponse] =
-    val provenance     = UrlProvenance(initialUrl, current.toString, redirects)
-    val remainingNanos = budgetNanos - (nanoTime() - startNanos)
-    if remainingNanos <= 0L then
-      Left(s"HTTP request timed out after ${RuntimeHttpBody.formatTimeout(totalTimeout)}" ->
-        provenance)
-    else
-      val responseOrError = hostGuard(current.getHost).flatMap(_ =>
-        sendRequest(clientProvider(), current, Duration.ofNanos(remainingNanos))
-      )
-      responseOrError match
-        case Left(message)   => Left(message -> provenance)
-        case Right(response) =>
-          if !redirectStatuses(response.statusCode()) then
-            // The caller streams this body, so it must stay open. Provenance lists only hops
-            // this loop followed: a redirect the transport followed itself would skip the
-            // per-hop https and host checks, so the client is built with Redirect.NEVER and no
-            // such history is read.
-            Right(RuntimeHttpResponse(response, provenance))
-          else if remaining == 0 then
-            failClosing(response, s"HTTP redirect limit exceeded ($maxRedirects)", provenance)
-          else
-            // Kept as a `match` rather than a for-comprehension so the recursive call stays in
-            // tail position for `@tailrec`.
-            redirectTarget(current, response) match
-              case Left(message) => failClosing(response, message, provenance)
-              case Right(uri)    =>
-                val hop = UrlRedirectHop(current.toString, uri.toString, response.statusCode())
-                RuntimeHttpBody.closeAfterFailure(response.body())
-                follow(
-                  clientProvider,
-                  initialUrl,
-                  hostGuard,
-                  uri,
-                  redirects :+ hop,
-                  remaining - 1,
-                  startNanos,
-                  budgetNanos,
-                  totalTimeout,
-                  nanoTime
-                )
+  ):
+    private var acquiredClient: Option[HttpClient] = None
+
+    private def remainingNanos(): Long = budgetNanos - (nanoTime() - startNanos)
+
+    private def timeoutMessage: String =
+      s"HTTP request timed out after ${RuntimeHttpBody.formatTimeout(totalTimeout)}"
+
+    private def client(): HttpClient = acquiredClient match
+      case Some(existing) => existing
+      case None           =>
+        val created = clientProvider()
+        acquiredClient = Some(created)
+        created
+
+    @tailrec
+    def follow(
+        current: URI,
+        redirects: Vector[UrlRedirectHop],
+        remaining: Int
+    ): Either[(String, UrlProvenance), RuntimeHttpResponse] =
+      val provenance = UrlProvenance(initialUrl, current.toString, redirects)
+      val leftNanos  = remainingNanos()
+      if leftNanos <= 0L then Left(timeoutMessage -> provenance)
+      else
+        val responseOrError = hostGuard(current.getHost).flatMap(_ =>
+          sendRequest(client(), current, Duration.ofNanos(leftNanos))
+        )
+        responseOrError match
+          case Left(message)   => Left(message -> provenance)
+          case Right(response) =>
+            if !redirectStatuses(response.statusCode()) then
+              // The caller streams this body, so it must stay open. Provenance lists only hops
+              // this loop followed: a redirect the transport followed itself would skip the
+              // per-hop https and host checks, so the client is built with Redirect.NEVER and no
+              // such history is read.
+              Right(RuntimeHttpResponse(response, provenance))
+            else if remaining == 0 then
+              failClosing(response, s"HTTP redirect limit exceeded ($maxRedirects)", provenance)
+            else
+              // Kept as a `match` rather than a for-comprehension so the recursive call stays in
+              // tail position for `@tailrec`.
+              redirectTarget(current, response) match
+                case Left(message) => failClosing(response, message, provenance)
+                case Right(uri)    =>
+                  val hop = UrlRedirectHop(current.toString, uri.toString, response.statusCode())
+                  RuntimeHttpBody.closeAfterFailure(response.body())
+                  follow(uri, redirects :+ hop, remaining - 1)
 
   private def sendRequest(
       client: HttpClient,
@@ -321,45 +335,19 @@ private[core] object RuntimeHttpBody:
     val completed = new CompletableFuture[DeadlineOutcome[E, A]]()
     unsupervised:
       var readerFinished = false
-      val reader         = forkCancellable:
-        var delivered = false
-        try
-          val value = read(body)
-          delivered = true
-          val _ = completed.complete(DeadlineOutcome.Completed(value))
-        catch
-          case NonFatal(error) =>
-            delivered = true
-            val _ = completed.complete(DeadlineOutcome.Failed(error))
-        finally
-          if !delivered then
-            val _ = completed.complete(DeadlineOutcome.Aborted)
+      val reader         = spawnReader(body, completed, read)
       try
-        val timer = forkCancellable:
-          try
-            Thread.sleep(timeout)
-            val _ = completed.complete(DeadlineOutcome.TimedOut)
-          catch
-            case _: InterruptedException => ()
+        val timer = spawnTimer(timeout, completed)
         try
           completed.get() match
-            case DeadlineOutcome.Completed(value) =>
-              readerFinished = true
-              timer.cancelNow()
-              value
-            case DeadlineOutcome.Failed(error) =>
-              readerFinished = true
-              timer.cancelNow()
-              throw error
-            case DeadlineOutcome.Aborted =>
-              readerFinished = true
-              timer.cancelNow()
-              reader.join()
-              Left(timeoutFailure)
             case DeadlineOutcome.TimedOut =>
               closeAfterFailure(body)
               reader.cancelNow()
               Left(timeoutFailure)
+            case outcome =>
+              readerFinished = true
+              timer.cancelNow()
+              resolveReaderOutcome(outcome, reader, timeoutFailure)
         catch
           case interrupted: InterruptedException =>
             closeAfterFailure(body)
@@ -373,6 +361,46 @@ private[core] object RuntimeHttpBody:
         if !readerFinished then
           closeAfterFailure(body)
           reader.cancelNow()
+
+  private def spawnReader[E, A](
+      body: InputStream,
+      completed: CompletableFuture[DeadlineOutcome[E, A]],
+      read: InputStream => Either[E, A]
+  )(using OxUnsupervised): CancellableFork[Unit] = forkCancellable:
+    var delivered = false
+    try
+      val value = read(body)
+      delivered = true
+      val _ = completed.complete(DeadlineOutcome.Completed(value))
+    catch
+      case NonFatal(error) =>
+        delivered = true
+        val _ = completed.complete(DeadlineOutcome.Failed(error))
+    finally
+      if !delivered then
+        val _ = completed.complete(DeadlineOutcome.Aborted)
+
+  private def spawnTimer[E, A](
+      timeout: Duration,
+      completed: CompletableFuture[DeadlineOutcome[E, A]]
+  )(using OxUnsupervised): CancellableFork[Unit] = forkCancellable:
+    try
+      Thread.sleep(timeout)
+      val _ = completed.complete(DeadlineOutcome.TimedOut)
+    catch
+      case _: InterruptedException => ()
+
+  private def resolveReaderOutcome[E, A](
+      outcome: DeadlineOutcome[E, A],
+      reader: CancellableFork[Unit],
+      timeoutFailure: => E
+  ): Either[E, A] = outcome match
+    case DeadlineOutcome.Completed(value) => value
+    case DeadlineOutcome.Failed(error)    => throw error
+    case DeadlineOutcome.Aborted          =>
+      reader.join()
+      Left(timeoutFailure)
+    case DeadlineOutcome.TimedOut => Left(timeoutFailure)
 
 private[core] object RuntimeUrl:
 

@@ -49,7 +49,7 @@ private[core] object NioInstalledMetadataStore:
           if Thread.currentThread().isInterrupted then
             throw new InterruptedException("installed metadata scan interrupted")
           if attrs.isRegularFile && !attrs.isSymbolicLink &&
-            !ResolvedPathValidator.isReservedMetadataPath(normalizedRoot, file)
+            !InstalledMetadata.isReservedMetadataPath(normalizedRoot, file)
           then
             val relative = InstalledMetadata.normalizeRelativePath(normalizedRoot.relativize(file))
             val _        = collected += (relative -> file)
@@ -123,7 +123,7 @@ private[core] object NioInstalledMetadataStore:
       metadata.fileChecksums.forall: entry =>
         SafePaths.resolveInsideNormalized(normalizedRoot, entry.relativePath).exists: resolved =>
           !SafePaths.hasSymlinkParent(normalizedRoot, resolved, verifiedDirs) &&
-            Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS) &&
+            isRegularFileWithinLimit(resolved, maxInstalledFileBytes) &&
             digestRegularFile(resolved, messageDigest, buffer).contains(entry.sha256)
 
   /** Whether either metadata filename exists (including as a symlink) in `installDir`. */
@@ -166,7 +166,7 @@ private[core] object NioInstalledMetadataStore:
       path: Path,
       maxBytes: Long
   ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
-    if !Try(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).getOrElse(false) then None
+    if !isRegularFileWithinLimit(path, maxBytes) then None
     else
       Using.Manager: use =>
         val raw     = use(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS))
@@ -174,6 +174,13 @@ private[core] object NioInstalledMetadataStore:
         val reader  = use(BufferedReader(InputStreamReader(bounded, strictUtf8Decoder())))
         InstalledMetadata.parseChecksumLines(reader)
       .toOption.flatten
+
+  // Single `lstat` probe rejecting symlinks, non-regular files, and pre-existing oversized files
+  // before opening/hashing them; callers still enforce streaming byte caps as TOCTOU guards.
+  private def isRegularFileWithinLimit(path: Path, maxBytes: Long): Boolean = Try:
+    val attrs = Files.readAttributes(path, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS)
+    attrs.isRegularFile && !attrs.isSymbolicLink && attrs.size() <= maxBytes
+  .getOrElse(false)
 
   private def digestAll(
       files: Vector[(String, Path)]
@@ -240,14 +247,15 @@ private[core] object NioInstalledMetadataStore:
     case Success(written) => Right(written)
     case Failure(error)   => Left(Diagnostics.describe(error))
 
-  private def readBoundedUtf8File(path: Path, maxBytes: Int): Option[String] = Try:
-    if !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) then None
+  private def readBoundedUtf8File(path: Path, maxBytes: Int): Option[String] =
+    if !isRegularFileWithinLimit(path, maxBytes.toLong) then None
     else
-      Using.resource(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)): input =>
-        val bytes = input.readNBytes(maxBytes + 1)
-        if bytes.length > maxBytes then None
-        else decodeStrictUtf8(bytes)
-  .toOption.flatten
+      Try:
+        Using.resource(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)): input =>
+          val bytes = input.readNBytes(maxBytes + 1)
+          if bytes.length > maxBytes then None
+          else decodeStrictUtf8(bytes)
+      .toOption.flatten
 
   private def decodeStrictUtf8(bytes: Array[Byte]): Option[String] =
     Try(strictUtf8Decoder().decode(ByteBuffer.wrap(bytes)).toString).toOption

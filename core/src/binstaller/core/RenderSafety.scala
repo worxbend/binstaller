@@ -54,24 +54,26 @@ object SensitiveValueRedactions:
       val redactedValues = values.toVector.collect:
         case (name, value)
             if name != null && value != null && isSensitiveName(name) && value.length >= 4 => value
-      SensitiveValueRedactions(redactedValues.distinct)
+      SensitiveValueRedactions(redactedValues)
+
+  private val sensitiveNameFragments: Vector[String] = Vector(
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASS",
+    "API_KEY",
+    "ACCESS_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTHORIZATION",
+    "BEARER",
+    "SESSION",
+    "COOKIE"
+  )
 
   private[core] def isSensitiveName(name: String): Boolean =
     val upper = name.toUpperCase(java.util.Locale.ROOT)
-    Vector(
-      "TOKEN",
-      "SECRET",
-      "PASSWORD",
-      "PASS",
-      "API_KEY",
-      "ACCESS_KEY",
-      "PRIVATE_KEY",
-      "CREDENTIAL",
-      "AUTHORIZATION",
-      "BEARER",
-      "SESSION",
-      "COOKIE"
-    ).exists(upper.contains)
+    sensitiveNameFragments.exists(upper.contains)
 
 /** Display-safety helpers for terminal text, diagnostics, and env rendering. */
 object RenderSafety:

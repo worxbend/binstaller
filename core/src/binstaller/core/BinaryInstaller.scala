@@ -1,6 +1,7 @@
 package binstaller.core
 
 import java.net.http.HttpClient
+import java.util.Objects
 import scala.util.Using
 
 /** Typed embedded API for plan resolution and lock creation. */
@@ -29,6 +30,14 @@ final class BinaryInstallerConfig private (
     val commandExecutor: CommandExecutor,
     val downloadLimits: BinaryDownloadLimits
 ):
+  val _ = Objects.requireNonNull(sudoCredentials, "sudoCredentials must not be null")
+  val _ = Objects.requireNonNull(stateStore, "stateStore must not be null")
+  val _ = Objects.requireNonNull(lockFileStore, "lockFileStore must not be null")
+  val _ = Objects.requireNonNull(resolutionOptions, "resolutionOptions must not be null")
+  val _ = Objects.requireNonNull(profileSource, "profileSource must not be null")
+  val _ = Objects.requireNonNull(fileSystem, "fileSystem must not be null")
+  val _ = Objects.requireNonNull(commandExecutor, "commandExecutor must not be null")
+  val _ = Objects.requireNonNull(downloadLimits, "downloadLimits must not be null")
 
   /** Return a copy configured with `sudoCredentials`. */
   def withSudoCredentials(sudoCredentials: SudoCredentialProvider): BinaryInstallerConfig =
@@ -114,7 +123,7 @@ final class BinaryInstallerConfig private (
 object BinaryInstallerConfig:
 
   /** Production defaults capturing the current working directory and environment allowlist. */
-  def default: BinaryInstallerConfig = new BinaryInstallerConfig(
+  def default: BinaryInstallerConfig = create(
     sudoCredentials = SudoCredentialProvider.unavailable,
     stateStore = ApplyStateStore.cwd,
     lockFileStore = LockFileStore.nio,
@@ -123,6 +132,26 @@ object BinaryInstallerConfig:
     fileSystem = InstallFileSystem.nio,
     commandExecutor = CommandExecutor.process,
     downloadLimits = BinaryDownloadLimits.default
+  )
+
+  private[core] def create(
+      sudoCredentials: SudoCredentialProvider,
+      stateStore: ApplyStateStore,
+      lockFileStore: LockFileStore,
+      resolutionOptions: ResolutionOptions,
+      profileSource: ProfileSource,
+      fileSystem: InstallFileSystem,
+      commandExecutor: CommandExecutor,
+      downloadLimits: BinaryDownloadLimits
+  ): BinaryInstallerConfig = new BinaryInstallerConfig(
+    sudoCredentials = sudoCredentials,
+    stateStore = stateStore,
+    lockFileStore = lockFileStore,
+    resolutionOptions = resolutionOptions,
+    profileSource = profileSource,
+    fileSystem = fileSystem,
+    commandExecutor = commandExecutor,
+    downloadLimits = downloadLimits
   )
 
 /** Resource-owning production entry point for the typed embedded API. */
@@ -156,7 +185,9 @@ object BinaryInstaller:
    * releases.
    */
   def use[A](config: BinaryInstallerConfig)(use: BinaryInstaller => A): A =
-    useWithHttpClientFactory(config, () => RuntimeHttpClient.create())(use)
+    val validConfig = Objects.requireNonNull(config, "config must not be null")
+    val validUse    = Objects.requireNonNull(use, "use must not be null")
+    useWithHttpClientFactory(validConfig, () => RuntimeHttpClient.create())(validUse)
 
   /**
    * Use a production installer backed by one lazily-allocated shared JDK HTTP client with
@@ -176,36 +207,39 @@ object BinaryInstaller:
       commandExecutor: CommandExecutor = CommandExecutor.process,
       downloadLimits: BinaryDownloadLimits = BinaryDownloadLimits.default
   )(use: BinaryInstaller => A): A =
-    val config = BinaryInstallerConfig.default
-      .withSudoCredentials(sudoCredentials)
-      .withStateStore(stateStore)
-      .withLockFileStore(lockFileStore)
-      .withResolutionOptions(resolutionOptions)
-      .withProfileSource(profileSource)
-      .withFileSystem(fileSystem)
-      .withCommandExecutor(commandExecutor)
-      .withDownloadLimits(downloadLimits)
+    val config = BinaryInstallerConfig.create(
+      sudoCredentials = sudoCredentials,
+      stateStore = stateStore,
+      lockFileStore = lockFileStore,
+      resolutionOptions = resolutionOptions,
+      profileSource = profileSource,
+      fileSystem = fileSystem,
+      commandExecutor = commandExecutor,
+      downloadLimits = downloadLimits
+    )
     BinaryInstaller.use(config)(use)
 
   private[core] def useWithHttpClientFactory[A](
       config: BinaryInstallerConfig,
       createHttpClient: () => HttpClient
   )(use: BinaryInstaller => A): A =
+    val validConfig = Objects.requireNonNull(config, "config must not be null")
+    val validUse    = Objects.requireNonNull(use, "use must not be null")
     Using.resource(LazyManagedHttpClient(createHttpClient)): managedClient =>
       val clientProvider = () => managedClient.acquire()
       val installer      = DirectBinaryInstaller(
-        JdkBinaryDownloadClient.lazyClient(clientProvider, limits = config.downloadLimits),
-        config.fileSystem,
-        config.commandExecutor,
-        config.sudoCredentials
+        JdkBinaryDownloadClient.lazyClient(clientProvider, limits = validConfig.downloadLimits),
+        validConfig.fileSystem,
+        validConfig.commandExecutor,
+        validConfig.sudoCredentials
       )
-      use(BinaryInstallerService.resolving(
+      validUse(BinaryInstallerService.resolving(
         JdkHttpTextClient.lazyClient(clientProvider),
         installer,
-        stateStore = config.stateStore,
+        stateStore = validConfig.stateStore,
         metadataClient =
-          JdkBinaryMetadataClient.lazyClient(clientProvider, limits = config.downloadLimits),
-        lockFileStore = config.lockFileStore,
-        resolutionOptions = config.resolutionOptions,
-        profileSource = config.profileSource
+          JdkBinaryMetadataClient.lazyClient(clientProvider, limits = validConfig.downloadLimits),
+        lockFileStore = validConfig.lockFileStore,
+        resolutionOptions = validConfig.resolutionOptions,
+        profileSource = validConfig.profileSource
       ))

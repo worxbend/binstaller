@@ -1,6 +1,5 @@
 package binstaller.core
 
-import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
 import java.net.http.HttpClient
@@ -68,12 +67,8 @@ final class DirectBinaryInstaller(
 /** Constructors and managed-resource scopes for [[DirectBinaryInstaller]]. */
 object DirectBinaryInstaller:
 
-  private[core] def preflight(plan: ResolvedPlan): Option[ApplyPreflightError] = plan.tools
-    .find(_.symlinks.exists(_.privilege == SymlinkPrivilege.Sudo))
-    .flatMap: tool =>
-      plan.policy.allowSudoSymlinks match
-        case PolicyOverride.Disabled => Some(ApplyPreflightError.SudoSymlinkNotAllowed(tool.name))
-        case PolicyOverride.Enabled  => None
+  private[core] def preflight(plan: ResolvedPlan): Option[ApplyPreflightError] =
+    ToolApplyCoordinator.preflight(plan)
 
   /**
    * Production installer wired to JDK downloads, NIO staging, and bounded process execution.

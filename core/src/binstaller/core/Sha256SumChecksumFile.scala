@@ -35,10 +35,9 @@ private[core] object Sha256SumChecksumFile:
             // reporting conflicting digests on one path or multiple distinct paths.
             many.distinct match
               case Vector((hash, _)) => Lookup.Found(hash)
-              case distinctEntries   =>
-                val distinctPaths = distinctEntries.map(_._2).distinct
-                if distinctPaths.size == 1 then Lookup.Conflicting(distinctPaths.head)
-                else Lookup.Ambiguous(distinctPaths)
+              case distinctEntries   => distinctEntries.map(_._2).distinct match
+                  case Vector(singlePath) => Lookup.Conflicting(singlePath)
+                  case paths              => Lookup.Ambiguous(paths)
           case None => Lookup.NotFound
 
   /** Build an index of all valid entries in `content` in one O(L) pass. */

@@ -14,35 +14,27 @@ final case class ExecutableInstallMode private (octal: String, numeric: Int):
 
   /** Convert numeric bits into POSIX file permissions. */
   def permissions: Set[PosixFilePermission] =
-    val ownerRead    = permission(PosixFilePermission.OWNER_READ, 0x100)
-    val ownerWrite   = permission(PosixFilePermission.OWNER_WRITE, 0x080)
-    val ownerExecute = permission(PosixFilePermission.OWNER_EXECUTE, 0x040)
-    val groupRead    = permission(PosixFilePermission.GROUP_READ, 0x020)
-    val groupWrite   = permission(PosixFilePermission.GROUP_WRITE, 0x010)
-    val groupExecute = permission(PosixFilePermission.GROUP_EXECUTE, 0x008)
-    val otherRead    = permission(PosixFilePermission.OTHERS_READ, 0x004)
-    val otherWrite   = permission(PosixFilePermission.OTHERS_WRITE, 0x002)
-    val otherExecute = permission(PosixFilePermission.OTHERS_EXECUTE, 0x001)
-
-    Vector(
-      ownerRead,
-      ownerWrite,
-      ownerExecute,
-      groupRead,
-      groupWrite,
-      groupExecute,
-      otherRead,
-      otherWrite,
-      otherExecute
-    ).flatten.toSet
-
-  private def permission(
-      permission: PosixFilePermission,
-      bit: Int
-  ): Option[PosixFilePermission] = if (numeric & bit) == bit then Some(permission) else None
+    val builder = Set.newBuilder[PosixFilePermission]
+    ExecutableInstallMode.permissionBits.foreach: (perm, bit) =>
+      if (numeric & bit) == bit then
+        val _ = builder += perm
+    builder.result()
 
 /** Executable mode constructors. */
 object ExecutableInstallMode:
+
+  private val permissionBits: Vector[(PosixFilePermission, Int)] = Vector(
+    PosixFilePermission.OWNER_READ     -> 0x100,
+    PosixFilePermission.OWNER_WRITE    -> 0x080,
+    PosixFilePermission.OWNER_EXECUTE  -> 0x040,
+    PosixFilePermission.GROUP_READ     -> 0x020,
+    PosixFilePermission.GROUP_WRITE    -> 0x010,
+    PosixFilePermission.GROUP_EXECUTE  -> 0x008,
+    PosixFilePermission.OTHERS_READ    -> 0x004,
+    PosixFilePermission.OTHERS_WRITE   -> 0x002,
+    PosixFilePermission.OTHERS_EXECUTE -> 0x001
+  )
+
   /** Default mode for installed executables. */
   val default: ExecutableInstallMode = unsafeFromOctal("0755")
 

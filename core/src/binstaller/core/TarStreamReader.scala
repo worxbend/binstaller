@@ -23,6 +23,7 @@ private[core] object TarStreamReader:
 
   private[core] val unexpectedEndOfTarEntry: String = "unexpected end of tar entry"
   private val negativeSizeMessage: String           = "tar entry declares a negative size"
+  private val invalidSizeMessage: String            = "invalid tar entry size"
   private val truncatedArchiveMessage: String       = "truncated tar archive"
 
   // A path too long for the 100-byte header field is stored in a GNU 'L'/'K' pseudo-entry or a
@@ -233,8 +234,28 @@ private[core] object TarStreamReader:
     value
 
   private def tarOctal(header: Array[Byte], offset: Int, length: Int): Long =
-    val value = tarStringRaw(header, offset, length).trim
-    if value.isEmpty then 0L else java.lang.Long.parseLong(value, 8)
+    val limit = offset + length
+    var end   = offset
+    while end < limit && header(end) != 0.toByte do end += 1
+    var index = offset
+    while index < end && header(index) == ' '.toByte do index += 1
+    if index == end then 0L
+    else
+      var value = 0L
+      while index < end && header(index) != ' '.toByte do
+        val byte = header(index)
+        if byte < '0'.toByte || byte > '7'.toByte then
+          throw IllegalArgumentException(invalidSizeMessage)
+        val digit = (byte - '0'.toByte).toLong
+        if value > (Long.MaxValue - digit) / 8L then
+          throw IllegalArgumentException(invalidSizeMessage)
+        value = (value << 3) | digit
+        index += 1
+      while index < end do
+        if header(index) != ' '.toByte then
+          throw IllegalArgumentException(invalidSizeMessage)
+        index += 1
+      value
 
   private def tarPadding(size: Long): Int =
     val remainder = (size % blockSize.toLong).toInt

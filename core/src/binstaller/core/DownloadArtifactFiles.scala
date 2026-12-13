@@ -116,6 +116,11 @@ private[core] object DownloadArtifactFiles:
   /** Deregister an artifact once it has been deleted or discarded normally. */
   def deregisterExitDeletion(artifact: Path): Unit = defaultExitRegistry.deregister(artifact)
 
+  /** Idempotently deregister exit-deletion cleanup and perform best-effort deletion of `path`. */
+  def discard(artifact: Path): Unit =
+    deregisterExitDeletion(artifact)
+    val _ = Try(Files.deleteIfExists(artifact))
+
   /** Current number of artifacts registered for exit deletion (for tests). */
   private[core] def registeredExitDeletionCount: Int = defaultExitRegistry.registeredCount
 

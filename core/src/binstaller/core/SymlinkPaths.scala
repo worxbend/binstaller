@@ -4,6 +4,7 @@ import binstaller.config.Diagnostics
 import binstaller.config.SymlinkPrivilege
 
 import java.nio.file.Path
+import scala.collection.mutable
 import scala.util.Try
 
 /**
@@ -73,6 +74,141 @@ private[core] object SymlinkPaths:
     if linkPath.toAbsolutePath.normalize() == target.toAbsolutePath.normalize() then
       Left("must not equal its target")
     else Right(())
+
+  /**
+   * Pre-indexed install targets under one normalized `installRoot` so plan-time and apply-time
+   * symlink collision checks run in O(S + E) with one source of truth for conflict rules.
+   */
+  final class CollisionIndex private[SymlinkPaths] (
+      val installRoot: Path,
+      executables: TargetIndex,
+      archiveFiles: TargetIndex,
+      createDirectories: TargetIndex,
+      archiveDirectories: TargetIndex
+  ):
+
+    /** Check installDir equality and declared file/directory collisions for `normalizedLink`. */
+    def installCollision(normalizedLink: Path): Option[String] =
+      if normalizedLink == installRoot then Some("symlink path must not equal installDir")
+      else
+        executables
+          .collisionFor(normalizedLink)
+          .orElse(archiveFiles.collisionFor(normalizedLink))
+          .orElse(createDirectories.collisionFor(normalizedLink))
+          .orElse(archiveDirectories.collisionFor(normalizedLink))
+
+  private final class TargetIndex(
+      installRoot: Path,
+      label: String,
+      firstRaw: Option[String],
+      exact: Map[Path, (Int, String)],
+      strictAncestors: Map[Path, (Int, String)],
+      rejectNested: Boolean
+  ):
+
+    def collisionFor(normalizedLink: Path): Option[String] =
+      if installRoot.startsWith(normalizedLink) then
+        firstRaw.map(raw => s"symlink path must not collide with ancestor of $label '$raw'")
+      else if !normalizedLink.startsWith(installRoot) then None
+      else
+        var bestIndex                                      = Int.MaxValue
+        var bestMessage                                    = Option.empty[String]
+        def consider(index: Int, message: => String): Unit = if index < bestIndex then
+          bestIndex = index
+          bestMessage = Some(message)
+
+        exact.get(normalizedLink).foreach: (idx, raw) =>
+          consider(idx, s"symlink path must not overwrite $label '$raw'")
+        strictAncestors.get(normalizedLink).foreach: (idx, raw) =>
+          consider(idx, s"symlink path must not collide with ancestor of $label '$raw'")
+        if rejectNested then
+          var parent = normalizedLink.getParent
+          while parent != null && parent != installRoot && parent.startsWith(installRoot) do
+            exact.get(parent).foreach: (idx, raw) =>
+              consider(idx, s"symlink path must not be nested under $label '$raw'")
+            parent = parent.getParent
+        bestMessage
+
+  /** Build a pre-indexed collision checker for one tool's normalized `installRoot`. */
+  def collisionIndex(
+      normalizedRoot: Path,
+      executablePaths: Vector[String],
+      archiveFilePaths: Vector[String],
+      createDirectories: Vector[String],
+      archiveDirectoryPaths: Vector[String]
+  ): CollisionIndex = new CollisionIndex(
+    installRoot = normalizedRoot,
+    executables = buildTargetIndex(
+      normalizedRoot,
+      executablePaths,
+      label = "declared executable",
+      allowCurrentDirectory = false,
+      rejectNested = true
+    ),
+    archiveFiles = buildTargetIndex(
+      normalizedRoot,
+      archiveFilePaths,
+      label = "declared archive file",
+      allowCurrentDirectory = false,
+      rejectNested = true
+    ),
+    createDirectories = buildTargetIndex(
+      normalizedRoot,
+      createDirectories,
+      label = "declared directory",
+      allowCurrentDirectory = true,
+      rejectNested = false
+    ),
+    archiveDirectories = buildTargetIndex(
+      normalizedRoot,
+      archiveDirectoryPaths,
+      label = "declared archive directory",
+      allowCurrentDirectory = true,
+      rejectNested = false
+    )
+  )
+
+  /** Check reserved-metadata conflict for a normalized link path under `normalizedRoot`. */
+  def reservedMetadataConflict(normalizedRoot: Path, normalizedLink: Path): Option[String] =
+    Option.when(InstalledMetadata.isReservedMetadataPath(normalizedRoot, normalizedLink))(
+      "symlink path must not target reserved binstaller metadata"
+    )
+
+  private def buildTargetIndex(
+      normalizedRoot: Path,
+      relativePaths: Vector[String],
+      label: String,
+      allowCurrentDirectory: Boolean,
+      rejectNested: Boolean
+  ): TargetIndex =
+    val exact           = mutable.HashMap.empty[Path, (Int, String)]
+    val strictAncestors = mutable.HashMap.empty[Path, (Int, String)]
+    var firstRaw        = Option.empty[String]
+    var index           = 0
+    relativePaths.foreach: raw =>
+      SafePaths
+        .resolveInsideNormalized(normalizedRoot, raw, allowCurrentDirectory = allowCurrentDirectory)
+        .toOption
+        .map(_.toAbsolutePath.normalize())
+        .filter(resolved => !allowCurrentDirectory || resolved != normalizedRoot)
+        .foreach: resolved =>
+          if firstRaw.isEmpty then firstRaw = Some(raw)
+          val _        = exact.getOrElseUpdate(resolved, index -> raw)
+          var ancestor = resolved.getParent
+          while ancestor != null && ancestor != normalizedRoot &&
+            ancestor.startsWith(normalizedRoot)
+          do
+            val _ = strictAncestors.getOrElseUpdate(ancestor, index -> raw)
+            ancestor = ancestor.getParent
+      index += 1
+    TargetIndex(
+      installRoot = normalizedRoot,
+      label = label,
+      firstRaw = firstRaw,
+      exact = exact.toMap,
+      strictAncestors = strictAncestors.toMap,
+      rejectNested = rejectNested
+    )
 
   /**
    * The text `plan` prints for either end: an absolute value as written, a relative one under

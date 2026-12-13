@@ -27,7 +27,12 @@ private[core] object LockFileBuilder:
       metadataClient: BinaryMetadataClient
   ): Either[LockBuildError, LockFileTool] = metadataClient.metadata(tool.download.url)
     .left
-    .map(error => LockBuildError(tool.name, error.message))
+    .map(error =>
+      LockBuildError(
+        tool.name,
+        s"${error.message}${UrlProvenance.redirectSuffix(error.provenance)}"
+      )
+    )
     .flatMap: metadata =>
       metadata.sha256
         .toRight(LockBuildError(tool.name, "artifact inspection returned no sha256 digest"))

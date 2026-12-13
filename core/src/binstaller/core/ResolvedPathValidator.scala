@@ -11,6 +11,12 @@ import scala.util.Try
 
 private[core] object ResolvedPathValidator:
 
+  private enum CurrentDirPolicy:
+    case Allow, Reject
+
+  private enum MetadataTargetPolicy:
+    case Allow, Reject
+
   def stateFile(value: String, path: String): Vector[ValidationError] =
     filename(value, path, "state filename")
 
@@ -18,27 +24,22 @@ private[core] object ResolvedPathValidator:
     filename(value, path, "download filename")
 
   def archivePath(value: String, path: String, label: String): Vector[ValidationError] =
-    relativePath(value, path, label, allowCurrentDirectory = true, rejectReservedMetadata = false)
+    relativePath(value, path, label, CurrentDirPolicy.Allow, MetadataTargetPolicy.Allow)
 
   def archiveTargetPath(value: String, path: String, label: String): Vector[ValidationError] =
-    relativePath(value, path, label, allowCurrentDirectory = true, rejectReservedMetadata = true)
+    relativePath(value, path, label, CurrentDirPolicy.Allow, MetadataTargetPolicy.Reject)
 
   def archiveFileSourcePath(value: String, path: String, label: String): Vector[ValidationError] =
-    relativePath(value, path, label, allowCurrentDirectory = false, rejectReservedMetadata = false)
+    relativePath(value, path, label, CurrentDirPolicy.Reject, MetadataTargetPolicy.Allow)
 
   def installRelativePath(value: String, path: String, label: String): Vector[ValidationError] =
-    relativePath(value, path, label, allowCurrentDirectory = false, rejectReservedMetadata = true)
+    relativePath(value, path, label, CurrentDirPolicy.Reject, MetadataTargetPolicy.Reject)
 
   def isReservedMetadataTarget(normalizedRelative: Path): Boolean =
-    normalizedRelative.getNameCount >= 1 &&
-      InstalledMetadata.metadataFileNames.contains(normalizedRelative.getName(0).toString)
+    InstalledMetadata.isReservedMetadataTarget(normalizedRelative)
 
   def isReservedMetadataPath(installRoot: Path, resolved: Path): Boolean =
-    val normalizedRoot     = installRoot.toAbsolutePath.normalize()
-    val normalizedResolved = resolved.toAbsolutePath.normalize()
-    normalizedResolved.startsWith(normalizedRoot) &&
-    normalizedResolved != normalizedRoot &&
-    isReservedMetadataTarget(normalizedRoot.relativize(normalizedResolved))
+    InstalledMetadata.isReservedMetadataPath(installRoot, resolved)
 
   // Checked at plan time with the rule apply uses, because apply reaches its own check only after
   // it has replaced the install. A sudo link lands outside installDir by design, so the two
@@ -48,30 +49,54 @@ private[core] object ResolvedPathValidator:
       path: String,
       installDir: String,
       privilege: SymlinkPrivilege
-  ): Vector[ValidationError] =
+  ): Vector[ValidationError] = validateAndResolveSymlinkPath(
+    value,
+    path,
+    Try(Path.of(installDir).toAbsolutePath.normalize()).toOption,
+    installDir,
+    privilege
+  ).fold(identity, _ => Vector.empty)
+
+  def validateAndResolveSymlinkPath(
+      value: String,
+      path: String,
+      normalizedInstallRoot: Option[Path],
+      installDir: String,
+      privilege: SymlinkPrivilege
+  ): Either[Vector[ValidationError], Path] =
     val label = privilege match
       case SymlinkPrivilege.User => "local symlink path"
       case SymlinkPrivilege.Sudo => "sudo symlink path"
-    val errors =
-      symlinkEnd(value, path, label)(SymlinkPaths.linkPath(Path.of(installDir), value, privilege))
-    if errors.nonEmpty then errors
-    else
-      val resolvedLink = Try(Path.of(installDir)).toOption.flatMap: root =>
-        SymlinkPaths.linkPath(root, value, privilege).toOption.map(root -> _)
-      resolvedLink match
-        case Some((root, resolved))
-            if resolved.toAbsolutePath.normalize() == root.toAbsolutePath.normalize() =>
-          Vector(ValidationError(path, s"$label must not equal installDir"))
-        case Some((root, resolved)) if isReservedMetadataPath(root, resolved) =>
-          Vector(ValidationError(path, s"$label must not target reserved binstaller metadata"))
-        case _ => Vector.empty
+    symlinkEnd(value, path, label) {
+      val root = normalizedInstallRoot.getOrElse(Path.of(installDir).toAbsolutePath.normalize())
+      SymlinkPaths.linkPath(root, value, privilege).map(root -> _.toAbsolutePath.normalize())
+    }.flatMap: (root, normalizedLink) =>
+      if normalizedLink == root then
+        Left(Vector(ValidationError(path, s"$label must not equal installDir")))
+      else if InstalledMetadata.isReservedMetadataPath(root, normalizedLink) then
+        Left(Vector(ValidationError(path, s"$label must not target reserved binstaller metadata")))
+      else Right(normalizedLink)
 
   def symlinkTarget(
       value: String,
       path: String,
       installDir: String
-  ): Vector[ValidationError] =
-    symlinkEnd(value, path, "symlink target")(SymlinkPaths.target(Path.of(installDir), value))
+  ): Vector[ValidationError] = validateAndResolveSymlinkTarget(
+    value,
+    path,
+    Try(Path.of(installDir).toAbsolutePath.normalize()).toOption,
+    installDir
+  ).fold(identity, _ => Vector.empty)
+
+  def validateAndResolveSymlinkTarget(
+      value: String,
+      path: String,
+      normalizedInstallRoot: Option[Path],
+      installDir: String
+  ): Either[Vector[ValidationError], Path] = symlinkEnd(value, path, "symlink target") {
+    val root = normalizedInstallRoot.getOrElse(Path.of(installDir).toAbsolutePath.normalize())
+    SymlinkPaths.target(root, value)
+  }
 
   /** Call only for a link whose two ends each passed [[symlinkPath]] and [[symlinkTarget]]. */
   def distinctSymlinkEnds(
@@ -85,10 +110,16 @@ private[core] object ResolvedPathValidator:
         for
           link   <- SymlinkPaths.linkPath(root, symlink.path, symlink.privilege)
           target <- SymlinkPaths.target(root, symlink.target)
-        yield SymlinkPaths.distinctEnds(link, target)
-      ends match
-        case Right(Left(message))       => Vector(ValidationError(path, s"symlink path $message"))
-        case Right(Right(())) | Left(_) => Vector.empty
+        yield distinctSymlinkEnds(link, target, path)
+      ends.getOrElse(Vector.empty)
+
+  def distinctSymlinkEnds(
+      normalizedLink: Path,
+      normalizedTarget: Path,
+      path: String
+  ): Vector[ValidationError] = SymlinkPaths.distinctEnds(normalizedLink, normalizedTarget) match
+    case Left(message) => Vector(ValidationError(path, s"symlink path $message"))
+    case Right(())     => Vector.empty
 
   /** Reject a symlink whose resolved path would overwrite any declared executable regular file. */
   def symlinkExecutableCollision(
@@ -123,95 +154,30 @@ private[core] object ResolvedPathValidator:
     case Failure(_)    => Vector.empty
     case Success(root) => SymlinkPaths.linkPath(root, symlink.path, symlink.privilege) match
         case Left(_)         => Vector.empty
-        case Right(linkPath) => symlinkCollisionMessage(
+        case Right(linkPath) =>
+          val index = SymlinkPaths.collisionIndex(
             root,
-            linkPath.toAbsolutePath.normalize(),
             executablePaths,
             archiveFilePaths,
             createDirectories,
             archiveDirectoryPaths
-          ).map(ValidationError(path, _)).toVector
-
-  private[core] def symlinkCollisionMessage(
-      normalizedRoot: Path,
-      normalizedLink: Path,
-      executablePaths: Vector[String],
-      archiveFilePaths: Vector[String],
-      createDirectories: Vector[String],
-      archiveDirectoryPaths: Vector[String]
-  ): Option[String] =
-    if normalizedLink == normalizedRoot then Some("symlink path must not equal installDir")
-    else
-      fileCollisionMessage(normalizedRoot, normalizedLink, executablePaths, "declared executable")
-        .orElse(fileCollisionMessage(
-          normalizedRoot,
-          normalizedLink,
-          archiveFilePaths,
-          "declared archive file"
-        ))
-        .orElse(directoryCollisionMessage(
-          normalizedRoot,
-          normalizedLink,
-          createDirectories,
-          "declared directory"
-        ))
-        .orElse(directoryCollisionMessage(
-          normalizedRoot,
-          normalizedLink,
-          archiveDirectoryPaths,
-          "declared archive directory"
-        ))
-
-  private def fileCollisionMessage(
-      normalizedRoot: Path,
-      normalizedLink: Path,
-      relativePaths: Vector[String],
-      label: String
-  ): Option[String] = relativePaths.iterator
-    .flatMap: raw =>
-      SafePaths
-        .resolveInsideNormalized(normalizedRoot, raw)
-        .toOption
-        .map(path => raw -> path.toAbsolutePath.normalize())
-    .collectFirst:
-      case (raw, resolved) if resolved == normalizedLink =>
-        s"symlink path must not overwrite $label '$raw'"
-      case (raw, resolved) if resolved.startsWith(normalizedLink) =>
-        s"symlink path must not collide with ancestor of $label '$raw'"
-      case (raw, resolved) if normalizedLink.startsWith(resolved) =>
-        s"symlink path must not be nested under $label '$raw'"
-
-  private def directoryCollisionMessage(
-      normalizedRoot: Path,
-      normalizedLink: Path,
-      relativePaths: Vector[String],
-      label: String
-  ): Option[String] = relativePaths.iterator
-    .flatMap: raw =>
-      SafePaths
-        .resolveInsideNormalized(normalizedRoot, raw, allowCurrentDirectory = true)
-        .toOption
-        .map(_.toAbsolutePath.normalize())
-        .filter(_ != normalizedRoot)
-        .map(raw -> _)
-    .collectFirst:
-      case (raw, resolved) if resolved == normalizedLink =>
-        s"symlink path must not overwrite $label '$raw'"
-      case (raw, resolved) if resolved.startsWith(normalizedLink) =>
-        s"symlink path must not collide with ancestor of $label '$raw'"
+          )
+          index.installCollision(linkPath.toAbsolutePath.normalize())
+            .map(ValidationError(path, _))
+            .toVector
 
   // `resolved` is by-name so the `Try` also covers an installDir the platform cannot parse.
-  private def symlinkEnd(value: String, path: String, label: String)(
-      resolved: => Either[String, Path]
-  ): Vector[ValidationError] =
+  private def symlinkEnd[A](value: String, path: String, label: String)(
+      resolved: => Either[String, A]
+  ): Either[Vector[ValidationError], A] =
     val syntaxErrors = pathSyntax(value, path, label)
-    if syntaxErrors.nonEmpty then syntaxErrors
+    if syntaxErrors.nonEmpty then Left(syntaxErrors)
     else
       Try(resolved) match
         case Failure(error) =>
-          Vector(ValidationError(path, s"invalid $label: ${Diagnostics.describe(error)}"))
-        case Success(Left(message)) => Vector(ValidationError(path, s"$label $message"))
-        case Success(Right(_))      => Vector.empty
+          Left(Vector(ValidationError(path, s"invalid $label: ${Diagnostics.describe(error)}")))
+        case Success(Left(message)) => Left(Vector(ValidationError(path, s"$label $message")))
+        case Success(Right(result)) => Right(result)
 
   def pathSyntax(value: String, path: String, label: String): Vector[ValidationError] =
     PathSyntaxRules.validate(value) match
@@ -237,15 +203,15 @@ private[core] object ResolvedPathValidator:
       value: String,
       path: String,
       label: String,
-      allowCurrentDirectory: Boolean,
-      rejectReservedMetadata: Boolean
-  ): Vector[ValidationError] =
-    val syntaxErrors = pathSyntax(value, path, label)
-    if syntaxErrors.nonEmpty then syntaxErrors
-    else
-      RelativeInstallPath.fromString(value, allowCurrentDirectory) match
-        case Left(message) => Vector(ValidationError(path, s"$label $message"))
-        case Right(validated)
-            if rejectReservedMetadata && isReservedMetadataTarget(validated.path) =>
-          Vector(ValidationError(path, s"$label must not target reserved binstaller metadata"))
-        case Right(_) => Vector.empty
+      currentDir: CurrentDirPolicy,
+      metadataTarget: MetadataTargetPolicy
+  ): Vector[ValidationError] = RelativeInstallPath.fromString(
+    value,
+    allowCurrentDirectory = currentDir == CurrentDirPolicy.Allow
+  ) match
+    case Left(message) => Vector(ValidationError(path, s"$label $message"))
+    case Right(validated)
+        if metadataTarget == MetadataTargetPolicy.Reject &&
+          InstalledMetadata.isReservedMetadataTarget(validated.path) =>
+      Vector(ValidationError(path, s"$label must not target reserved binstaller metadata"))
+    case Right(_) => Vector.empty

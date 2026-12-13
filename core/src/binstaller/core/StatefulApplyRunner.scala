@@ -184,19 +184,16 @@ private[core] object StatefulApplyRunner:
   ): Boolean = state.tools
     .find(_.name == tool.name)
     .exists: saved =>
-      val metadataOk =
+      val metadataVerification =
         if requiresVerifiedMetadata(tool, lockedApply) then
-          InstalledToolProbe.metadataConsistent(tool, fileSystem)
-        else InstalledToolProbe.metadataConsistentIfPresent(tool, fileSystem)
+          InstalledToolProbe.MetadataVerification.Required
+        else InstalledToolProbe.MetadataVerification.IfPresent
       saved.status == ApplyStateToolStatus.Completed &&
       saved.installDir.contains(tool.installDir) &&
       // The manifest fingerprint does not move when a version resolver starts returning a new
       // release, but the resolved URL does. A row without a recorded download keeps skipping.
       saved.download.forall(_.initialUrl == tool.download.url) &&
-      InstalledToolProbe.executablesPresent(tool, fileSystem) &&
-      InstalledToolProbe.createDirectoriesPresent(tool, fileSystem) &&
-      InstalledToolProbe.symlinksMatch(tool, fileSystem) &&
-      metadataOk
+      InstalledToolProbe.isStatefulInstallPresent(tool, fileSystem, metadataVerification)
 
   private def requiresVerifiedMetadata(
       tool: ResolvedTool,

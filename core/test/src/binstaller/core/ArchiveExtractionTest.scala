@@ -1014,6 +1014,51 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       assert(interrupted.get())
       assert(!hasStagedInstall(tempRoot.resolve("apps"), "alpha"))
 
+    test("TarStreamReader rejects corrupt tar octal size headers with domain diagnostic"):
+      def tarWithRawSize(sizeField: String): Array[Byte] =
+        val header    = Array.ofDim[Byte](512)
+        val nameBytes = "bin/alpha".getBytes(StandardCharsets.US_ASCII)
+        System.arraycopy(nameBytes, 0, header, 0, nameBytes.length)
+        val sizeBytes = sizeField.getBytes(StandardCharsets.US_ASCII)
+        System.arraycopy(sizeBytes, 0, header, 124, math.min(sizeBytes.length, 12))
+        header(156) = '0'.toByte
+        header ++ Array.ofDim[Byte](1024)
+
+      val budget = ExtractedByteBudget(ArchiveExtractionLimits(1024L, 4096L, 64, 10_000L))
+      for badSize <- Vector(
+          "00000000008\u0000",
+          "+0000000010\u0000",
+          "\t0000000010\u0000",
+          "001 002\u0000",
+          "0000000000a\u0000"
+        )
+      do
+        val failure = scala.util.Try(
+          TarStreamReader.readEntries(
+            java.io.ByteArrayInputStream(tarWithRawSize(badSize)),
+            budget,
+            () => ()
+          )((_, _) => ())
+        ).failed.getOrElse(abort(s"expected failure for corrupt tar size '$badSize'"))
+        assert(failure.isInstanceOf[IllegalArgumentException])
+        assert(!failure.isInstanceOf[NumberFormatException])
+        assert(failure.getMessage.contains("invalid tar entry size"))
+
+      // Valid octal headers with leading/trailing spaces or all-spaces/all-NUL parse cleanly.
+      for (goodSize, expected) <- Vector(
+          "            "                                                             -> 0L,
+          "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000" -> 0L,
+          "  0000000 \u0000"                                                         -> 0L
+        )
+      do
+        val seen = scala.collection.mutable.ArrayBuffer.empty[Long]
+        TarStreamReader.readEntries(
+          java.io.ByteArrayInputStream(tarWithRawSize(goodSize)),
+          budget,
+          () => ()
+        )((entry, _) => { val _ = seen += entry.size })
+        assert(seen.toVector == Vector(expected))
+
   /**
    * Install one tar.gz whose single member is named `evilName`, asserting the extraction failure
    * message and that a pre-existing install is untouched. Mirrors the zip-slip test above across

@@ -1279,9 +1279,9 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(run1.downloaded.size() == 2)
       assert(Files.readString(appsDir.resolve("alpha/bin/alpha")) == "alpha-locked-v1")
       assert(Files.readString(appsDir.resolve("gamma/bin/gamma")) == "gamma-dynamic-locked-v1")
-      val alphaMeta = InstalledMetadata.read(appsDir.resolve("alpha"))
+      val alphaMeta = NioInstalledMetadataStore.read(appsDir.resolve("alpha"))
         .getOrElse(abort("expected alpha metadata"))
-      val gammaMeta = InstalledMetadata.read(appsDir.resolve("gamma"))
+      val gammaMeta = NioInstalledMetadataStore.read(appsDir.resolve("gamma"))
         .getOrElse(abort("expected gamma metadata"))
       assert(alphaMeta.version == "1.0.0")
       assert(alphaMeta.artifactSha256 == digest(alphaSha))
@@ -1309,7 +1309,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(run3.downloaded.size() == 1)
       assert(run3.downloaded.peek() == gammaUrl)
       assert(
-        InstalledMetadata.read(appsDir.resolve("gamma")).map(_.artifactSha256).contains(
+        NioInstalledMetadataStore.read(appsDir.resolve("gamma")).map(_.artifactSha256).contains(
           digest(gammaSha)
         )
       )
@@ -1514,3 +1514,199 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       assert(discReapply.skippedTools == 0)
       assert(discDownloads.get() == 2)
       assert(Files.readString(discDir.resolve("bin/disc")) == "alpha-v1")
+
+    test(
+      "redirect provenance is included in http-text, checksum discovery, lock build, and locked apply errors"
+    ):
+      val tempRoot = tempDirectory("core-redirect-provenance-errors")
+      val appsDir  = tempRoot.resolve("apps")
+      val lockPath = tempRoot.resolve("binstaller.lock.json")
+      val alphaUrl = "https://example.invalid/downloads/alpha.bin"
+      val cdnUrl   = "https://cdn.example.invalid/objects/alpha.bin?sig=secret-query"
+      val verUrl   = "https://example.invalid/version.txt"
+      val verCdn   = "https://cdn.example.invalid/version.txt?token=xyz"
+      val sumUrl   = "https://example.invalid/SHA256SUMS"
+      val sumCdn   = "https://cdn.example.invalid/SHA256SUMS?token=xyz"
+      val verProv  = UrlProvenance(verUrl, verCdn, Vector(UrlRedirectHop(verUrl, verCdn, 302)))
+      val sumProv  = UrlProvenance(sumUrl, sumCdn, Vector(UrlRedirectHop(sumUrl, sumCdn, 302)))
+      val dlProv   = UrlProvenance(alphaUrl, cdnUrl, Vector(UrlRedirectHop(alphaUrl, cdnUrl, 302)))
+      val alphaSha = sha256("alpha-v1".getBytes(StandardCharsets.UTF_8))
+      val noopDownload = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          Left(BinaryDownloadError(url, "unused"))
+
+      // 1) Redirected http-text version resolver failure includes sanitized redirect chain.
+      val versionFailYaml = s"""apiVersion: binstaller.io/v1alpha1
+                               |kind: BinaryDistributionProfile
+                               |metadata:
+                               |  name: ver-redirect-err
+                               |spec:
+                               |  policy:
+                               |    appsDir: "$appsDir"
+                               |  vars: {}
+                               |  versions:
+                               |    alpha:
+                               |      resolver:
+                               |        type: http-text
+                               |        url: $verUrl
+                               |  plan:
+                               |    - name: alpha
+                               |      kind: binary-tool
+                               |      spec:
+                               |        versionRef: alpha
+                               |        installDir: "$appsDir/alpha"
+                               |        download:
+                               |          url: $alphaUrl
+                               |          filename: alpha.bin
+                               |          checksum:
+                               |            algorithm: sha256
+                               |            value: $alphaSha
+                               |        executables:
+                               |          - path: bin/alpha
+                               |""".stripMargin
+      val verFailService = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Left(HttpTextError(url, "HTTP 404", Some(verProv)))
+        ,
+        DirectBinaryInstaller(noopDownload, InstallFileSystem.nio),
+        profileSource = ProfileSource.yamlText(versionFailYaml)
+      )
+      val verPlan = verFailService.plan(PlanRequest(ProfileInput.Yaml(versionFailYaml)))
+      val verErr  = verPlan.left.getOrElse(abort("expected version resolution failure"))
+      assert(verErr.toString.contains("HTTP 404"))
+      assert(verErr.toString.contains("final url: https://cdn.example.invalid/version.txt"))
+      assert(!verErr.toString.contains("token=xyz"))
+
+      // 2) Redirected checksum discovery failure includes sanitized redirect chain.
+      val sumFailYaml = s"""apiVersion: binstaller.io/v1alpha1
+                           |kind: BinaryDistributionProfile
+                           |metadata:
+                           |  name: sum-redirect-err
+                           |spec:
+                           |  policy:
+                           |    appsDir: "$appsDir"
+                           |  vars: {}
+                           |  versions:
+                           |    alpha: "1.0.0"
+                           |  plan:
+                           |    - name: alpha
+                           |      kind: binary-tool
+                           |      spec:
+                           |        versionRef: alpha
+                           |        installDir: "$appsDir/alpha"
+                           |        download:
+                           |          url: $alphaUrl
+                           |          filename: alpha.bin
+                           |          checksum:
+                           |            algorithm: sha256
+                           |            discover:
+                           |              type: sha256sum
+                           |              url: $sumUrl
+                           |        executables:
+                           |          - path: bin/alpha
+                           |""".stripMargin
+      val sumFailService = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Left(HttpTextError(url, "HTTP 403", Some(sumProv)))
+        ,
+        DirectBinaryInstaller(noopDownload, InstallFileSystem.nio),
+        profileSource = ProfileSource.yamlText(sumFailYaml)
+      )
+      val sumPlan = sumFailService.plan(PlanRequest(ProfileInput.Yaml(sumFailYaml)))
+      val sumErr  = sumPlan.left.getOrElse(abort("expected checksum discovery failure"))
+      assert(sumErr.toString.contains("HTTP 403"))
+      assert(sumErr.toString.contains("final url: https://cdn.example.invalid/SHA256SUMS"))
+      assert(!sumErr.toString.contains("token=xyz"))
+
+      // 3) Redirected BinaryMetadataError includes sanitized redirect chain in both lock and --locked.
+      val lockYaml = s"""apiVersion: binstaller.io/v1alpha1
+                        |kind: BinaryDistributionProfile
+                        |metadata:
+                        |  name: meta-redirect-err
+                        |spec:
+                        |  policy:
+                        |    appsDir: "$appsDir"
+                        |  vars: {}
+                        |  versions:
+                        |    alpha: "1.0.0"
+                        |  plan:
+                        |    - name: alpha
+                        |      kind: binary-tool
+                        |      spec:
+                        |        versionRef: alpha
+                        |        installDir: "$appsDir/alpha"
+                        |        download:
+                        |          url: $alphaUrl
+                        |          filename: alpha.bin
+                        |          checksum:
+                        |            algorithm: sha256
+                        |            value: $alphaSha
+                        |        executables:
+                        |          - path: bin/alpha
+                        |""".stripMargin
+      val configPath = tempRoot.resolve("meta-redirect.yaml")
+      Files.writeString(configPath, lockYaml)
+
+      val failingMetaClient = new BinaryMetadataClient:
+        def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
+          Left(BinaryMetadataError(url, "HTTP 503", Some(dlProv)))
+
+      val lockFailService = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Left(HttpTextError(url, "unused"))
+        ,
+        DirectBinaryInstaller(noopDownload, InstallFileSystem.nio),
+        ApplyStateStore.nio(tempRoot),
+        failingMetaClient,
+        LockFileStore.nio
+      )
+      val lockFailRes =
+        lockFailService.lock(applyOptions(configPath), LockOptions(lockPath.toString))
+      assert(lockFailRes.status == InstallerRunStatus.Failed)
+      assert(lockFailRes.lines.exists(line =>
+        line.contains("HTTP 503") &&
+          line.contains("final url: https://cdn.example.invalid/objects/alpha.bin") &&
+          !line.contains("sig=secret-query")
+      ))
+
+      // Write a valid lock file first, then verify `--locked` failure surfaces redirect provenance.
+      val okMetaClient = new BinaryMetadataClient:
+        def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] = Right(
+          BinaryMetadata(
+            Some(8L),
+            UrlProvenance.direct(url),
+            Some(digest(alphaSha))
+          )
+        )
+      val lockOkService = BinaryInstallerService.resolving(
+        new HttpTextClient:
+          def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+            Left(HttpTextError(url, "unused"))
+        ,
+        DirectBinaryInstaller(noopDownload, InstallFileSystem.nio),
+        ApplyStateStore.nio(tempRoot),
+        okMetaClient,
+        LockFileStore.nio
+      )
+      assert(
+        lockOkService.lock(applyOptions(configPath), LockOptions(lockPath.toString)).status ==
+          InstallerRunStatus.Succeeded
+      )
+      val lockedFailRes = lockFailService.plan(
+        applyOptions(configPath).copy(
+          lockPath = lockPath.toString,
+          lockedApply = LockedApplyMode.Enabled
+        )
+      )
+      assert(lockedFailRes.status == InstallerRunStatus.Failed)
+      assert(lockedFailRes.lines.exists(line =>
+        line.contains("HTTP 503") &&
+          line.contains("final url: https://cdn.example.invalid/objects/alpha.bin") &&
+          !line.contains("sig=secret-query")
+      ))
