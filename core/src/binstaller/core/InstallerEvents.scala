@@ -3,6 +3,7 @@ package binstaller.core
 import binstaller.config.Diagnostics
 import binstaller.config.ToolName
 
+import java.io.PrintStream
 import java.time.Duration
 import java.util.Objects
 import ox.Ox
@@ -144,7 +145,8 @@ object InstallerEventObserver:
 private[core] final case class InstallerEventContext(
     observer: InstallerEventObserver,
     startedAtNanos: Long,
-    nanoTime: () => Long
+    nanoTime: () => Long,
+    onObserverFailure: Throwable => Unit = InstallerEventContext.observerFailed
 ):
   def elapsedTime: Duration = Duration.ofNanos(nanoTime() - startedAtNanos)
 
@@ -152,22 +154,22 @@ private[core] final case class InstallerEventContext(
     if observer ne InstallerEventObserver.none then
       val builtEvent = event(elapsedTime)
       try observer.onEvent(builtEvent)
-      catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+      catch case NonFatal(error) => onObserverFailure(error)
 
   def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
     if observer ne InstallerEventObserver.none then
       try observer.onDownloadFailed(toolName, url, reason)
-      catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+      catch case NonFatal(error) => onObserverFailure(error)
 
   def emitDownloadCancelled(toolName: ToolName): Unit =
     if observer ne InstallerEventObserver.none then
       try observer.onDownloadCancelled(toolName)
-      catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+      catch case NonFatal(error) => onObserverFailure(error)
 
   def serialized(using Ox, BufferCapacity): InstallerEventContext =
     if observer eq InstallerEventObserver.none then this
     else
-      val sink = Actor.create(SerializedInstallerEventSink(observer))
+      val sink = Actor.create(SerializedInstallerEventSink(observer, onObserverFailure))
       copy(observer = new InstallerEventObserver:
         override def onEvent(event: InstallerEvent): Unit = askActor(sink.ask(_.emit(event)))
 
@@ -204,26 +206,31 @@ private[core] object InstallerEventContext:
 
   // Reporting must never fail the operation it reports on: a throwing observer loses its event
   // and one diagnostic line, not the install.
-  private[core] def observerFailed(error: Throwable): Unit =
-    val _ = Try(System.err.println(
+  private[core] def observerFailed(error: Throwable): Unit = observerFailed(error, System.err)
+
+  private[core] def observerFailed(error: Throwable, out: PrintStream): Unit =
+    val _ = Try(out.println(
       RenderSafety.terminalLine(
         s"binstaller: event observer failed: ${Diagnostics.describe(error)}"
       )
     ))
 
-private[core] final class SerializedInstallerEventSink(observer: InstallerEventObserver):
+private[core] final class SerializedInstallerEventSink(
+    observer: InstallerEventObserver,
+    onObserverFailure: Throwable => Unit = InstallerEventContext.observerFailed
+):
 
   def emit(event: InstallerEvent): Unit =
     try observer.onEvent(event)
-    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+    catch case NonFatal(error) => onObserverFailure(error)
 
   def emitDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
     try observer.onDownloadFailed(toolName, url, reason)
-    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+    catch case NonFatal(error) => onObserverFailure(error)
 
   def emitDownloadCancelled(toolName: ToolName): Unit =
     try observer.onDownloadCancelled(toolName)
-    catch case NonFatal(error) => InstallerEventContext.observerFailed(error)
+    catch case NonFatal(error) => onObserverFailure(error)
 
 /** Terminal result emitted for state persistence and renderer summaries. */
 enum TerminalToolResult:

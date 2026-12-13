@@ -50,6 +50,14 @@ trait BinstallerModule extends ScalaModule:
     )
   }
 
+  /**
+   * Test suites that mutate JVM-global state (such as `Locale.setDefault`) and must run in their
+   * own forked JVM so they cannot race with concurrently executing suites.
+   */
+  def isolatedTestClasses: T[Seq[String]] = Task {
+    Seq.empty[String]
+  }
+
   object test extends ScalaTests:
     def mvnDeps: T[Seq[mill.javalib.Dep]] = Task {
       Seq(Deps.utest)
@@ -63,15 +71,29 @@ trait BinstallerModule extends ScalaModule:
       super.forkArgs() ++ Seq(s"-Dbinstaller.repoRoot=${mill.api.BuildCtx.workspaceRoot}")
     }
 
+    def testForkGrouping: T[Seq[Seq[String]]] = Task {
+      val isolatedSet        = isolatedTestClasses().toSet
+      val (isolated, shared) = discoveredTestClasses().partition(isolatedSet.contains)
+      isolated.map(Seq(_)) ++ Option.when(shared.nonEmpty)(shared)
+    }
+
 object config extends BinstallerModule:
   def mvnDeps: T[Seq[mill.javalib.Dep]] = Task {
     Seq(Deps.snakeYamlEngine)
+  }
+
+  override def isolatedTestClasses: T[Seq[String]] = Task {
+    Seq("binstaller.config.ConfigModuleTest")
   }
 
 object core extends BinstallerModule:
   def moduleDeps: Seq[JavaModule] = Seq(config)
   def mvnDeps: T[Seq[mill.javalib.Dep]] = Task {
     Seq(Deps.oxCore, Deps.upickle, Deps.xz)
+  }
+
+  override def isolatedTestClasses: T[Seq[String]] = Task {
+    Seq("binstaller.core.NetworkGuardTest")
   }
 
 object cli extends BinstallerModule:

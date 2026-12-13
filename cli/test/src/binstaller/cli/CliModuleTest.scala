@@ -40,12 +40,14 @@ import binstaller.core.VersionTransitionOutcome
 import binstaller.core.LockFileStore
 import binstaller.core.LockedApplyMode
 import binstaller.core.LockOptions
+import binstaller.core.RenderedTerminalLine
 import binstaller.core.ResetState
 import binstaller.core.ResolutionOptions
 import binstaller.core.ToolSelection
 import binstaller.core.ApplyStateStore
 import binstaller.core.UrlProvenance
 import binstaller.core.UrlRedirectHop
+import binstaller.core.VerboseOutput
 import picocli.CommandLine
 import utest.*
 
@@ -296,6 +298,41 @@ object CliModuleTest extends TestSuite:
 
         assert(result.exitCode == 0)
         assert(commandCase.recordedOptions(service).contains(commandCase.expectedOptions))
+
+    test("--verbose is forwarded across plan, apply, versions, and lock commands"):
+      val subcommands = Vector(
+        ("plan", (s: RecordingInstallerService) => s.planOptions),
+        ("apply", (s: RecordingInstallerService) => s.applyOptions),
+        ("versions", (s: RecordingInstallerService) => s.versionsOptions),
+        ("lock", (s: RecordingInstallerService) => s.lockInstallerOptions)
+      )
+      subcommands.foreach:
+        case (cmd, recorded) =>
+          Vector(Vector("--verbose", cmd), Vector(cmd, "--verbose")).foreach: args =>
+            val service = RecordingInstallerService()
+            val result  = runCli(args, service)
+            assert(result.exitCode == 0)
+            assert(recorded(service).exists(_.verboseOutput == VerboseOutput.Enabled))
+
+      // End-to-end apply --verbose renders verbose download diagnostics alongside result lines.
+      val tempRoot = tempDirectory("cli-apply-verbose")
+      val appsDir  = tempRoot.resolve("apps")
+      val config   = writeConfig(tempRoot, progressYaml(appsDir))
+      val service  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
+          ProgressBinaryDownloadClient("alpha-binary".getBytes(StandardCharsets.UTF_8)),
+          InstallFileSystem.nio
+        )
+      )
+      val applyRes = runCli(
+        Vector("apply", "--verbose", "--config", config.toString),
+        service,
+        CliOutputStyle.Plain
+      )
+      assert(applyRes.exitCode == 0)
+      assert(applyRes.out.contains("verbose alpha: download https://example.invalid/alpha"))
+      assert(applyRes.out.contains(s"installed alpha to ${appsDir.resolve("alpha")}"))
 
     test("a selection flag holding only separators is a usage error, not an empty filter"):
       Vector("--only", "--skip").foreach: flag =>
@@ -1116,6 +1153,49 @@ object CliModuleTest extends TestSuite:
       val greenPrefix = fansi.Color.Green("x").toString.takeWhile(_ != 'x')
       assert(result.out.contains(s"${greenPrefix}installed alpha"))
 
+    test(
+      "CliApplyOutput.colorLines colours completed green, failed red, leaves unmatched and Plain untouched"
+    ):
+      val lines = Vector(
+        "verbose alpha: download https://example.invalid/alpha",
+        "installed alpha to /apps/alpha",
+        "failed beta: download error",
+        "skipped gamma: already installed"
+      )
+      val terminal = Vector(
+        RenderedTerminalLine("installed alpha to /apps/alpha", ToolResultStatus.Completed),
+        RenderedTerminalLine("failed beta: download error", ToolResultStatus.Failed)
+      )
+
+      val ansiColored = CliApplyOutput.colorLines(lines, terminal, CliOutputStyle.Ansi)
+      val greenPrefix = fansi.Color.Green("x").toString.takeWhile(_ != 'x')
+      val redPrefix   = fansi.Color.Red("x").toString.takeWhile(_ != 'x')
+      assert(ansiColored(0) == lines(0))
+      assert(!ansiColored(0).contains("\u001b["))
+      assert(ansiColored(1).startsWith(s"${greenPrefix}installed alpha to /apps/alpha"))
+      assert(ansiColored(2).startsWith(s"${redPrefix}failed beta: download error"))
+      assert(ansiColored(3) == lines(3))
+      assert(!ansiColored(3).contains("\u001b["))
+
+      val plainColored = CliApplyOutput.colorLines(lines, terminal, CliOutputStyle.Plain)
+      assert(plainColored == lines)
+      assert(plainColored.forall(!_.contains("\u001b[")))
+
+      // End-to-end failed apply colours the failed line red in ANSI mode.
+      val tempRoot = tempDirectory("cli-result-colour-failed")
+      val appsDir  = tempRoot.resolve("apps")
+      val config   = writeConfig(tempRoot, progressYaml(appsDir))
+      val failing  = testResolvingService(
+        httpTextClient = FakeHttpTextClient("v1.34.0"),
+        installer = DirectBinaryInstaller(
+          (url, _) => Left(BinaryDownloadError(url, "connection reset")),
+          InstallFileSystem.nio
+        )
+      )
+      val failResult = runCli(Vector("apply", "--config", config.toString), failing)
+      assert(failResult.exitCode != 0)
+      assert(failResult.out.contains(s"${redPrefix}failed alpha:"))
+
     test("apply renders overlapping downloads as separate progress lines"):
       val tempRoot = tempDirectory("cli-parallel-progress")
       val appsDir  = tempRoot.resolve("apps")
@@ -1748,6 +1828,107 @@ object CliModuleTest extends TestSuite:
       ansiRenderer.finish()
 
     test(
+      "CliApplyEventRenderer.onDownloadCancelled retires single-line, concurrent, plain, and inactive tools"
+    ):
+      val alpha   = ToolName.trusted("alpha")
+      val beta    = ToolName.trusted("beta")
+      val unknown = ToolName.trusted("unknown")
+
+      // 1) Single-line ANSI mode clears the active line silently and leaves finish() idle.
+      val singleBuf      = StringWriter()
+      val singleRenderer = CliApplyEventRenderer(PrintWriter(singleBuf, true), CliOutputStyle.Ansi)
+      singleRenderer.onDownloadCancelled(unknown)
+      assert(singleBuf.toString.isEmpty)
+
+      singleRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      assert(stripAnsi(singleBuf.toString).contains("⬇ downloading alpha"))
+
+      val beforeSingleCancel = singleBuf.toString.length
+      singleRenderer.onDownloadCancelled(alpha)
+      val singleCancelDelta = singleBuf.toString.substring(beforeSingleCancel)
+      assert(singleCancelDelta == "\r\u001b[K")
+      assert(!stripAnsi(singleBuf.toString).contains("❌ failed alpha"))
+      assert(!stripAnsi(singleBuf.toString).contains("✅ completed alpha"))
+
+      // Repeated cancellation and finish() emit nothing once retired.
+      val afterSingleCancel = singleBuf.toString.length
+      singleRenderer.onDownloadCancelled(alpha)
+      singleRenderer.finish()
+      assert(singleBuf.toString.length == afterSingleCancel)
+
+      // 2) Concurrent-block ANSI mode shrinks on partial cancel and drains to idle on final cancel.
+      val concBuf      = StringWriter()
+      val concRenderer = CliApplyEventRenderer(PrintWriter(concBuf, true), CliOutputStyle.Ansi)
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      concRenderer.onEvent(InstallerEvent.DownloadProgress(
+        beta,
+        "https://example.invalid/beta",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      assert(stripAnsi(concBuf.toString).contains("⬇ downloading alpha"))
+      assert(stripAnsi(concBuf.toString).contains("⬇ downloading beta"))
+
+      val beforeBetaCancel = concBuf.toString.length
+      concRenderer.onDownloadCancelled(beta)
+      val betaCancelDelta = concBuf.toString.substring(beforeBetaCancel)
+      assert(betaCancelDelta.contains("\u001b[2A"))
+      assert(stripAnsi(betaCancelDelta).contains("⬇ downloading alpha"))
+      assert(!stripAnsi(betaCancelDelta).contains("beta"))
+      assert(!stripAnsi(concBuf.toString).contains("❌ failed beta"))
+      assert(!stripAnsi(concBuf.toString).contains("✅ completed beta"))
+
+      val beforeAlphaCancel = concBuf.toString.length
+      concRenderer.onDownloadCancelled(alpha)
+      val alphaCancelDelta = concBuf.toString.substring(beforeAlphaCancel)
+      assert(alphaCancelDelta.contains("\u001b[1A"))
+      assert(!stripAnsi(concBuf.toString).contains("❌ failed alpha"))
+      assert(!stripAnsi(concBuf.toString).contains("✅ completed alpha"))
+
+      val afterAllCancelled = concBuf.toString.length
+      concRenderer.onDownloadCancelled(alpha)
+      concRenderer.onDownloadCancelled(unknown)
+      concRenderer.finish()
+      assert(concBuf.toString.length == afterAllCancelled)
+
+      // 3) Plain mode silently retires active and inactive tools without printing.
+      val plainBuf      = StringWriter()
+      val plainRenderer = CliApplyEventRenderer(PrintWriter(plainBuf, true), CliOutputStyle.Plain)
+      plainRenderer.onDownloadCancelled(unknown)
+      plainRenderer.onEvent(InstallerEvent.DownloadProgress(
+        alpha,
+        "https://example.invalid/alpha",
+        0L,
+        Some(100L),
+        DownloadProgressStatus.Started,
+        Duration.ZERO,
+        Some("1.0.0")
+      ))
+      plainRenderer.onDownloadCancelled(alpha)
+      plainRenderer.onDownloadCancelled(alpha)
+      plainRenderer.finish()
+      assert(plainBuf.toString.isEmpty)
+
+    test(
       "ProgressRowFormatter uses unified rounded percentage thresholds for bar and percent color"
     ):
       val formatter = ProgressRowFormatter(CliOutputStyle.Ansi)
@@ -2370,11 +2551,11 @@ object CliModuleTest extends TestSuite:
       Files.createDirectories(s0Link.getParent)
 
       val s2Started     = java.util.concurrent.CountDownLatch(1)
-      val allowS1Fail   = java.util.concurrent.CountDownLatch(1)
       val s2Interrupted = java.util.concurrent.atomic.AtomicBoolean(false)
       val progressBuf   = StringWriter()
       val renderer      = CliApplyEventRenderer(PrintWriter(progressBuf, true), CliOutputStyle.Ansi)
-      val promptSawActive = java.util.concurrent.atomic.AtomicReference[Option[String]](None)
+      val promptSnapshot =
+        java.util.concurrent.atomic.AtomicReference[Option[(String, String)]](None)
 
       val downloadClient = new BinaryDownloadClient:
         def downloadArtifactWithProvenance(
@@ -2406,13 +2587,11 @@ object CliModuleTest extends TestSuite:
             ))
           else if url.endsWith("/s1") then
             progressObserver.onProgress(BinaryDownloadProgress.Started(url, Some(100L)))
-            val _ = s2Started.await(5, java.util.concurrent.TimeUnit.SECONDS)
-            val _ = allowS1Fail.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            requireRendezvous(s2Started, "s2 download to start")
             Left(BinaryDownloadError(url, "s1 failed"))
           else
             progressObserver.onProgress(BinaryDownloadProgress.Started(url, Some(1000L)))
             s2Started.countDown()
-            allowS1Fail.countDown()
             try
               Thread.sleep(30_000L)
               Left(BinaryDownloadError(url, "s2 unexpected completion"))
@@ -2431,12 +2610,12 @@ object CliModuleTest extends TestSuite:
         def requestSudoPassword(
             request: SudoCredentialRequest
         ): Either[SudoCredentialError, SudoPassword] =
-          // Snapshot ANSI buffer right when sudo prompt starts, then call finish() on a spy
-          // check: if renderer still had an active concurrent row, finish() would emit cursor-up.
-          val beforeFinish = progressBuf.toString.length
+          // Snapshot ANSI buffer right when sudo prompt starts, then call finish(): if renderer
+          // still had an active concurrent row, finish() would emit cursor-up / erase sequences.
+          val beforePrompt = progressBuf.toString
           renderer.finish()
-          val emittedByFinish = progressBuf.toString.substring(beforeFinish)
-          promptSawActive.set(Some(emittedByFinish))
+          val emittedByFinish = progressBuf.toString.substring(beforePrompt.length)
+          promptSnapshot.set(Some(beforePrompt -> emittedByFinish))
           Left(SudoCredentialError.Canceled)
 
       val yaml = s"""apiVersion: binstaller.io/v1alpha1
@@ -2500,15 +2679,13 @@ object CliModuleTest extends TestSuite:
         commandExecutor,
         sudoCredentials
       )
-      val service = BinaryInstallerService.resolving(
-        new HttpTextClient:
+      val service = testResolvingService(
+        httpTextClient = new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Left(HttpTextError(url, "unused"))
         ,
-        installer,
-        ApplyStateStore.nio(tempRoot),
-        noNetworkMetadataClient,
-        LockFileStore.nio
+        installer = installer,
+        stateStore = ApplyStateStore.nio(tempRoot)
       )
       val result = service.applyWithEvents(
         InstallerOptions(
@@ -2522,9 +2699,18 @@ object CliModuleTest extends TestSuite:
       )
       assert(result.status == InstallerRunStatus.Failed)
       assert(s2Interrupted.get())
+      val snapshot = promptSnapshot
+        .get()
+        .getOrElse(throw java.lang.AssertionError("expected sudo prompt to run"))
+      val plainBeforePrompt = stripAnsi(snapshot._1)
+      assert(plainBeforePrompt.contains("⬇ downloading s2"))
+      assert(!plainBeforePrompt.contains("❌ failed s2"))
+      assert(!plainBeforePrompt.contains("✅ completed s2"))
+      assert(plainBeforePrompt.contains("❌ failed s1"))
+      assert(plainBeforePrompt.contains("✅ completed s0"))
       // Before sudo prompt ran, s2's progress row was already retired and ProgressBlockDisplay
       // was completely idle (finish() emitted zero ANSI cursor-up / erase sequences).
-      assert(promptSawActive.get().contains(""))
+      assert(snapshot._2.isEmpty)
 
   private def runCli(
       args: Vector[String],
@@ -2682,8 +2868,11 @@ object CliModuleTest extends TestSuite:
 
   private val configExamplePath: Path = findRepoFile("config.example.yaml")
 
-  private val exampleResolutionOptions: ResolutionOptions =
-    ResolutionOptions.fromEnvironment().copy(hostPlatform = HostPlatform("linux", "amd64"))
+  private val exampleResolutionOptions: ResolutionOptions = ResolutionOptions(
+    Map("HOME" -> "/home/test"),
+    binstaller.core.SensitiveValueRedactions.empty,
+    HostPlatform("linux", "amd64")
+  )
 
   private val noNetworkMetadataClient: BinaryMetadataClient = url =>
     Left(BinaryMetadataError(url, s"unexpected metadata request in CLI test: $url"))
@@ -2700,7 +2889,7 @@ object CliModuleTest extends TestSuite:
       stateStore: ApplyStateStore = ApplyStateStore.cwd,
       metadataClient: BinaryMetadataClient = noNetworkMetadataClient,
       lockFileStore: LockFileStore = LockFileStore.nio,
-      resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment()
+      resolutionOptions: ResolutionOptions = exampleResolutionOptions
   ): BinaryInstallerService = BinaryInstallerService.resolving(
     httpTextClient,
     installer,

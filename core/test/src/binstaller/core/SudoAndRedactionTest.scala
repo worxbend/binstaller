@@ -922,32 +922,45 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
     test(
       "ProcessCommandExecutor caps post-exit pipe drain when a reparented grandchild retains stdio"
     ):
-      val tempRoot = tempDirectory("core-reparented-grandchild-drain")
-      val pidFile  = tempRoot.resolve("grandchild.pid")
-      // Spawn a detached grandchild (new session/double-fork) that inherits stdout/stderr and
-      // sleeps 30s while the immediate shell exits immediately with status 0.
-      val script = s"""(sleep 30 & echo $$! > '${pidFile.toAbsolutePath}') </dev/null &
-                      |sleep 0.05
+      val tempRoot   = tempDirectory("core-reparented-grandchild-drain")
+      val pidFile    = tempRoot.resolve("grandchild.pid")
+      val tmpPidFile = tempRoot.resolve("grandchild.pid.tmp")
+      // Spawn a subshell that forks `sleep 30` inheriting stdout/stderr, atomically writes the
+      // grandchild PID, and exits before the parent shell prints and exits. Waiting for the
+      // intermediate subshell guarantees `sleep 30` is spawned, reparented, and recorded without
+      // any timing-sensitive sleep.
+      val script = s"""(
+                      |  sleep 30 </dev/null &
+                      |  child=$$!
+                      |  printf '%s\\n' "$$child" > '${tmpPidFile.toAbsolutePath}' &&
+                      |    mv '${tmpPidFile.toAbsolutePath}' '${pidFile.toAbsolutePath}'
+                      |) &
+                      |subshell=$$!
+                      |wait "$$subshell"
                       |echo parent-done
                       |""".stripMargin
       val executor = CommandExecutor.processWithTimeout(java.time.Duration.ofSeconds(60))
-      val start    = System.nanoTime()
-      val result   = executor.run(CommandSpec(
-        Vector("/bin/sh", "-c", script),
-        tempRoot,
-        CommandEnvironment.baseline
-      ))
-      val elapsedSeconds = (System.nanoTime() - start) / 1_000_000_000.0
       try
+        val start  = System.nanoTime()
+        val result = executor.run(CommandSpec(
+          Vector("/bin/sh", "-c", script),
+          tempRoot,
+          CommandEnvironment.baseline
+        ))
+        val elapsedSeconds = (System.nanoTime() - start) / 1_000_000_000.0
         assert(result.isRight)
         // Must finish within the short post-exit grace window (~2s), far below the 60s timeout.
         assert(elapsedSeconds < 10.0)
+        assert(Files.exists(pidFile))
+        val pid = scala.util.Try(Files.readString(pidFile).trim.toLong).toOption
+        assert(pid.exists(_ > 0L))
       finally
         // Clean up the background sleep grandchild so the test leaves no orphan process.
-        if Files.exists(pidFile) then
-          scala.util.Try(Files.readString(pidFile).trim.toLong).toOption.foreach: pid =>
-            ProcessHandle.of(pid).ifPresent: handle =>
-              val _ = handle.destroyForcibly()
+        Vector(pidFile, tmpPidFile).foreach: candidate =>
+          if Files.exists(candidate) then
+            scala.util.Try(Files.readString(candidate).trim.toLong).toOption.foreach: pid =>
+              ProcessHandle.of(pid).ifPresent: handle =>
+                val _ = handle.destroyForcibly()
 
     test(
       "ProcessCommandExecutor refuses spawning when already interrupted and collapses drain deadline on abnormal exit"
@@ -983,3 +996,112 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       val elapsedMillis = java.time.Duration.ofNanos(System.nanoTime() - start).toMillis
       assert(res.isLeft)
       assert(elapsedMillis < 1500L)
+
+    test(
+      "SudoCredentialError.Unavailable renders redacted/scrubbed diagnostics and respects continueOnError"
+    ):
+      val tempRoot  = tempDirectory("core-sudo-unavailable")
+      val appsDir   = tempRoot.resolve("apps")
+      val alphaDir  = appsDir.resolve("alpha")
+      val betaDir   = appsDir.resolve("beta")
+      val alphaLink = tempRoot.resolve("links/alpha")
+      Files.createDirectories(alphaLink.getParent)
+      val secret     = "sudo-unavailable-secret-42"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val rawReason  = s"no controlling /dev/tty \u001b[31m\u202e token=$secret"
+
+      val alphaTool = directTool(
+        alphaDir,
+        symlinks = Vector(ResolvedSymlink(alphaLink.toString, "bin/alpha", SymlinkPrivilege.Sudo))
+      ).copy(
+        name = toolName("alpha"),
+        download = ResolvedDownload("https://example.invalid/alpha", "alpha", None, None),
+        executables = Vector(ResolvedExecutable("bin/alpha", None))
+      )
+      val betaTool = directTool(betaDir).copy(
+        name = toolName("beta"),
+        download = ResolvedDownload("https://example.invalid/beta", "beta", None, None),
+        executables = Vector(ResolvedExecutable("bin/beta", None))
+      )
+
+      val unavailableProvider = new SudoCredentialProvider:
+        def requestSudoPassword(
+            request: SudoCredentialRequest
+        ): Either[SudoCredentialError, SudoPassword] =
+          Left(SudoCredentialError.Unavailable(rawReason))
+
+      val uncachedSudoExecutor = new CommandExecutor:
+        def run(spec: CommandSpec): Either[CommandExecutionError, Unit] =
+          if spec.argv.contains("true") then
+            Left(CommandExecutionError(spec, "auth needed", Some(1)))
+          else Right(())
+
+      // 1) Direct SymlinkInstaller returns SudoCredentialsUnavailable and renders redacted/scrubbed details.
+      val symlinkOutcome = SymlinkInstaller.create(
+        ResolvedPolicy.restricted(appsDir.toString).copy(allowSudoSymlinks =
+          PolicyOverride.Enabled
+        ),
+        alphaTool,
+        uncachedSudoExecutor,
+        unavailableProvider,
+        InstallFileSystem.nio,
+        redactions
+      )
+      val expectedTarget = alphaDir.toAbsolutePath.normalize().resolve("bin/alpha").toString
+      val unavailableErr = symlinkOutcome match
+        case Left(err: ToolInstallError.SudoCredentialsUnavailable) => err
+        case other => abort(s"expected SudoCredentialsUnavailable, got $other")
+      assert(unavailableErr.toolName == toolName("alpha"))
+      assert(unavailableErr.path == alphaLink.toString)
+      assert(unavailableErr.target == expectedTarget)
+      assert(unavailableErr.message == rawReason)
+
+      val rendered = ToolInstallError.render(unavailableErr, redactions)
+      assert(rendered.contains(s"sudo credentials unavailable for $alphaLink -> $expectedTarget"))
+      assert(rendered.contains("  tool: alpha"))
+      assert(rendered.contains(s"  path: $alphaLink"))
+      assert(rendered.contains(s"  target: $expectedTarget"))
+      assert(rendered.contains("  credential: no controlling /dev/tty ?[31m? token=<redacted>"))
+      assert(rendered.contains("  suggestion: re-run from an interactive terminal"))
+      assert(!rendered.contains(secret))
+      assert(!rendered.contains("\u001b"))
+      assert(!rendered.contains("\u202e"))
+
+      // 2) continueOnError = Disabled fails fast after alpha's unavailable sudo prompt and skips beta.
+      val installer = DirectBinaryInstaller(
+        RoutingBinaryDownloadClient(Map(
+          "https://example.invalid/alpha" -> Right("alpha-bin".getBytes(StandardCharsets.UTF_8)),
+          "https://example.invalid/beta"  -> Right("beta-bin".getBytes(StandardCharsets.UTF_8))
+        )),
+        InstallFileSystem.nio,
+        uncachedSudoExecutor,
+        unavailableProvider
+      )
+      val failFastPolicy = ResolvedPolicy.restricted(appsDir.toString).copy(
+        allowSudoSymlinks = PolicyOverride.Enabled,
+        continueOnError = PolicyOverride.Disabled
+      )
+      val failFastResult = installer.installPlanWithContext(
+        ResolvedPlan(failFastPolicy, Vector(alphaTool, betaTool), redactions),
+        ApplyRunContext(policy = failFastPolicy, redactions = redactions)
+      )
+      val failFastOutput = failFastResult.lines.mkString("\n")
+      assert(failFastResult.status == InstallerRunStatus.Failed)
+      assert(failFastOutput.contains("failed alpha: sudo credentials unavailable"))
+      assert(failFastOutput.contains("token=<redacted>"))
+      assert(!failFastOutput.contains(secret))
+      assert(!failFastOutput.contains("\u001b"))
+      assert(!Files.exists(betaDir.resolve("bin/beta")))
+
+      // 3) continueOnError = Enabled reports alpha's unavailable sudo error and still installs beta.
+      val continuePolicy = failFastPolicy.copy(continueOnError = PolicyOverride.Enabled)
+      val continueResult = installer.installPlanWithContext(
+        ResolvedPlan(continuePolicy, Vector(alphaTool, betaTool), redactions),
+        ApplyRunContext(policy = continuePolicy, redactions = redactions)
+      )
+      val continueOutput = continueResult.lines.mkString("\n")
+      assert(continueResult.status == InstallerRunStatus.Failed)
+      assert(continueOutput.contains("failed alpha: sudo credentials unavailable"))
+      assert(continueOutput.contains(s"installed beta to $betaDir"))
+      assert(!continueOutput.contains(secret))
+      assert(Files.readString(betaDir.resolve("bin/beta")) == "beta-bin")

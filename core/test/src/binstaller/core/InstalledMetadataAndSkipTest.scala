@@ -498,6 +498,65 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(!Files.isSymbolicLink(liveSum))
       assert(Files.isRegularFile(liveSum, LinkOption.NOFOLLOW_LINKS))
 
+    test(
+      "dangling symlinks at metadata paths fail closed under stateful resume and trigger clean reinstall"
+    ):
+      val tempRoot  = tempDirectory("meta-dangling-symlink")
+      val bytes     = "alpha-clean".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+      val yaml   = pinnedToolYaml(tempRoot, "1.0.0", stateFile = Some("dangling-meta.state.json"))
+      val config = writeConfig(tempRoot, yaml)
+      val tool   = onlyTool(resolve(yaml))
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+
+      val installDir = tempRoot.resolve("apps/alpha")
+
+      // 1) Dangling symlink at .binstaller-version must be detected (NOFOLLOW_LINKS), must not
+      //    take the legacy no-metadata skip branch, and must reinstall cleanly.
+      val liveVer          = installDir.resolve(InstalledMetadata.versionFileName)
+      val missingVerTarget = tempRoot.resolve("nonexistent-version-target")
+      assert(!Files.exists(missingVerTarget, LinkOption.NOFOLLOW_LINKS))
+      Files.delete(liveVer)
+      Files.createSymbolicLink(liveVer, missingVerTarget)
+      assert(Files.isSymbolicLink(liveVer))
+      assert(!Files.exists(liveVer))
+      assert(NioInstalledMetadataStore.hasAnyMetadataFile(installDir))
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
+
+      val afterVerDangling = service.apply(applyOptions(config))
+      assert(afterVerDangling.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(afterVerDangling.skippedTools == 0)
+      assert(!Files.isSymbolicLink(liveVer))
+      assert(Files.isRegularFile(liveVer, LinkOption.NOFOLLOW_LINKS))
+
+      // 2) Dangling symlink at .binstaller-checksum must likewise fail closed and reinstall cleanly.
+      val liveSum          = installDir.resolve(InstalledMetadata.checksumFileName)
+      val missingSumTarget = tempRoot.resolve("nonexistent-checksum-target")
+      assert(!Files.exists(missingSumTarget, LinkOption.NOFOLLOW_LINKS))
+      Files.delete(liveSum)
+      Files.createSymbolicLink(liveSum, missingSumTarget)
+      assert(Files.isSymbolicLink(liveSum))
+      assert(!Files.exists(liveSum))
+      assert(NioInstalledMetadataStore.hasAnyMetadataFile(installDir))
+      assert(!InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
+
+      val afterSumDangling = service.apply(applyOptions(config))
+      assert(afterSumDangling.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 3)
+      assert(afterSumDangling.skippedTools == 0)
+      assert(!Files.isSymbolicLink(liveSum))
+      assert(Files.isRegularFile(liveSum, LinkOption.NOFOLLOW_LINKS))
+
+      // 3) Once regular metadata is restored, the next stateful apply skips cleanly.
+      val resumed = service.apply(applyOptions(config))
+      assert(resumed.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 3)
+      assert(resumed.skippedTools == 1)
+
     test("streaming checksum reader round-trips checksum files larger than 1 MiB"):
       val tempRoot   = tempDirectory("meta-large-checksum")
       val installDir = Files.createDirectory(tempRoot.resolve("zig"))

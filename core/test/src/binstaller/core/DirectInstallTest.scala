@@ -586,6 +586,54 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           assert(error.output.stderr.contains("stderr-line"))
         case Right(()) => abort("expected command failure")
 
+    test(
+      "process command executor bounds oversized output at 64 KiB without pipe deadlock and omits earlier lines in failure details"
+    ):
+      val tempRoot = tempDirectory("core-process-output-bounded")
+      val executor = CommandExecutor.processWithTimeout(Duration.ofSeconds(10))
+      val pad      = "x" * 680
+      // 200 lines * ~700 bytes ≈ 140 KiB per stream (> 64 KiB capture cap and Linux pipe buffer).
+      val script = s"""i=1
+                      |while [ "$$i" -le 200 ]; do
+                      |  printf 'out-%03d-$pad\\n' "$$i"
+                      |  printf 'err-%03d-$pad\\n' "$$i" >&2
+                      |  i=$$((i + 1))
+                      |done
+                      |exit 9
+                      |""".stripMargin
+
+      val start  = System.nanoTime()
+      val result = executor.run(CommandSpec(
+        Vector("/bin/sh", "-c", script),
+        tempRoot,
+        CommandEnvironment.baseline
+      ))
+      val elapsedSeconds = (System.nanoTime() - start) / 1_000_000_000.0
+
+      val truncationSuffix = "\n... output truncated after 65536 bytes ..."
+      result match
+        case Left(error) =>
+          assert(elapsedSeconds < 5.0)
+          assert(error.exitCode.contains(9))
+          assert(error.output.stdout.endsWith(truncationSuffix))
+          assert(error.output.stderr.endsWith(truncationSuffix))
+          val stdoutBody = error.output.stdout.stripSuffix(truncationSuffix)
+          val stderrBody = error.output.stderr.stripSuffix(truncationSuffix)
+          assert(stdoutBody.getBytes(StandardCharsets.UTF_8).length == 65536)
+          assert(stderrBody.getBytes(StandardCharsets.UTF_8).length == 65536)
+
+          val rendered       = CommandFailureDetails.render(error)
+          val renderedLines  = rendered.linesIterator.toVector
+          val stdoutRendered = renderedLines.filter(_.startsWith("  stdout: "))
+          val stderrRendered = renderedLines.filter(_.startsWith("  stderr: "))
+          assert(stdoutRendered.head.startsWith("  stdout: ... omitted "))
+          assert(stdoutRendered.head.endsWith(" earlier line(s)"))
+          assert(stdoutRendered.size == 41)
+          assert(stderrRendered.head.startsWith("  stderr: ... omitted "))
+          assert(stderrRendered.head.endsWith(" earlier line(s)"))
+          assert(stderrRendered.size == 41)
+        case Right(()) => abort("expected command failure")
+
     test("apply output omits redirected download provenance while state records it"):
       val tempRoot   = tempDirectory("core-download-redirect-state")
       val config     = writeConfig(tempRoot, directBinaryYaml(tempRoot.resolve("alpha")))
@@ -898,25 +946,23 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
     test(
       "InstallerEventContext.serialized propagates cancellation without logging observer failure"
     ):
-      val previousErr = System.err
-      val errBuffer   = java.io.ByteArrayOutputStream()
-      try
-        System.setErr(java.io.PrintStream(errBuffer, true, StandardCharsets.UTF_8))
-        val enteredObserver = CountDownLatch(1)
-        val outcome         = unsupervised:
-          val fiber = forkCancellable:
-            ox.supervised:
-              given ox.channels.BufferCapacity = ox.channels.BufferCapacity(1)
-              val events                       = InstallerEventContext.start: _ =>
-                enteredObserver.countDown()
-                Thread.sleep(30_000L)
+      val errBuffer       = java.io.ByteArrayOutputStream()
+      val errStream       = java.io.PrintStream(errBuffer, true, StandardCharsets.UTF_8)
+      val enteredObserver = CountDownLatch(1)
+      val outcome         = unsupervised:
+        val fiber = forkCancellable:
+          ox.supervised:
+            given ox.channels.BufferCapacity = ox.channels.BufferCapacity(1)
+            val events                       = InstallerEventContext.start: _ =>
+              enteredObserver.countDown()
+              Thread.sleep(30_000L)
+            .copy(onObserverFailure = InstallerEventContext.observerFailed(_, errStream))
               .serialized
-              events.emit(InstallerEvent.LogLine(None, "blocked-in-actor-ask", _))
-          assert(enteredObserver.await(2, TimeUnit.SECONDS))
-          fiber.cancel()
-        assert(outcome.left.exists(_.isInstanceOf[InterruptedException]))
-        assert(!errBuffer.toString(StandardCharsets.UTF_8).contains("event observer failed"))
-      finally System.setErr(previousErr)
+            events.emit(InstallerEvent.LogLine(None, "blocked-in-actor-ask", _))
+        assert(enteredObserver.await(2, TimeUnit.SECONDS))
+        fiber.cancel()
+      assert(outcome.left.exists(_.isInstanceOf[InterruptedException]))
+      assert(!errBuffer.toString(StandardCharsets.UTF_8).contains("event observer failed"))
 
     test(
       "cancellation during metadata write cleans up staging directory on synchronous installTool"

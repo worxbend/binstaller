@@ -404,6 +404,7 @@ object BinaryInstallerApiTest extends TestSuite:
         "https://example.invalid/alpha",
         "timeout"
       )
+      observer.onDownloadCancelled(ToolName.fromString("alpha").toOption.get)
 
     test("BinaryDownloadArtifact supports scala.util.Using.resource cleanup via AutoCloseable"):
       val tempFile = java.nio.file.Files.createTempFile("binstaller-consumer-artifact-", ".bin")

@@ -183,12 +183,6 @@ private[core] trait CoreTestSupport
     symlinks = Vector.empty
   )
 
-  protected val testResolutionOptions: ResolutionOptions = ResolutionOptions(
-    Map("HOME" -> "/home/test"),
-    SensitiveValueRedactions.empty,
-    HostPlatform("linux", "amd64")
-  )
-
   protected val exampleToolNames: Vector[String] = Vector(
     "yazi",
     "zig",

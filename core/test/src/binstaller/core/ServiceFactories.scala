@@ -17,6 +17,12 @@ import upickle.default.write
 /** Service, lock-file, and state-file factories shared by the apply and lock test suites. */
 private[core] trait ServiceFactories extends CoreTestPrimitives:
 
+  protected val testResolutionOptions: ResolutionOptions = ResolutionOptions(
+    Map("HOME" -> "/home/test"),
+    SensitiveValueRedactions.empty,
+    HostPlatform("linux", "amd64")
+  )
+
   protected val noNetworkMetadataClient: BinaryMetadataClient =
     RoutingBinaryMetadataClient(Map.empty)
 
@@ -26,8 +32,9 @@ private[core] trait ServiceFactories extends CoreTestPrimitives:
   )
 
   /**
-   * Build a resolving service with failing-fast download and metadata stubs by default so tests
-   * never wire live JDK HTTP clients unless explicitly exercising JDK HTTP transport.
+   * Build a resolving service with deterministic host/HOME options and failing-fast download and
+   * metadata stubs by default so tests never depend on ambient environment or wire live JDK HTTP
+   * clients unless explicitly exercising JDK HTTP transport.
    */
   protected def testResolvingService(
       httpTextClient: HttpTextClient = FakeHttpTextClient(""),
@@ -35,9 +42,9 @@ private[core] trait ServiceFactories extends CoreTestPrimitives:
       stateStore: ApplyStateStore = ApplyStateStore.cwd,
       metadataClient: BinaryMetadataClient = noNetworkMetadataClient,
       lockFileStore: LockFileStore = LockFileStore.nio,
-      resolutionOptions: ResolutionOptions = ResolutionOptions.fromEnvironment(),
+      resolutionOptions: ResolutionOptions = testResolutionOptions,
       profileSource: ProfileSource = ProfileSource.yamlFile
-  ): BinaryInstallerService = BinaryInstallerService.resolving(
+  ): BinaryInstaller = BinaryInstallerService.resolving(
     httpTextClient,
     installer,
     stateStore,
@@ -63,12 +70,12 @@ private[core] trait ServiceFactories extends CoreTestPrimitives:
         RoutingBinaryDownloadClient.success,
         InstallFileSystem.nio
       )
-  ): BinaryInstallerService = BinaryInstallerService.resolving(
-    LockHttpTextClient("2.0.0", betaVersionProvenance),
-    installer,
-    ApplyStateStore.nio(tempRoot),
-    lockMetadataClient(dynamicSize),
-    LockFileStore.nio
+  ): BinaryInstallerService = testResolvingService(
+    httpTextClient = LockHttpTextClient("2.0.0", betaVersionProvenance),
+    installer = installer,
+    stateStore = ApplyStateStore.nio(tempRoot),
+    metadataClient = lockMetadataClient(dynamicSize),
+    lockFileStore = LockFileStore.nio
   )
 
   protected def applyOptions(config: Path): InstallerOptions = InstallerOptions(

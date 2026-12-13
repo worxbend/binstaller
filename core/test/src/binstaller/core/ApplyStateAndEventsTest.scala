@@ -753,7 +753,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         Map("API_TOKEN" -> secret),
         HostPlatform("linux", "x86_64")
       )
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
         ApplyStateStore.nio(tempRoot),
@@ -783,7 +783,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
           metadataCalls += 1
           Left(BinaryMetadataError(url, "should not be called"))
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(RoutingBinaryDownloadClient.success, InstallFileSystem.nio),
         ApplyStateStore.nio(tempRoot),
@@ -929,7 +929,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         "https://example.invalid/alpha"       -> Left("network failure"),
         "https://example.invalid/beta-latest" -> Right(betaBytes)
       ))
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(downloads, InstallFileSystem.nio),
         store,
@@ -1008,7 +1008,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
         def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
           Right(HttpTextResponse("2.0.0", UrlProvenance.direct(url)))
 
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         versionClient,
         DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("should skip pre-download"),
@@ -1513,13 +1513,10 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
 
       // observerFailed scrubs ANSI escapes, bidi overrides, and newlines before printing to stderr.
       val capturedErr = java.io.ByteArrayOutputStream()
-      val originalErr = System.err
-      try
-        System.setErr(java.io.PrintStream(capturedErr, true, StandardCharsets.UTF_8))
-        InstallerEventContext.observerFailed(
-          new RuntimeException("boom \u001b[31m\u202e\nforged")
-        )
-      finally System.setErr(originalErr)
+      InstallerEventContext.observerFailed(
+        new RuntimeException("boom \u001b[31m\u202e\nforged"),
+        java.io.PrintStream(capturedErr, true, StandardCharsets.UTF_8)
+      )
       val errText = capturedErr.toString(StandardCharsets.UTF_8).stripSuffix("\n")
       assert(errText.contains("binstaller: event observer failed:"))
       assert(!errText.contains("\u001b"))
@@ -1694,3 +1691,141 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       assert(finishedDownloads.asScala.toVector == Vector(toolName("beta")))
       // Only gamma was genuinely in-flight; alpha failed, beta finished, delta never started.
       assert(cancelledTools.asScala.toVector == Vector(toolName("gamma")))
+
+    test(
+      "SerializedInstallerEventSink delivers onDownloadCancelled and isolates throwing observers"
+    ):
+      val delivered = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val failures  = java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
+      val alpha     = toolName("alpha")
+      val beta      = toolName("beta")
+
+      val observer = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit = event match
+          case InstallerEvent.LogLine(_, line, _) => val _ = delivered.add(s"log:$line")
+          case _                                  => ()
+        override def onDownloadCancelled(name: binstaller.config.ToolName): Unit =
+          val _ = delivered.add(s"cancel:${name.value}")
+          if name == alpha then throw new RuntimeException("observer onDownloadCancelled crashed")
+
+      ox.supervised:
+        given ox.channels.BufferCapacity = ox.channels.BufferCapacity(8)
+        val ctx                          = InstallerEventContext
+          .start(observer)
+          .copy(onObserverFailure = err => { val _ = failures.add(err) })
+          .serialized
+        ctx.emitDownloadCancelled(alpha)
+        ctx.emitDownloadCancelled(beta)
+        ctx.emit(InstallerEvent.LogLine(None, "after-cancel", _))
+
+      assert(delivered.asScala.toVector ==
+        Vector("cancel:alpha", "cancel:beta", "log:after-cancel"))
+      assert(failures.asScala.toVector.map(_.getMessage) == Vector(
+        "observer onDownloadCancelled crashed"
+      ))
+
+    test(
+      "VerboseOutput.Enabled emits redacted, scrubbed download/archive lines and LogLine events"
+    ):
+      val tempRoot   = tempDirectory("core-verbose-output")
+      val secret     = "ghp_verboseSecretToken99"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val directDir  = tempRoot.resolve("apps/direct")
+      val archiveDir = tempRoot.resolve("apps/archived")
+
+      val direct = directTool(directDir).copy(
+        name = toolName("direct"),
+        download = ResolvedDownload(
+          url = s"https://example.invalid/$secret/\u001b[31m\u202edirect.bin",
+          filename = "direct.bin",
+          checksum = None,
+          archive = None
+        ),
+        executables = Vector(ResolvedExecutable("bin/direct", None))
+      )
+      val archived = archiveTool(
+        archiveDir,
+        binstaller.config.ArchiveType.TarGz,
+        files = Vector("pkg/archived" -> "bin/archived"),
+        executable = "bin/archived"
+      ).copy(
+        name = toolName("archived"),
+        download = archiveTool(
+          archiveDir,
+          binstaller.config.ArchiveType.TarGz,
+          files = Vector("pkg/archived" -> "bin/archived"),
+          executable = "bin/archived"
+        ).download.copy(
+          url = s"https://example.invalid/$secret/archived.tar.gz",
+          filename = s"archived-$secret-\u001b[31m.tar.gz"
+        )
+      )
+
+      val tarBytes = tarGzArchive(Vector("pkg/archived" -> "archived-bin"))
+      val client   = RoutingBinaryDownloadClient(Map(
+        direct.download.url   -> Right("direct-bin".getBytes(StandardCharsets.UTF_8)),
+        archived.download.url -> Right(tarBytes)
+      ))
+      val installer = DirectBinaryInstaller(client, InstallFileSystem.nio)
+      val policy    = ResolvedPolicy.restricted(tempRoot.resolve("apps").toString)
+      val plan      = ResolvedPlan(policy, Vector(direct, archived), redactions)
+
+      // 1) VerboseOutput.Enabled emits download + archive extraction lines and LogLine events.
+      val verboseObserver = RecordingInstallerEventObserver()
+      val verboseResult   = installer.installPlanWithContext(
+        plan,
+        ApplyRunContext(
+          policy = policy,
+          redactions = redactions,
+          verboseOutput = VerboseOutput.Enabled,
+          eventContext = InstallerEventContext.start(verboseObserver)
+        )
+      )
+      assert(verboseResult.status == InstallerRunStatus.Succeeded)
+      val verboseLines = verboseResult.lines.filter(_.startsWith("verbose "))
+      assert(verboseLines.size == 3)
+      assert(verboseLines.exists(l =>
+        l.startsWith("verbose direct: download https://example.invalid/<redacted>/") &&
+          l.endsWith("direct.bin")
+      ))
+      assert(!verboseLines.exists(_.startsWith("verbose direct: extract")))
+      assert(verboseLines.contains(
+        "verbose archived: download https://example.invalid/<redacted>/archived.tar.gz"
+      ))
+      assert(verboseLines.contains(
+        "verbose archived: extract tar.gz archived-<redacted>-?[31m.tar.gz"
+      ))
+      assert(verboseLines.forall(l =>
+        !l.contains(secret) && !l.contains("\u001b") && !l.contains("\u202e")
+      ))
+
+      val logEvents = verboseObserver.events.collect:
+        case InstallerEvent.LogLine(tool, line, _) => (tool, line)
+      assert(logEvents.map(_._2).toSet == verboseLines.toSet)
+      assert(logEvents.size == verboseLines.size)
+      val directLogs = logEvents.collect:
+        case (Some(name), line) if name == toolName("direct") => line
+      val archivedLogs = logEvents.collect:
+        case (Some(name), line) if name == toolName("archived") => line
+      assert(directLogs == Vector(
+        "verbose direct: download https://example.invalid/<redacted>/?[31m?direct.bin"
+      ))
+      assert(archivedLogs == Vector(
+        "verbose archived: download https://example.invalid/<redacted>/archived.tar.gz",
+        "verbose archived: extract tar.gz archived-<redacted>-?[31m.tar.gz"
+      ))
+
+      // 2) VerboseOutput.Disabled emits no verbose lines or verbose LogLine events.
+      val quietObserver = RecordingInstallerEventObserver()
+      val quietResult   = installer.installPlanWithContext(
+        plan,
+        ApplyRunContext(
+          policy = policy,
+          redactions = redactions,
+          verboseOutput = VerboseOutput.Disabled,
+          eventContext = InstallerEventContext.start(quietObserver)
+        )
+      )
+      assert(quietResult.status == InstallerRunStatus.Succeeded)
+      assert(!quietResult.lines.exists(_.startsWith("verbose ")))
+      assert(!quietObserver.events.exists(_.isInstanceOf[InstallerEvent.LogLine]))

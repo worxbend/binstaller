@@ -127,7 +127,7 @@ object PlanOutputTest extends TestSuite with CoreTestSupport:
           ))
         )
       )
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(
           RoutingBinaryDownloadClient(
@@ -217,7 +217,7 @@ object PlanOutputTest extends TestSuite with CoreTestSupport:
       )
       assert(saved.isRight)
 
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Right(HttpTextResponse("1.2.3\n", versionProv))

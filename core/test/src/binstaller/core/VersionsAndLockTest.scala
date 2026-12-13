@@ -140,7 +140,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("core-lock")
       val config   = writeConfig(tempRoot, lockYaml(tempRoot))
       val lockPath = tempRoot.resolve("resolved.lock.json")
-      val service  = BinaryInstallerService.resolving(
+      val service  = testResolvingService(
         LockHttpTextClient(
           "2.0.0",
           UrlProvenance(
@@ -274,7 +274,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
             UrlProvenance.direct(url),
             Some(Sha256Digest.trusted("a" * 64))
           ))
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         LockHttpTextClient("2.0.0", betaVersionProvenance),
         DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("lock must not download"),
@@ -298,7 +298,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val checksumFileUrl = "https://example.invalid/releases/1.0.0/SHA256SUMS"
       val config          = writeConfig(tempRoot, checksumDiscoveryYaml(tempRoot, checksumFileUrl))
       val lockPath        = tempRoot.resolve("checksum.lock.json")
-      val service         = BinaryInstallerService.resolving(
+      val service         = testResolvingService(
         RoutingHttpTextClient(Map(
           checksumFileUrl -> Right(HttpTextResponse(
             s"$artifactHash  alpha-1.0.0.tar.gz\n",
@@ -466,7 +466,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       )
       val delegate = lockMetadataClient(Some(33L))
       val metadata = RecordingBinaryMetadataClient(delegate.metadata)
-      val service  = BinaryInstallerService.resolving(
+      val service  = testResolvingService(
         LockHttpTextClient("2.0.0", betaVersionProvenance),
         DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("locked apply must not download"),
@@ -501,7 +501,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       )
       val delegate = lockMetadataClient(Some(33L))
       val metadata = RecordingBinaryMetadataClient(delegate.metadata)
-      val service  = BinaryInstallerService.resolving(
+      val service  = testResolvingService(
         LockHttpTextClient("2.0.0", betaVersionProvenance),
         DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("locked apply must not download"),
@@ -618,7 +618,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           if url == betaDownloadProvenance.initialUrl then
             metadata.copy(provenance = signedBetaDownloadProvenance("new"))
           else metadata
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         LockHttpTextClient("2.0.0", betaVersionProvenance),
         DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("locked plan must not download"),
@@ -720,7 +720,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           ))
         )
       )
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(
           RoutingBinaryDownloadClient(Map(url -> Right(changed))),
@@ -849,7 +849,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         HostPlatform("linux", "x86_64")
       )
       val lockPath = tempRoot.resolve(s"out-$secret.lock.json")
-      val service  = BinaryInstallerService.resolving(
+      val service  = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(
           FakeBinaryDownloadClient.failure("unused"),
@@ -939,7 +939,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
           if url == betaDownloadProvenance.initialUrl then
             metadata.copy(provenance = signedBetaDownloadProvenance("ephemeral-token"))
           else metadata
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         LockHttpTextClient("2.0.0", betaVersionProvenance),
         DirectBinaryInstaller(FakeBinaryDownloadClient.failure("unused"), InstallFileSystem.nio),
         ApplyStateStore.nio(tempRoot),
@@ -1283,7 +1283,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
             payloads.get(url)
               .toRight(BinaryDownloadError(url, s"unexpected URL $url"))
               .map(bytes => BinaryDownloadResult(bytes, UrlProvenance.direct(url)))
-        val service = BinaryInstallerService.resolving(
+        val service = testResolvingService(
           FakeHttpTextClient(""),
           DirectBinaryInstaller(client, InstallFileSystem.nio),
           ApplyStateStore.nio(tempRoot),
@@ -1450,7 +1450,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         ): Either[BinaryDownloadError, BinaryDownloadResult] =
           val _ = downloads.incrementAndGet()
           Right(BinaryDownloadResult(alphaBytes, UrlProvenance.direct(url)))
-      val service = BinaryInstallerService.resolving(
+      val service = testResolvingService(
         FakeHttpTextClient(""),
         DirectBinaryInstaller(dlClient, InstallFileSystem.nio),
         ApplyStateStore.nio(tempRoot),
@@ -1516,7 +1516,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val discConfig = tempRoot.resolve("disc.yaml")
       Files.writeString(discConfig, discYaml)
       val discDownloads = java.util.concurrent.atomic.AtomicInteger(0)
-      val discService   = BinaryInstallerService.resolving(
+      val discService   = testResolvingService(
         new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Right(HttpTextResponse(s"$alphaSha  disc\n", UrlProvenance.direct(url)))
@@ -1599,7 +1599,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
                                |        executables:
                                |          - path: bin/alpha
                                |""".stripMargin
-      val verFailService = BinaryInstallerService.resolving(
+      val verFailService = testResolvingService(
         new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Left(HttpTextError(url, "HTTP 404", Some(verProv)))
@@ -1641,7 +1641,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
                            |        executables:
                            |          - path: bin/alpha
                            |""".stripMargin
-      val sumFailService = BinaryInstallerService.resolving(
+      val sumFailService = testResolvingService(
         new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Left(HttpTextError(url, "HTTP 403", Some(sumProv)))
@@ -1688,7 +1688,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
         def metadata(url: String): Either[BinaryMetadataError, BinaryMetadata] =
           Left(BinaryMetadataError(url, "HTTP 503", Some(dlProv)))
 
-      val lockFailService = BinaryInstallerService.resolving(
+      val lockFailService = testResolvingService(
         new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Left(HttpTextError(url, "unused"))
@@ -1716,7 +1716,7 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
             Some(digest(alphaSha))
           )
         )
-      val lockOkService = BinaryInstallerService.resolving(
+      val lockOkService = testResolvingService(
         new HttpTextClient:
           def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
             Left(HttpTextError(url, "unused"))
