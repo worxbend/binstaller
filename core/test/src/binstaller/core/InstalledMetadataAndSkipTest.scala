@@ -1150,3 +1150,107 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       Files.createDirectory(dirChecksumInstall.resolve(InstalledMetadata.checksumFileName))
       assert(InstalledMetadata.readVersion(dirChecksumInstall).contains("1.0.0"))
       assert(InstalledMetadata.read(dirChecksumInstall).isEmpty)
+
+    test(
+      "InstalledToolProbe detects newly added archive.extract.directories and missing or added createDirectories"
+    ):
+      val tempRoot = tempDirectory("meta-probe-dirs")
+      val archive  = tarGzArchive(Vector(
+        "pkg/alpha"      -> "alpha-exec",
+        "pkg/share/help" -> "help-text"
+      ))
+      val archiveSha = sha256(archive)
+
+      def manifestYaml(
+          extraDirMapping: Boolean,
+          createDirs: Vector[String],
+          stateFile: Option[String]
+      ): String =
+        val dirSection =
+          if extraDirMapping then
+            """              directories:
+              |                - from: pkg/share
+              |                  to: share""".stripMargin
+          else ""
+        val createDirsSection =
+          if createDirs.isEmpty then ""
+          else
+            "        createDirectories:\n" +
+              createDirs.map(d => s"          - $d").mkString("\n")
+        val stateLine = stateFile.map(s => s"    stateFile: \"$s\"").getOrElse("")
+        s"""apiVersion: binstaller.io/v1alpha1
+           |kind: BinaryDistributionProfile
+           |metadata:
+           |  name: probe-dirs
+           |spec:
+           |  policy:
+           |    appsDir: "$tempRoot/apps"
+           |$stateLine
+           |  vars: {}
+           |  versions:
+           |    alpha: "1.0.0"
+           |  plan:
+           |    - name: alpha
+           |      kind: binary-tool
+           |      spec:
+           |        versionRef: alpha
+           |        installDir: "$tempRoot/apps/alpha"
+           |$createDirsSection
+           |        download:
+           |          url: https://example.invalid/alpha-1.0.0.tar.gz
+           |          filename: alpha-1.0.0.tar.gz
+           |          checksum:
+           |            algorithm: sha256
+           |            value: $archiveSha
+           |          archive:
+           |            type: tar.gz
+           |            extract:
+           |              files:
+           |                - from: pkg/alpha
+           |                  to: bin/alpha
+           |$dirSection
+           |        executables:
+           |          - path: bin/alpha
+           |""".stripMargin
+
+      val downloads = CountingDownloadClient(_ => Right(archive))
+      val service   = statefulService(tempRoot, downloads)
+
+      // 1) Initial install without archive.extract.directories or createDirectories.
+      val cfgInitial = writeConfig(tempRoot, manifestYaml(false, Vector.empty, None))
+      assert(service.apply(applyOptions(cfgInitial)).status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 1)
+      assert(!Files.exists(tempRoot.resolve("apps/alpha/share/help")))
+
+      // 2) Adding archive.extract.directories with unchanged version/checksum must NOT skip.
+      val cfgWithArchiveDir = writeConfig(tempRoot, manifestYaml(true, Vector.empty, None))
+      val resArchiveDir     = service.apply(applyOptions(cfgWithArchiveDir))
+      assert(resArchiveDir.status == InstallerRunStatus.Succeeded)
+      assert(resArchiveDir.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.readString(tempRoot.resolve("apps/alpha/share/help")) == "help-text")
+
+      // 3) Adding createDirectories must NOT skip, and deleting a created dir invalidates skip + state resume.
+      val stateFile     = "probe-dirs.state.json"
+      val cfgWithCreate =
+        writeConfig(tempRoot, manifestYaml(true, Vector("var/cache"), Some(stateFile)))
+      val resCreate = service.apply(applyOptions(cfgWithCreate))
+      assert(resCreate.status == InstallerRunStatus.Succeeded)
+      assert(resCreate.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      val cacheDir = tempRoot.resolve("apps/alpha/var/cache")
+      assert(Files.isDirectory(cacheDir))
+
+      // Intact -> skips via state resume.
+      val resSkip = service.apply(applyOptions(cfgWithCreate))
+      assert(resSkip.status == InstallerRunStatus.Succeeded)
+      assert(resSkip.skippedTools == 1)
+      assert(downloads.downloadCount == 3)
+
+      // Delete created directory -> state resume detects missing createDirectories and reinstalls.
+      Files.delete(cacheDir)
+      val resReinstall = service.apply(applyOptions(cfgWithCreate))
+      assert(resReinstall.status == InstallerRunStatus.Succeeded)
+      assert(resReinstall.skippedTools == 0)
+      assert(downloads.downloadCount == 4)
+      assert(Files.isDirectory(cacheDir))

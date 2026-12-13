@@ -241,7 +241,7 @@ private[core] final class JdkBinaryDownloadClient(
               Try(
                 progressObserver.onProgress(
                   BinaryDownloadProgress.Finished(
-                    artifact.provenance.finalUrl,
+                    artifact.provenance.withoutRedirectQueries.finalUrl,
                     artifact.sizeBytes,
                     totalBytes
                   )
@@ -279,7 +279,7 @@ private[core] final class JdkBinaryDownloadClient(
     var outcome: Option[Either[BinaryDownloadError, BinaryDownloadArtifact]] = None
     try
       val result = BoundedBinaryBodyReader.write(
-        provenance.finalUrl,
+        provenance.withoutRedirectQueries.finalUrl,
         input,
         outputStream,
         totalBytes,

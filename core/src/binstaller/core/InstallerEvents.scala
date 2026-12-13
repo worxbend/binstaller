@@ -115,19 +115,22 @@ object InstallerEventObserver:
   /** Adapt structured installer events to the legacy download-progress observer shape. */
   def fromDownloadProgress(
       progressObserver: BinaryDownloadProgressObserver
-  ): InstallerEventObserver = event =>
-    event match
-      case InstallerEvent.DownloadProgress(_, url, downloadedBytes, totalBytes, status, _, _) =>
-        status match
-          case DownloadProgressStatus.Started =>
-            progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
-          case DownloadProgressStatus.Advanced => progressObserver.onProgress(
-              BinaryDownloadProgress.Advanced(url, downloadedBytes, totalBytes)
-            )
-          case DownloadProgressStatus.Finished => progressObserver.onProgress(
-              BinaryDownloadProgress.Finished(url, downloadedBytes, totalBytes)
-            )
-      case _ => ()
+  ): InstallerEventObserver =
+    if progressObserver eq BinaryDownloadProgressObserver.none then none
+    else
+      event =>
+        event match
+          case InstallerEvent.DownloadProgress(_, url, downloadedBytes, totalBytes, status, _, _) =>
+            status match
+              case DownloadProgressStatus.Started =>
+                progressObserver.onProgress(BinaryDownloadProgress.Started(url, totalBytes))
+              case DownloadProgressStatus.Advanced => progressObserver.onProgress(
+                  BinaryDownloadProgress.Advanced(url, downloadedBytes, totalBytes)
+                )
+              case DownloadProgressStatus.Finished => progressObserver.onProgress(
+                  BinaryDownloadProgress.Finished(url, downloadedBytes, totalBytes)
+                )
+          case _ => ()
 
 private[core] final case class InstallerEventContext(
     observer: InstallerEventObserver,

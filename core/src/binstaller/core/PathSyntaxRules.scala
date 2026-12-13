@@ -17,7 +17,7 @@ private[core] object PathSyntaxRules:
 
   /** The first syntax violation in `value`, or `Right(())` when the syntax is clean. */
   def validate(value: String): Either[Violation, Unit] =
-    if value.trim.isEmpty then Left(Violation.Empty)
+    if value == null || value.trim.isEmpty then Left(Violation.Empty)
     else if value.exists(Character.isISOControl) then Left(Violation.ControlCharacters)
     else if value.contains('\\') then Left(Violation.Backslashes)
     else if isDrivePrefixed(value) then Left(Violation.DrivePrefixed)

@@ -225,7 +225,8 @@ private[core] object RuntimeHttpBody:
   )(read: InputStream => Either[E, A]): Either[E, A] =
     val completed = new CompletableFuture[DeadlineOutcome[E, A]]()
     unsupervised:
-      val reader = forkCancellable:
+      var readerFinished = false
+      val reader         = forkCancellable:
         var delivered = false
         try
           val value = read(body)
@@ -238,34 +239,45 @@ private[core] object RuntimeHttpBody:
         finally
           if !delivered then
             val _ = completed.complete(DeadlineOutcome.Aborted)
-      val timer = forkCancellable:
-        try
-          Thread.sleep(timeout)
-          val _ = completed.complete(DeadlineOutcome.TimedOut)
-        catch
-          case _: InterruptedException => ()
       try
-        completed.get() match
-          case DeadlineOutcome.Completed(value) =>
-            timer.cancelNow()
-            value
-          case DeadlineOutcome.Failed(error) =>
-            timer.cancelNow()
-            throw error
-          case DeadlineOutcome.Aborted =>
-            timer.cancelNow()
-            reader.join()
-            Left(timeoutFailure)
-          case DeadlineOutcome.TimedOut =>
+        val timer = forkCancellable:
+          try
+            Thread.sleep(timeout)
+            val _ = completed.complete(DeadlineOutcome.TimedOut)
+          catch
+            case _: InterruptedException => ()
+        try
+          completed.get() match
+            case DeadlineOutcome.Completed(value) =>
+              readerFinished = true
+              timer.cancelNow()
+              value
+            case DeadlineOutcome.Failed(error) =>
+              readerFinished = true
+              timer.cancelNow()
+              throw error
+            case DeadlineOutcome.Aborted =>
+              readerFinished = true
+              timer.cancelNow()
+              reader.join()
+              Left(timeoutFailure)
+            case DeadlineOutcome.TimedOut =>
+              closeAfterFailure(body)
+              reader.cancelNow()
+              Left(timeoutFailure)
+        catch
+          case interrupted: InterruptedException =>
             closeAfterFailure(body)
             reader.cancelNow()
-            Left(timeoutFailure)
-      catch
-        case interrupted: InterruptedException =>
+            timer.cancelNow()
+            throw interrupted
+      finally
+        // Guarantee `body` is closed before `unsupervised` joins `reader` on any abnormal exit
+        // (including timer fork failure or fatal errors) so non-interruptible InputStream.read()
+        // cannot deadlock scope teardown.
+        if !readerFinished then
           closeAfterFailure(body)
           reader.cancelNow()
-          timer.cancelNow()
-          throw interrupted
 
 private[core] object RuntimeUrl:
 

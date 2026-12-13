@@ -10,6 +10,7 @@ private[core] object Sha256SumChecksumFile:
   enum Lookup:
     case Found(hash: Sha256Digest)
     case NotFound
+    case Conflicting(path: String)
     case Ambiguous(paths: Vector[String])
 
   /** Pre-indexed checksum file allowing O(1) lookups across multiple tools sharing one URL. */
@@ -26,11 +27,19 @@ private[core] object Sha256SumChecksumFile:
         // construction, so `distinct` no longer depends on the file's letter case.
         many.distinct match
           case Vector(hash) => Lookup.Found(hash)
-          case _            => Lookup.Ambiguous(Vector.fill(many.size)(file))
+          case _            => Lookup.Conflicting(file)
       case None => byBaseName.get(file) match
           case Some(Vector((hash, _))) => Lookup.Found(hash)
-          case Some(many)              => Lookup.Ambiguous(many.map(_._2))
-          case None                    => Lookup.NotFound
+          case Some(many)              =>
+            // Deduplicate identical (digest, path) lines just like exact lookup, while still
+            // reporting conflicting digests on one path or multiple distinct paths.
+            many.distinct match
+              case Vector((hash, _)) => Lookup.Found(hash)
+              case distinctEntries   =>
+                val distinctPaths = distinctEntries.map(_._2).distinct
+                if distinctPaths.size == 1 then Lookup.Conflicting(distinctPaths.head)
+                else Lookup.Ambiguous(distinctPaths)
+          case None => Lookup.NotFound
 
   /** Build an index of all valid entries in `content` in one O(L) pass. */
   def index(content: String): Index =
@@ -64,13 +73,14 @@ private[core] object Sha256SumChecksumFile:
       // checksum files routinely carry headers and comments.
       if body.length < 65 || !isRegexWhitespace(body.charAt(64)) then None
       else
-        Sha256Digest.fromString(body.substring(0, 64)).toOption.map: digest =>
+        Sha256Digest.fromString(body.substring(0, 64)).toOption.flatMap: digest =>
           var pathStart = 64
           while pathStart < body.length && isRegexWhitespace(body.charAt(pathStart)) do
             pathStart += 1
           val rawPath = body.substring(pathStart)
           val name    = if rawPath.startsWith("*") then rawPath.substring(1) else rawPath
-          digest -> (if escaped then unescape(name) else name)
+          if name.isEmpty then None
+          else Some(digest -> (if escaped then unescape(name) else name))
 
   private def isRegexWhitespace(ch: Char): Boolean = ch == ' ' || ch == '\t' || ch == '\n' ||
     ch == '\u000b' || ch == '\f' || ch == '\r'

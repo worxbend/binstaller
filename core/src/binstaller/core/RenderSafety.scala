@@ -90,10 +90,32 @@ object RenderSafety:
     .replace('\n', ' ')
     .replace('\t', ' ')
 
+  private val safeEnvNames: Set[String] = Set(
+    "PATH",
+    "HOME",
+    "LANG",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_ADDRESS",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_NAME",
+    "LC_PAPER",
+    "LC_TELEPHONE"
+  )
+
   /** Render an environment value for diagnostics without exposing likely secrets. */
   def envValue(name: String, value: String): String =
-    val safeNames = Set("PATH", "HOME", "LANG", "LC_ALL", "SHELL", "TERM", "TMPDIR", "USER")
-    if safeNames(name) || name.startsWith("LC_") then display(value)
+    if safeEnvNames(name) then terminalLine(value)
     else "<redacted>"
 
   private def scrubControls(value: String): String = value.map:

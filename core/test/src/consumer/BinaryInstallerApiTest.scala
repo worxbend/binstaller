@@ -396,6 +396,111 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(planned.isRight)
       assert(warnings.isEmpty)
 
+    test(
+      "relative lock path round-trips across lock and --locked plan with Map-backed LockFileStore"
+    ):
+      val backing  = scala.collection.mutable.HashMap.empty[Path, LockFile]
+      val mapStore = new LockFileStore:
+        def load(path: Path): Either[LockFileError, LockFile] =
+          backing.get(path).toRight(LockFileError.Missing(path))
+        def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit] =
+          val _ = backing.put(path, lockFile)
+          Right(())
+
+      val service = installer(ThrowingHttpTextClient(), lockFileStore = mapStore)
+      val relPath = Path.of("relative-map-store.lock.json")
+      val locked  = service.lock(LockRequest(ProfileInput.Yaml(profileYaml), relPath))
+      assert(locked.isRight)
+      assert(backing.contains(relPath.toAbsolutePath.normalize()))
+
+      val planned = service.plan(legacyOptions(
+        lockPath = relPath.toString,
+        lockedApply = LockedApplyMode.Enabled
+      ))
+      assert(planned.status == InstallerRunStatus.Succeeded)
+
+    test(
+      "InstallerEventObserver.fromDownloadProgress preserves none fast path and public validators handle null"
+    ):
+      assert(
+        InstallerEventObserver.fromDownloadProgress(BinaryDownloadProgressObserver.none) eq
+          InstallerEventObserver.none
+      )
+      assert(Sha256Digest.fromString(null).isLeft)
+      assert(ToolName.fromString(null).isLeft)
+      assert(ExecutableInstallMode.fromString(null).isLeft)
+      assert(RelativeInstallPath.fromString(null).isLeft)
+      assert(ConfigModule.loadString(null).isLeft)
+
+    test(
+      "SecretText and SudoPassword support AutoCloseable, fail closed after destroy, and CommandExecutionError.toString redacts secrets"
+    ):
+      val secretValue = "super-secret-cmd-pass"
+      val secret      = SecretText.fromString(secretValue)
+      val spec        = CommandSpec(
+        Vector("sudo", "-S", "ln"),
+        Path.of("/tmp"),
+        Map("PATH" -> "/usr/bin"),
+        CommandInput.SecretLine(secret)
+      )
+      val error = CommandExecutionError(
+        spec,
+        s"err $secretValue\u001b[31m\nforged",
+        Some(1),
+        CommandOutput(s"out $secretValue", s"err $secretValue\u001b[32m")
+      )
+      val rendered = error.toString
+      assert(!rendered.contains(secretValue))
+      assert(!rendered.contains("\u001b"))
+      assert(!rendered.contains("\n"))
+      assert(rendered.contains("<redacted>"))
+
+      val password = SudoPassword.fromString(secretValue)
+      assert(password.isInstanceOf[AutoCloseable])
+      assert(secret.isInstanceOf[AutoCloseable])
+      scala.util.Using.resource(password)(_ => ())
+      password.destroy() // idempotent
+
+      scala.util.Using.resource(secret)(_ => ())
+      secret.destroy() // idempotent
+      val nulText = "\u0000" * secretValue.length
+      assert(secret.redact(nulText) == nulText)
+      val writeAfterDestroy =
+        try
+          secret.writeLineTo(java.io.ByteArrayOutputStream())
+          false
+        catch case _: IllegalStateException => true
+      assert(writeAfterDestroy)
+
+    test("unified error rendering and deterministic scrubbed ResolutionOptions.toString"):
+      val tool = ToolName.fromString("alpha").toOption.get
+      val err  = ToolInstallError.MissingExecutable(tool, "bin/alpha")
+      assert(ToolInstallError.render(err).contains("bin/alpha"))
+
+      val secret     = "version-secret-token"
+      val redactions = SensitiveValueRedactions(Vector(secret))
+      val transition = VersionTransition(
+        tool,
+        Some(s"1.0-$secret"),
+        s"2.0-$secret",
+        VersionTransitionOutcome.Updated
+      )
+      val rendered = VersionTransition.render(transition, redactions)
+      assert(!rendered.contains(secret))
+      assert(rendered == "alpha: 1.0-<redacted> -> 2.0-<redacted> (updated)")
+
+      val options = ResolutionOptions(
+        Map("Z_VAR" -> "z", "A_VAR" -> "a\nline", "B_TOKEN" -> secret, "K\u001b[31m" -> "v"),
+        HostPlatform("linux", "amd64")
+      )
+      val renderedOpts = options.toString
+      assert(!renderedOpts.contains(secret))
+      assert(!renderedOpts.contains("\u001b"))
+      assert(!renderedOpts.contains("\n"))
+      assert(renderedOpts.indexOf("A_VAR -> a line") <
+        renderedOpts.indexOf("B_TOKEN -> <redacted>"))
+      assert(renderedOpts.indexOf("B_TOKEN -> <redacted>") < renderedOpts.indexOf("Z_VAR -> z"))
+
   private def installer(
       httpTextClient: HttpTextClient,
       stateStore: ApplyStateStore = RecordingStateStore(),

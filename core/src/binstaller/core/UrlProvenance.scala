@@ -44,8 +44,10 @@ object UrlProvenance:
       provenance: Option[UrlProvenance],
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): String = provenance.filter(_.redirected) match
-    case Some(value) => s" (${RenderSafety.display(redirectSummary(value), redactions)})"
-    case None        => ""
+    case Some(value) =>
+      val sanitized = value.withoutRedirectQueries
+      s" (${RenderSafety.display(redirectSummary(sanitized), redactions)})"
+    case None => ""
 
   /** Render detailed provenance lines only when redirects occurred. */
   def redirectDetailLines(
@@ -53,18 +55,21 @@ object UrlProvenance:
       provenance: Option[UrlProvenance],
       redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): Vector[String] = provenance.filter(_.redirected) match
-    case Some(value) => RenderSafety.displayLines(
+    case Some(value) =>
+      val sanitized = value.withoutRedirectQueries
+      RenderSafety.displayLines(
         Vector(
-          s"$label initial url: ${value.initialUrl}",
-          s"$label final url: ${value.finalUrl}",
-          s"$label redirects: ${redirectChain(value)}"
+          s"$label initial url: ${sanitized.initialUrl}",
+          s"$label final url: ${sanitized.finalUrl}",
+          s"$label redirects: ${redirectChain(sanitized)}"
         ),
         redactions
       )
     case None => Vector.empty
 
   /** Render the redirect chain without applying terminal safety; callers scrub at the boundary. */
-  def redirectChainForDisplay(provenance: UrlProvenance): String = redirectChain(provenance)
+  def redirectChainForDisplay(provenance: UrlProvenance): String =
+    redirectChain(provenance.withoutRedirectQueries)
 
   given ReadWriter[UrlRedirectHop] = macroRW
   given ReadWriter[UrlProvenance]  = macroRW

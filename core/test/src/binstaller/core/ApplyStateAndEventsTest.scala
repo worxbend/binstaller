@@ -1114,3 +1114,99 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
           line.contains("<redacted>") &&
           !line.contains(secret)
       ))
+
+    test(
+      "PersistedJson.writeAtomically rejects root path and preserves pre-existing temp file on CREATE_NEW failure"
+    ):
+      val tempRoot = tempDirectory("core-persisted-json-guards")
+      val rootRes  = PersistedJson.writeAtomically(Path.of("/"), "{}")
+      assert(rootRes == Left("path must name a file"))
+      val nullRes = PersistedJson.writeAtomically(null, "{}")
+      assert(nullRes == Left("path must name a file"))
+
+      val target   = tempRoot.resolve("state.json")
+      val existing = tempRoot.resolve("pre-existing.tmp")
+      Files.writeString(existing, "do-not-delete")
+      val writeRes = PersistedJson.writeAtomically(target, "{}", (_, _) => existing)
+      assert(writeRes.isLeft)
+      assert(Files.exists(existing))
+      assert(Files.readString(existing) == "do-not-delete")
+
+    test(
+      "StatePathResolver rejects trailing slashes and null while keeping absolute path diagnostic"
+    ):
+      val tempRoot = tempDirectory("core-state-path-trailing")
+      assert(StatePathResolver.resolve("state.json/", tempRoot).left.exists(
+        _.message == "state path must be a filename in the current working directory"
+      ))
+      assert(StatePathResolver.resolve("state.json///", tempRoot).isLeft)
+      assert(StatePathResolver.resolve(null, tempRoot).isLeft)
+      assert(StatePathResolver.resolve("/tmp/state.json", tempRoot).left.exists(
+        _.message == "absolute state paths are not allowed"
+      ))
+
+    test(
+      "StatefulRunTracker.onTerminal serializes SavingState events with concurrent prepareOne forks"
+    ):
+      val tempRoot  = tempDirectory("core-stateful-event-serial")
+      val stateFile = "serial.state.json"
+      val config    = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+      val inHandler = new java.util.concurrent.atomic.AtomicInteger(0)
+      val overlap   = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val sawSaving = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val observer  = new InstallerEventObserver:
+        def onEvent(event: InstallerEvent): Unit =
+          if inHandler.incrementAndGet() > 1 then overlap.set(true)
+          try
+            event match
+              case InstallerEvent.ToolPhaseChanged(_, InstallerPhase.SavingState, _) =>
+                sawSaving.set(true)
+                Thread.sleep(5)
+              case _ => Thread.sleep(2)
+          finally
+            val _ = inHandler.decrementAndGet()
+
+      val service = statefulService(tempRoot, RoutingBinaryDownloadClient.success)
+      val result  = service.applyWithEvents(
+        applyOptions(config).copy(applyParallelism = parallelism(2)),
+        observer
+      )
+      assert(result.status == InstallerRunStatus.Succeeded)
+      assert(sawSaving.get())
+      assert(!overlap.get())
+
+    test("stateful apply strips signed CDN redirect query tokens before persisting apply state"):
+      val tempRoot  = tempDirectory("core-stateful-strip-redirect-query")
+      val stateFile = "signed-redirect.state.json"
+      val config    = writeConfig(tempRoot, twoToolYaml(tempRoot, stateFile))
+      val signedUrl =
+        "https://objects.example.invalid/bin?X-Amz-Signature=secret-sig-123&sig=azure-sas-456"
+      val client = new BinaryDownloadClient:
+        def downloadArtifactWithProvenance(
+            url: String,
+            progressObserver: BinaryDownloadProgressObserver
+        ): Either[BinaryDownloadError, BinaryDownloadArtifact] =
+          val bytes = s"bytes-$url".getBytes(StandardCharsets.UTF_8)
+          val file  = Files.createTempFile(tempRoot, "artifact-", ".bin")
+          Files.write(file, bytes)
+          val provenance = UrlProvenance(
+            initialUrl = url,
+            finalUrl = signedUrl,
+            redirects = Vector(UrlRedirectHop(url, signedUrl, 302))
+          )
+          Right(BinaryDownloadArtifact(
+            file,
+            provenance,
+            binstaller.config.Sha256Digest.trusted(sha256(bytes)),
+            bytes.length.toLong
+          ))
+
+      val service = statefulService(tempRoot, client)
+      val result  = service.apply(applyOptions(config))
+      assert(result.status == InstallerRunStatus.Succeeded)
+
+      val rawState = Files.readString(tempRoot.resolve(stateFile))
+      assert(!rawState.contains("X-Amz-Signature"))
+      assert(!rawState.contains("secret-sig-123"))
+      assert(!rawState.contains("azure-sas-456"))
+      assert(rawState.contains("https://objects.example.invalid/bin"))

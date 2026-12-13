@@ -31,7 +31,7 @@ object ToolName:
    * The profile name shares this rule but is not a tool name, so each caller names its own subject.
    */
   private[config] def unsafeNameReason(value: String): Option[String] =
-    if value.trim.isEmpty then Some("must not be empty")
+    if value == null || value.trim.isEmpty then Some("must not be empty")
     else if value.exists(Character.isISOControl) then Some("must not contain control characters")
     else if value.contains('/') || value.contains('\\') then
       Some("must not contain path separators")

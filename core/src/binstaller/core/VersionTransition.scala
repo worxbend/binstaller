@@ -33,8 +33,16 @@ object VersionTransition:
 
   /** Render a transition in `tool: prev -> target (outcome)` form. */
   def render(transition: VersionTransition): String =
-    val previous = RenderSafety.terminalLine(transition.previousVersion.getOrElse("none"))
-    val target   = RenderSafety.terminalLine(transition.targetVersion)
+    render(transition, SensitiveValueRedactions.empty)
+
+  /** Render a transition in `tool: prev -> target (outcome)` form with redactions applied. */
+  def render(
+      transition: VersionTransition,
+      redactions: SensitiveValueRedactions
+  ): String =
+    val previous =
+      RenderSafety.terminalLine(transition.previousVersion.getOrElse("none"), redactions)
+    val target = RenderSafety.terminalLine(transition.targetVersion, redactions)
     s"${transition.toolName}: $previous -> $target (${outcomeLabel(transition.outcome)})"
 
   /** Stable lowercase label for a transition outcome. */

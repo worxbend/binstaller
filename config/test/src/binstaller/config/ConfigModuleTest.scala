@@ -910,6 +910,69 @@ object ConfigModuleTest extends TestSuite:
         "spec.versions.c-ver"
       ))
 
+    test(
+      "ProfileValidator does not leak <invalid> sentinel when plan entry name fails decoding alongside bad versionRef or sudo symlink"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: sentinel-guard
+                   |spec:
+                   |  policy:
+                   |    appsDir: "${HOME}/.apps"
+                   |    allowSudoSymlinks: false
+                   |  vars: {}
+                   |  versions:
+                   |    known: "1.0.0"
+                   |  plan:
+                   |    - name: "../bad"
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: missing
+                   |        installDir: "${appsDir}/alpha"
+                   |        download:
+                   |          url: https://example.invalid/alpha
+                   |          filename: alpha
+                   |        executables:
+                   |          - path: bin/alpha
+                   |        symlinks:
+                   |          - path: /usr/local/bin/alpha
+                   |            target: bin/alpha
+                   |            sudo: true
+                   |""".stripMargin
+      val errors = validationErrors(yaml)
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.versionRef" && e.message.contains("plan entry 0")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[0].sudo" && e.message.contains("plan entry 0")
+      ))
+      assert(!errors.exists(_.message.contains("<invalid>")))
+
+    test("config smart constructors, ConfigModule.loadString, and ConfigLoadError.renderLines"):
+      assert(Sha256Digest.fromString(null).isLeft)
+      assert(ToolName.fromString(null).isLeft)
+      assert(ExecutableMode.fromString(null).isLeft)
+      assert(ExecutableMode.fromString("0755").map(_.value) == Right("0755"))
+      assert(ExecutableMode.fromString("0789").isLeft)
+      assert(ExecutableMode.fromString("755").isLeft)
+      assert(ExecutableMode.fromString("1755").isLeft)
+      assert(ConfigModule.loadString(null) ==
+        Left(ConfigLoadError.ParseFailed("YAML document must not be null")))
+      assert(
+        ConfigLoadError.renderLines(ConfigLoadError.ParseFailed("bad yaml")) ==
+          Vector("config parse failed: bad yaml")
+      )
+      assert(
+        ConfigLoadError.renderLines(ConfigLoadError.ReadFailed(Path.of("a.yaml"), "missing")) ==
+          Vector("config read failed for a.yaml: missing")
+      )
+      assert(
+        ConfigLoadError.renderLines(
+          ConfigLoadError.ValidationFailed(Vector(ValidationError("spec.plan", "boom")))
+        ) == Vector("spec.plan: boom")
+      )
+
   private def validationErrors(yaml: String): Vector[ValidationError] =
     ConfigModule.loadString(yaml) match
       case Left(ConfigLoadError.ValidationFailed(errors)) => errors

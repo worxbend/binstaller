@@ -144,13 +144,18 @@ private[core] object VersionOrdering:
     case (None, None)                    => VersionOrder.Equal
     case (None, Some(_))                 => VersionOrder.Greater
     case (Some(_), None)                 => VersionOrder.Less
-    case (Some(leftIds), Some(rightIds)) =>
-      leftIds.map(Some(_)).zipAll(rightIds.map(Some(_)), None, None).collectFirst:
-        case (None, Some(_))                                    => VersionOrder.Less
-        case (Some(_), None)                                    => VersionOrder.Greater
-        case (Some(leftId), Some(rightId)) if leftId != rightId =>
-          compareIdentifier(leftId, rightId)
-      .getOrElse(VersionOrder.Equal)
+    case (Some(leftIds), Some(rightIds)) => leftIds.iterator
+        .map(Some(_))
+        .zipAll(rightIds.iterator.map(Some(_)), None, None)
+        .map:
+          case (None, Some(_))               => VersionOrder.Less
+          case (Some(_), None)               => VersionOrder.Greater
+          case (Some(leftId), Some(rightId)) =>
+            if leftId == rightId then VersionOrder.Equal
+            else compareIdentifier(leftId, rightId)
+          case (None, None) => VersionOrder.Equal
+        .find(_ != VersionOrder.Equal)
+        .getOrElse(VersionOrder.Equal)
 
   private def parseNumericIdentifier(id: String): Option[BigInt] =
     if id.nonEmpty && id.forall(c => c >= '0' && c <= '9') then Some(BigInt(id))

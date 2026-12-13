@@ -951,3 +951,107 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val rawLock = Files.readString(lockPath)
       assert(!rawLock.contains("ephemeral-token"))
       assert(!rawLock.contains("X-Amz-Signature"))
+
+    test("VersionOrdering compares remaining prerelease identifiers after numerically equal ones"):
+      assert(VersionOrdering.compare("1.0.0-01.2", "1.0.0-1.3") == VersionOrder.Less)
+      assert(VersionOrdering.compare("1.0.0-01.3", "1.0.0-1.2") == VersionOrder.Greater)
+      assert(VersionOrdering.compare("1.0.0-01.2", "1.0.0-1") == VersionOrder.Greater)
+      assert(VersionOrdering.compare("1.0.0-1", "1.0.0-01.2") == VersionOrder.Less)
+      assert(VersionOrdering.compare("1.0.0-01", "1.0.0-1") == VersionOrder.Equal)
+
+    test(
+      "Sha256SumChecksumFile deduplicates identical basename lines, skips blank filenames, distinguishes exact conflicts, and caps ambiguity lists"
+    ):
+      val shaA = "a" * 64
+      val shaB = "b" * 64
+      // 1) Duplicate identical lines resolve to Found for both exact and basename lookup.
+      val dupLines = s"$shaA  ./tool.tar.gz\n$shaA  ./tool.tar.gz\n"
+      val dupIdx   = Sha256SumChecksumFile.index(dupLines)
+      assert(dupIdx.find("./tool.tar.gz") == Sha256SumChecksumFile.Lookup.Found(digest(shaA)))
+      assert(dupIdx.find("tool.tar.gz") == Sha256SumChecksumFile.Lookup.Found(digest(shaA)))
+
+      // 2) Digest-only lines followed by whitespace or '*' do not index empty filename "".
+      val blankIdx = Sha256SumChecksumFile.index(s"$shaA   \n$shaB  *\n$shaA  ok.bin\n")
+      assert(blankIdx.find("") == Sha256SumChecksumFile.Lookup.NotFound)
+      assert(blankIdx.find("ok.bin") == Sha256SumChecksumFile.Lookup.Found(digest(shaA)))
+
+      // 3) Conflicting digests for the same path return Conflicting, not misleading Ambiguous.
+      val conflictIdx = Sha256SumChecksumFile.index(s"$shaA  ./tool.tar.gz\n$shaB  ./tool.tar.gz\n")
+      assert(conflictIdx.find("./tool.tar.gz") ==
+        Sha256SumChecksumFile.Lookup.Conflicting("./tool.tar.gz"))
+      assert(conflictIdx.find("tool.tar.gz") ==
+        Sha256SumChecksumFile.Lookup.Conflicting("./tool.tar.gz"))
+
+      // 4) RemoteArtifactResolver renders Conflicting without "set checksum.discover.file" and caps >5 ambiguous paths.
+      val manyPaths = (1 to 7).map(i => s"$shaA  dir$i/tool.tar.gz").mkString("\n")
+      val resolver  = RemoteArtifactResolver(new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          val body =
+            if url.endsWith("/CONFLICT") then s"$shaA  tool.tar.gz\n$shaB  tool.tar.gz\n"
+            else manyPaths
+          Right(HttpTextResponse(body, UrlProvenance.direct(url))))
+      val ctx          = TemplateContext(Map.empty, ResolvedVersion.Concrete("1.0.0"))
+      val conflictSpec = binstaller.config.ChecksumSpec.discovery(
+        ChecksumAlgorithm.Sha256,
+        binstaller.config.ChecksumDiscoverySpec(
+          binstaller.config.ChecksumDiscoveryKind.Sha256Sum,
+          "https://example.invalid/CONFLICT",
+          Some("tool.tar.gz")
+        )
+      )
+      val conflictRes = resolver.resolveDiscoveredChecksum(
+        conflictSpec,
+        conflictSpec.discover.get,
+        "spec.plan[0].spec.download",
+        ctx,
+        ResolvedValue.valid("tool.tar.gz")
+      )
+      assert(conflictRes.errors.exists(_.message.contains("conflicting sha256sum digests")))
+      assert(!conflictRes.errors.exists(_.message.contains("set checksum.discover.file")))
+
+      val ambigSpec = binstaller.config.ChecksumSpec.discovery(
+        ChecksumAlgorithm.Sha256,
+        binstaller.config.ChecksumDiscoverySpec(
+          binstaller.config.ChecksumDiscoveryKind.Sha256Sum,
+          "https://example.invalid/AMBIG",
+          None
+        )
+      )
+      val ambigRes = resolver.resolveDiscoveredChecksum(
+        ambigSpec,
+        ambigSpec.discover.get,
+        "spec.plan[0].spec.download",
+        ctx,
+        ResolvedValue.valid("tool.tar.gz")
+      )
+      assert(ambigRes.errors.exists(_.message.contains("and 2 more")))
+      assert(!ambigRes.errors.exists(_.message.contains("dir6/tool.tar.gz")))
+
+    test(
+      "RemoteArtifactResolver keys checksumIndexCache by requested URL even when custom HttpTextClient shares provenance.initialUrl"
+    ):
+      val shaA   = "a" * 64
+      val shaB   = "b" * 64
+      val shared = UrlProvenance.direct("https://example.invalid/shared-provenance")
+      val client = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          if url == "https://example.invalid/sums-a" then
+            Right(HttpTextResponse(s"$shaA  tool.bin\n", shared))
+          else Right(HttpTextResponse(s"$shaB  tool.bin\n", shared))
+      val resolver              = RemoteArtifactResolver(client)
+      val ctx                   = TemplateContext(Map.empty, ResolvedVersion.Concrete("1.0.0"))
+      def discover(url: String) =
+        val disc = binstaller.config.ChecksumDiscoverySpec(
+          binstaller.config.ChecksumDiscoveryKind.Sha256Sum,
+          url,
+          None
+        )
+        resolver.resolveDiscoveredChecksum(
+          binstaller.config.ChecksumSpec.discovery(ChecksumAlgorithm.Sha256, disc),
+          disc,
+          "spec.plan[0].spec.download",
+          ctx,
+          ResolvedValue.valid("tool.bin")
+        )
+      assert(discover("https://example.invalid/sums-a").value.map(_.value) == Some(digest(shaA)))
+      assert(discover("https://example.invalid/sums-b").value.map(_.value) == Some(digest(shaB)))

@@ -328,7 +328,7 @@ object InstalledMetadata:
     while end > start && value.charAt(end - 1) == ' ' do end -= 1
     value.substring(start, end)
 
-  private def normalizeRelativePath(path: Path): String =
+  private[core] def normalizeRelativePath(path: Path): String =
     path.iterator().asScala.map(_.toString).mkString("/")
 
   private def digestAll(

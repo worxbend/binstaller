@@ -28,9 +28,12 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
     val createDirectories = acc.record(
       resolveStringVector(spec.createDirectories, s"$specPath.createDirectories", localCtx)
     )
-    val download    = acc.record(resolveDownload(spec.download, specPath, localCtx))
-    val executables = acc.record(resolveExecutables(spec, specPath, localCtx))
-    val symlinks    = acc.record(resolveSymlinks(spec, specPath, localCtx, installDir))
+    val download       = acc.record(resolveDownload(spec.download, specPath, localCtx))
+    val resolvedExecs  = resolveExecutables(spec, specPath, localCtx)
+    val executables    = acc.record(ResolvedValue.sequence(resolvedExecs))
+    val validExecPaths =
+      resolvedExecs.collect { case item if item.errors.isEmpty => item.value.path }
+    val symlinks = acc.record(resolveSymlinks(spec, specPath, localCtx, installDir, validExecPaths))
     acc.recordErrors(directBinaryExecutableErrors(spec, specPath))
 
     acc.result(
@@ -73,10 +76,13 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
     val acc  = ResolvedValue.Accumulator()
     val path = s"$specPath.download"
     val url = acc.record(template.resolve(download.url, s"$path.url", PlanTemplates.httpsUrlErrors))
-    val filename = acc.record(
-      template.resolve(download.filename, s"$path.filename", ResolvedPathValidator.downloadFilename)
+    val filenameResult = template.resolve(
+      download.filename,
+      s"$path.filename",
+      ResolvedPathValidator.downloadFilename
     )
-    val checksum = acc.record(resolveChecksum(download.checksum, path, template, filename))
+    val filename = acc.record(filenameResult)
+    val checksum = acc.record(resolveChecksum(download.checksum, path, template, filenameResult))
     val archive  = acc.record(resolveArchive(download.archive, path, template))
     acc.result(ResolvedDownload(url, filename, checksum, archive))
 
@@ -84,7 +90,7 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       checksum: Option[ChecksumSpec],
       downloadPath: String,
       template: TemplateContext,
-      resolvedFilename: String
+      resolvedFilename: ResolvedValue[String]
   ): ResolvedValue[Option[ResolvedChecksum]] = checksum match
     case None        => ResolvedValue.valid(None)
     case Some(value) => value.source match
@@ -113,13 +119,15 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
         value.extract.files,
         s"$downloadPath.archive.extract.files",
         template,
+        ResolvedPathValidator.archiveFileSourcePath,
         ResolvedPathValidator.installRelativePath
       ))
       val directories = acc.record(resolveExtractMappings(
         value.extract.directories,
         s"$downloadPath.archive.extract.directories",
         template,
-        ResolvedPathValidator.archivePath
+        ResolvedPathValidator.archivePath,
+        ResolvedPathValidator.archiveTargetPath
       ))
       acc.result(Some(ResolvedArchive(value, files, directories)))
 
@@ -129,7 +137,8 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       mappings: Vector[ExtractMapping],
       path: String,
       template: TemplateContext,
-      validatePath: (String, String, String) => Vector[ValidationError]
+      validateFrom: (String, String, String) => Vector[ValidationError],
+      validateTo: (String, String, String) => Vector[ValidationError]
   ): ResolvedValue[Vector[ResolvedExtractMapping]] =
     val resolved = mappings.zipWithIndex.map:
       case (mapping, index) =>
@@ -137,10 +146,10 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
         val fromPath = s"$path[$index].from"
         val toPath   = s"$path[$index].to"
         val from     = acc.record(
-          template.resolve(mapping.from, fromPath, validatePath(_, _, "archive source"))
+          template.resolve(mapping.from, fromPath, validateFrom(_, _, "archive source"))
         )
         val to = acc.record(
-          template.resolve(mapping.to, toPath, validatePath(_, _, "archive target"))
+          template.resolve(mapping.to, toPath, validateTo(_, _, "archive target"))
         )
         acc.result(ResolvedExtractMapping(from, to))
     ResolvedValue.sequence(resolved)
@@ -149,23 +158,22 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
       spec: BinaryToolSpec,
       specPath: String,
       template: TemplateContext
-  ): ResolvedValue[Vector[ResolvedExecutable]] =
-    val resolved = spec.executables.zipWithIndex.map:
-      case (executable, index) =>
-        val path  = s"$specPath.executables[$index].path"
-        val value = template.resolve(
-          executable.path,
-          path,
-          ResolvedPathValidator.installRelativePath(_, _, "executable path")
-        )
-        ResolvedValue(ResolvedExecutable(value.value, executable.mode), value.errors)
-    ResolvedValue.sequence(resolved)
+  ): Vector[ResolvedValue[ResolvedExecutable]] = spec.executables.zipWithIndex.map:
+    case (executable, index) =>
+      val path  = s"$specPath.executables[$index].path"
+      val value = template.resolve(
+        executable.path,
+        path,
+        ResolvedPathValidator.installRelativePath(_, _, "executable path")
+      )
+      ResolvedValue(ResolvedExecutable(value.value, executable.mode), value.errors)
 
   private def resolveSymlinks(
       spec: BinaryToolSpec,
       specPath: String,
       template: TemplateContext,
-      installDir: String
+      installDir: String,
+      executablePaths: Vector[String]
   ): ResolvedValue[Vector[ResolvedSymlink]] =
     val resolved = spec.symlinks.zipWithIndex.map:
       case (symlink, index) =>
@@ -185,9 +193,19 @@ private[core] final class ToolSpecResolver(remoteResolver: RemoteArtifactResolve
         val resolvedSymlink =
           ResolvedSymlink(acc.record(path), acc.record(target), symlink.privilege)
         // Comparing the ends means anything only once each end resolved on its own.
-        if path.errors.isEmpty && target.errors.isEmpty then
-          acc.recordErrors(
+        val distinctErrors =
+          if path.errors.isEmpty && target.errors.isEmpty then
             ResolvedPathValidator.distinctSymlinkEnds(resolvedSymlink, pathPath, installDir)
+          else Vector.empty
+        acc.recordErrors(distinctErrors)
+        if path.errors.isEmpty && distinctErrors.isEmpty then
+          acc.recordErrors(
+            ResolvedPathValidator.symlinkExecutableCollision(
+              resolvedSymlink,
+              pathPath,
+              installDir,
+              executablePaths
+            )
           )
         acc.result(resolvedSymlink)
     ResolvedValue.sequence(resolved)

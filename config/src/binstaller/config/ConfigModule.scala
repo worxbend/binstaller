@@ -29,6 +29,17 @@ enum ConfigLoadError:
   case ParseFailed(message: String)
   case ValidationFailed(errors: Vector[ValidationError])
 
+/** Rendering helpers for profile load failures. */
+object ConfigLoadError:
+
+  /** Render a config load failure into concise user-facing lines. */
+  def renderLines(error: ConfigLoadError): Vector[String] = error match
+    case ConfigLoadError.ValidationFailed(errors) =>
+      errors.map(error => s"${error.path}: ${error.message}")
+    case ConfigLoadError.ReadFailed(path, message) =>
+      Vector(s"config read failed for $path: $message")
+    case ConfigLoadError.ParseFailed(message) => Vector(s"config parse failed: $message")
+
 /** A manifest validation error with a YAML-like path suitable for CLI display. */
 final case class ValidationError(path: String, message: String)
 
@@ -324,8 +335,16 @@ object ExecutableMode:
    * codebase that returns `Either` for every other expected failure.
    */
   def fromString(value: String): Either[String, ExecutableMode] =
-    if value.matches("0[0-7]{3}") then Right(ExecutableMode(value))
+    if value != null && isValidOctalMode(value) then Right(ExecutableMode(value))
     else Left("mode must be a four-digit octal string")
+
+  private def isValidOctalMode(value: String): Boolean = value.length == 4 &&
+    value.charAt(0) == '0' &&
+    isOctalDigit(value.charAt(1)) &&
+    isOctalDigit(value.charAt(2)) &&
+    isOctalDigit(value.charAt(3))
+
+  private def isOctalDigit(ch: Char): Boolean = ch >= '0' && ch <= '7'
 
 /** Whether a symlink is created by the user process or through the sudo boundary. */
 enum SymlinkPrivilege:

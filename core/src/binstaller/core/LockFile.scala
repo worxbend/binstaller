@@ -129,12 +129,18 @@ object LockFile:
   /** JSON codec for complete lock files. */
   given ReadWriter[LockFile] = macroRW
 
-/** Boundary for loading and atomically saving lock files. */
+/**
+ * Boundary for loading and atomically saving lock files.
+ *
+ * Core normalizes lock-file paths via `toAbsolutePath.normalize()` before calling [[load]] and
+ * [[save]], so implementations keyed by `Path` (such as in-memory test stores) observe consistent
+ * keys across `lock` and `--locked` `plan`/`apply`.
+ */
 trait LockFileStore:
-  /** Load a lock file. */
+  /** Load a lock file from a normalized absolute path. */
   def load(path: Path): Either[LockFileError, LockFile]
 
-  /** Persist a lock file atomically where supported by the filesystem. */
+  /** Persist a lock file atomically to a normalized absolute path where supported. */
   def save(path: Path, lockFile: LockFile): Either[LockFileError, Unit]
 
 /** Lock-file storage constructors. */

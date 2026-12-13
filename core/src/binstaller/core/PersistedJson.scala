@@ -20,6 +20,7 @@ import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
 import scala.util.Using
+import scala.util.control.NonFatal
 import upickle.default.Reader
 import upickle.default.read
 
@@ -73,25 +74,28 @@ private[core] object PersistedJson:
       contents: String,
       temporaryPath: (Path, Path) => Path = uniqueTemporaryPath
   ): Either[String, Unit] =
-    val parent = SafePaths.parentOrCwd(path)
-    val temp   = temporaryPath(parent, path)
-    Try:
-      Files.createDirectories(parent)
-      val _ = Files.writeString(
-        temp,
-        contents,
-        StandardOpenOption.CREATE_NEW,
-        StandardOpenOption.WRITE
-      )
-      val _ = SafePaths.moveReplacing(temp, path)
-    match
-      case Success(_)     => Right(())
-      case Failure(error) =>
-        val _ = Try(Files.deleteIfExists(temp))
-        Left(Diagnostics.describe(error))
+    if path == null || Option(path.getFileName).isEmpty then Left("path must name a file")
+    else
+      val parent    = SafePaths.parentOrCwd(path)
+      val temp      = temporaryPath(parent, path)
+      var ownedTemp = Option.empty[Path]
+      try
+        Files.createDirectories(parent)
+        val output =
+          Files.newOutputStream(temp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        ownedTemp = Some(temp)
+        Using.resource(output)(_.write(contents.getBytes(StandardCharsets.UTF_8)))
+        val _ = SafePaths.moveReplacing(temp, path)
+        ownedTemp = None
+        Right(())
+      catch case NonFatal(error) => Left(Diagnostics.describe(error))
+      finally
+        ownedTemp.foreach: p =>
+          val _ = Try(Files.deleteIfExists(p))
 
   private def uniqueTemporaryPath(parent: Path, target: Path): Path =
-    parent.resolve(s".${target.getFileName}.tmp-${UUID.randomUUID()}")
+    val fileName = Option(target.getFileName).fold("file")(_.toString)
+    parent.resolve(s".$fileName.tmp-${UUID.randomUUID()}")
 
   private object DecodeFailure:
 

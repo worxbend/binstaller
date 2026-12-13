@@ -1027,6 +1027,48 @@ object HttpClientTest extends TestSuite with CoreTestSupport:
       assert(timedEvents.collect { case a: BinaryDownloadProgress.Advanced => a.downloadedBytes } ==
         Vector(1L, 2L, 3L))
 
+    test("JdkBinaryDownloadClient strips signed CDN redirect query tokens from progress events"):
+      val initialUrl = "https://example.invalid/release/alpha"
+      val signedUrl  =
+        "https://objects.example.invalid/alpha.bin?X-Amz-Signature=secret-sig&sig=sas-tok"
+      val redirectResponse = FakeHttpResponse[InputStream](
+        initialUrl,
+        302,
+        ByteArrayInputStream(Array.emptyByteArray),
+        Map("Location" -> Vector(signedUrl))
+      )
+      val payloadResponse = FakeHttpResponse[InputStream](
+        signedUrl,
+        200,
+        ByteArrayInputStream("payload".getBytes(StandardCharsets.UTF_8)),
+        Map("Content-Length" -> Vector("7"))
+      )
+      val artifacts = ScopedArtifacts("http-progress-strip-query")
+      val client    = JdkBinaryDownloadClient(
+        RoutingHttpClient(redirectResponse, payloadResponse),
+        BinaryDownloadLimits.default,
+        hostGuard = _ => Right(()),
+        artifactFiles = artifacts.files
+      )
+      val events = scala.collection.mutable.ArrayBuffer.empty[BinaryDownloadProgress]
+      val res    = client.downloadArtifactWithProvenance(
+        initialUrl,
+        progress => { val _ = events += progress }
+      )
+      res match
+        case Right(artifact) =>
+          try
+            assert(events.nonEmpty)
+            val urls = events.map:
+              case BinaryDownloadProgress.Started(u, _)     => u
+              case BinaryDownloadProgress.Advanced(u, _, _) => u
+              case BinaryDownloadProgress.Finished(u, _, _) => u
+            assert(urls.forall(_ == "https://objects.example.invalid/alpha.bin"))
+            assert(!urls.exists(_.contains("X-Amz-Signature")))
+            assert(!urls.exists(_.contains("sas-tok")))
+          finally artifact.close()
+        case Left(error) => abort(s"expected successful download, got $error")
+
   /** Artifact files in a directory of this test's own, recording each artifact created there. */
   private final class ScopedArtifacts(name: String):
     private val created = ConcurrentLinkedQueue[Path]()

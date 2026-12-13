@@ -11,10 +11,11 @@ private[config] object ProfileValidator:
     def isPlaceholder(path: String): Boolean =
       failedDecoderPaths.exists(ManifestPath.isAtOrUnder(path, _))
     val versionRefErrors =
-      if isPlaceholder("spec.versions") then Vector.empty else unknownVersionRefErrors(profile)
+      if isPlaceholder("spec.versions") then Vector.empty
+      else unknownVersionRefErrors(profile, isPlaceholder)
     val sudoErrors =
       if isPlaceholder("spec.policy.allowSudoSymlinks") then Vector.empty
-      else sudoSymlinkErrors(profile)
+      else sudoSymlinkErrors(profile, isPlaceholder)
     val errors = metadataNameErrors(profile) ++
       duplicateToolNameErrors(profile, isPlaceholder) ++
       versionRefErrors ++
@@ -44,26 +45,40 @@ private[config] object ProfileValidator:
         ValidationError("spec.plan", s"duplicate tool name '$name'")
 
   private def unknownVersionRefErrors(
-      profile: BinaryDistributionProfile
+      profile: BinaryDistributionProfile,
+      isPlaceholder: String => Boolean
   ): Vector[ValidationError] =
     val versionNames = profile.spec.versions.keySet
     profile.spec.plan.zipWithIndex.collect:
       case (entry, index) if !versionNames(entry.spec.versionRef) =>
+        val subject = planEntrySubject(entry, index, isPlaceholder)
         ValidationError(
           s"spec.plan[$index].spec.versionRef",
-          s"tool '${entry.name}' references unknown version '${entry.spec.versionRef}'"
+          s"$subject references unknown version '${entry.spec.versionRef}'"
         )
 
-  private def sudoSymlinkErrors(profile: BinaryDistributionProfile): Vector[ValidationError] =
-    profile.spec.policy.allowSudoSymlinks match
-      case PolicyOverride.Enabled  => Vector.empty
-      case PolicyOverride.Disabled => profile.spec.plan.zipWithIndex.flatMap:
-          case (entry, entryIndex) => entry.spec.symlinks.zipWithIndex.collect:
-              case (symlink, symlinkIndex) if symlink.privilege == SymlinkPrivilege.Sudo =>
-                ValidationError(
-                  s"spec.plan[$entryIndex].spec.symlinks[$symlinkIndex].sudo",
-                  sudoSymlinkPolicyMessage(profile, entry.name)
-                )
+  private def sudoSymlinkErrors(
+      profile: BinaryDistributionProfile,
+      isPlaceholder: String => Boolean
+  ): Vector[ValidationError] = profile.spec.policy.allowSudoSymlinks match
+    case PolicyOverride.Enabled  => Vector.empty
+    case PolicyOverride.Disabled => profile.spec.plan.zipWithIndex.flatMap:
+        case (entry, entryIndex) =>
+          val subject = planEntrySubject(entry, entryIndex, isPlaceholder)
+          entry.spec.symlinks.zipWithIndex.collect:
+            case (symlink, symlinkIndex) if symlink.privilege == SymlinkPrivilege.Sudo =>
+              ValidationError(
+                s"spec.plan[$entryIndex].spec.symlinks[$symlinkIndex].sudo",
+                sudoSymlinkPolicyMessage(profile, subject)
+              )
+
+  private def planEntrySubject(
+      entry: PlanEntry,
+      index: Int,
+      isPlaceholder: String => Boolean
+  ): String =
+    if isPlaceholder(ManifestPath.planEntryName(index)) then s"plan entry $index"
+    else s"tool '${entry.name}'"
 
   // A selector outside the vocabulary equals no host, so its entry would be left out of every
   // plan without a message.
@@ -84,11 +99,10 @@ private[config] object ProfileValidator:
 
   private def sudoSymlinkPolicyMessage(
       profile: BinaryDistributionProfile,
-      toolName: ToolName
+      subject: String
   ): String = profile.spec.policy.mode match
-    case PolicyMode.Strict =>
-      s"strict-policy[sudo-symlink]: tool '$toolName' uses a sudo symlink; " +
+    case PolicyMode.Strict => s"strict-policy[sudo-symlink]: $subject uses a sudo symlink; " +
         "suggestion[allow-sudo-symlinks]: set spec.policy.allowSudoSymlinks: true " +
         "only for reviewed system symlinks"
     case PolicyMode.Developer =>
-      s"tool '$toolName' uses a sudo symlink but policy.allowSudoSymlinks is false"
+      s"$subject uses a sudo symlink but policy.allowSudoSymlinks is false"

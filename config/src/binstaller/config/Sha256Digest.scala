@@ -23,7 +23,7 @@ object Sha256Digest:
 
   /** Parse 64 hexadecimal characters, in either case, into a lowercase digest. */
   def fromString(value: String): Either[String, Sha256Digest] =
-    if value.length != 64 then Left(invalidMessage)
+    if value == null || value.length != 64 then Left(invalidMessage)
     else
       var index        = 0
       var hasUppercase = false

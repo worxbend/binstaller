@@ -121,17 +121,19 @@ private[core] object StatefulApplyRunner:
           eventContext
         )
       val pendingPlan = plan.copy(tools = pendingTools)
-      val tracker     = StatefulRunTracker(session, plan.redactions, eventContext)
-      val result      = installer.installPlanWithObserver(
-        pendingPlan,
-        session.options.verboseOutput,
-        tracker.onTerminal,
-        eventContext,
-        session.options.applyParallelism,
-        session.options.forceInstalled,
+      val tracker     = StatefulRunTracker(session, plan.redactions)
+      val context     = ApplyRunContext(
+        policy = pendingPlan.policy,
+        redactions = pendingPlan.redactions,
+        verboseOutput = session.options.verboseOutput,
+        eventContext = eventContext,
+        applyParallelism = session.options.applyParallelism,
+        forceInstalled = session.options.forceInstalled,
         stateFilePath = Some(safeStatePath),
+        terminalObserver = tracker.onTerminal,
         onVerifiedSkip = tracker.recordVerifiedSkip
       )
+      val result = installer.installPlanWithContext(pendingPlan, context)
 
       // Persist state when --reset-state was requested or when on-disk skips verified tools as
       // already installed (including after an earlier tool failed under continueOnError) unless a
@@ -151,8 +153,7 @@ private[core] object StatefulApplyRunner:
 
   private final class StatefulRunTracker(
       session: StatefulRunSession,
-      redactions: SensitiveValueRedactions,
-      eventContext: InstallerEventContext
+      redactions: SensitiveValueRedactions
   ):
     private var currentState      = session.initialState
     private var stateDirty        = session.options.resetState == ResetState.Enabled
@@ -175,8 +176,11 @@ private[core] object StatefulApplyRunner:
         )
         stateDirty = true
 
-    def onTerminal(terminal: TerminalToolResult): Either[String, Unit] =
-      eventContext.emit(InstallerEvent.ToolPhaseChanged(
+    def onTerminal(
+        terminal: TerminalToolResult,
+        activeEventContext: InstallerEventContext
+    ): Either[String, Unit] =
+      activeEventContext.emit(InstallerEvent.ToolPhaseChanged(
         terminal.toolName,
         InstallerPhase.SavingState,
         _
@@ -216,6 +220,7 @@ private[core] object StatefulApplyRunner:
         // release, but the resolved URL does. A row without a recorded download keeps skipping.
         saved.download.forall(_.initialUrl == tool.download.url) &&
         InstalledToolProbe.executablesPresent(tool, fileSystem) &&
+        InstalledToolProbe.createDirectoriesPresent(tool, fileSystem) &&
         InstalledToolProbe.symlinksMatch(tool, fileSystem) &&
         InstalledToolProbe.metadataConsistentIfPresent(tool, fileSystem)
 
@@ -226,7 +231,7 @@ private[core] object StatefulApplyRunner:
           ApplyStateToolStatus.Completed,
           Some(installDir),
           None,
-          download
+          download.map(_.withoutRedirectQueries)
         )
       case TerminalToolResult.Failed(toolName, message) =>
         ApplyStateTool(toolName, ApplyStateToolStatus.Failed, None, Some(message))

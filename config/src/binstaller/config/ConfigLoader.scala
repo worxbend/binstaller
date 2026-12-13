@@ -62,7 +62,8 @@ private[config] object ConfigLoader:
   // snakeyaml checks its code-point limit only when it fetches the next token, so one long token
   // is scanned in full, in quadratic time, before any limit applies.
   private def withinTextLimits(yaml: String): Either[ConfigLoadError, String] =
-    if codePoints(yaml) > maxYamlCodePoints then
+    if yaml == null then Left(ConfigLoadError.ParseFailed("YAML document must not be null"))
+    else if codePoints(yaml) > maxYamlCodePoints then
       Left(ConfigLoadError.ParseFailed(
         s"YAML document exceeds the limit of $maxYamlCodePoints code points"
       ))

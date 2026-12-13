@@ -132,23 +132,35 @@ private[core] object StatePathResolver:
     options.statePath.orElse(plan.policy.stateFile)
 
   def resolve(rawPath: String, cwd: Path): Either[ApplyStateError.InvalidPath, Path] =
-    if rawPath.trim.isEmpty then invalid(rawPath, "state filename must not be empty")
+    for
+      _ <- PathSyntaxRules.validate(rawPath).left
+        .map(violation =>
+          ApplyStateError.InvalidPath(
+            rawPath,
+            s"state filename ${violation.message}"
+          ): ApplyStateError.InvalidPath
+        )
+      path     <- parsePath(rawPath)
+      resolved <- resolveInCwd(rawPath, path, cwd)
+    yield resolved
+
+  private def parsePath(rawPath: String): Either[ApplyStateError.InvalidPath, Path] =
+    try Right(Path.of(rawPath))
+    catch case error: InvalidPathException => invalid(rawPath, error.getReason)
+
+  private def resolveInCwd(
+      rawPath: String,
+      path: Path,
+      cwd: Path
+  ): Either[ApplyStateError.InvalidPath, Path] =
+    if path.isAbsolute then invalid(rawPath, "absolute state paths are not allowed")
+    else if rawPath.contains('/') || path.getNameCount != 1 then
+      invalid(rawPath, "state path must be a filename in the current working directory")
     else
-      PathSyntaxRules.validate(rawPath) match
-        case Left(violation) => invalid(rawPath, s"state filename ${violation.message}")
-        case Right(())       =>
-          try
-            val path = Path.of(rawPath)
-            if path.isAbsolute then invalid(rawPath, "absolute state paths are not allowed")
-            else if path.getNameCount != 1 then
-              invalid(rawPath, "state path must be a filename in the current working directory")
-            else
-              val normalizedCwd = cwd.toAbsolutePath.normalize()
-              val resolved      = normalizedCwd.resolve(path).normalize()
-              if resolved.getParent == normalizedCwd then Right(resolved)
-              else invalid(rawPath, "state path must stay in the current working directory")
-          catch
-            case error: InvalidPathException => invalid(rawPath, error.getReason)
+      val normalizedCwd = cwd.toAbsolutePath.normalize()
+      val resolved      = normalizedCwd.resolve(path).normalize()
+      if resolved.getParent == normalizedCwd then Right(resolved)
+      else invalid(rawPath, "state path must stay in the current working directory")
 
   private def invalid(
       path: String,

@@ -54,6 +54,18 @@ private[core] object InstalledToolProbe:
   def executablesPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
     verifyExecutablesUnder(tool, Path.of(tool.installDir), fileSystem).isRight
 
+  /** Whether every declared `createDirectories` entry exists as a non-symlink directory. */
+  def createDirectoriesPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
+    if tool.createDirectories.isEmpty then true
+    else
+      val normalizedRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
+      if fileSystem.isSymbolicLink(normalizedRoot) then false
+      else
+        tool.createDirectories.forall: relative =>
+          SafePaths.resolveInsideNormalized(normalizedRoot, relative).exists: dir =>
+            !SafePaths.hasSymlinkSegmentWith(normalizedRoot, dir, fileSystem.isSymbolicLink) &&
+              fileSystem.isDirectory(dir)
+
   /** Whether every declared symlink resolves to its expected target under `tool.installDir`. */
   def symlinksMatch(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
     val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
@@ -118,21 +130,40 @@ private[core] object InstalledToolProbe:
   ): Boolean =
     val declaredPaths = tool.executables.iterator.map(_.path) ++
       tool.download.archive.iterator.flatMap(_.files.iterator).map(_.to)
-    val remaining = mutable.HashSet.empty[String]
-    var allValid  = true
+    val remainingFiles = mutable.HashSet.empty[String]
+    var allValid       = true
     while declaredPaths.hasNext && allValid do
       InstalledMetadata.normalizeRelativePathString(declaredPaths.next()) match
-        case Some(normalized) => val _ = remaining.add(normalized)
+        case Some(normalized) => val _ = remainingFiles.add(normalized)
         case None             => allValid = false
+
+    val declaredDirs = tool.download.archive.iterator.flatMap(_.directories.iterator).map(_.to)
+    val remainingDirPrefix = mutable.HashSet.empty[String]
+    var requiresAnyFile    = false
+    while declaredDirs.hasNext && allValid do
+      RelativeInstallPath.fromString(declaredDirs.next(), allowCurrentDirectory = true) match
+        case Left(_)          => allValid = false
+        case Right(validated) =>
+          if validated.path.toString.isEmpty then requiresAnyFile = true
+          else
+            val prefix = s"${InstalledMetadata.normalizeRelativePath(validated.path)}/"
+            val _      = remainingDirPrefix.add(prefix)
+
     if !allValid then false
-    else if remaining.isEmpty then true
+    else if requiresAnyFile && installed.fileChecksums.isEmpty then false
+    else if remainingFiles.isEmpty && remainingDirPrefix.isEmpty then true
     else
       val iter = installed.fileChecksums.iterator
-      while iter.hasNext && remaining.nonEmpty do
-        val raw = iter.next().relativePath
-        if !remaining.remove(raw) && !ArchivePathSyntax.isAlreadyNormalized(raw) then
-          InstalledMetadata.normalizeRelativePathString(raw).foreach(remaining.remove)
-      remaining.isEmpty
+      while iter.hasNext && (remainingFiles.nonEmpty || remainingDirPrefix.nonEmpty) do
+        val raw        = iter.next().relativePath
+        val normalized =
+          if ArchivePathSyntax.isAlreadyNormalized(raw) then Some(raw)
+          else InstalledMetadata.normalizeRelativePathString(raw)
+        normalized.foreach: path =>
+          val _ = remainingFiles.remove(path)
+          if remainingDirPrefix.nonEmpty then
+            remainingDirPrefix.filterInPlace(prefix => !path.startsWith(prefix))
+      remainingFiles.isEmpty && remainingDirPrefix.isEmpty
 
   private def preDownloadVersionMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.version match
@@ -145,7 +176,9 @@ private[core] object InstalledToolProbe:
     tool.download.checksum.forall(expected => installed.artifactSha256 == expected.value)
 
   private def artifactsAndLinksPresent(tool: ResolvedTool, fileSystem: InstallFileSystem): Boolean =
-    executablesPresent(tool, fileSystem) && symlinksMatch(tool, fileSystem)
+    executablesPresent(tool, fileSystem) &&
+      createDirectoriesPresent(tool, fileSystem) &&
+      symlinksMatch(tool, fileSystem)
 
   private def installedSymlinkMatches(
       installRoot: Path,

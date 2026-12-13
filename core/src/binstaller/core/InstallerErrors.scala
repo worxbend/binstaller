@@ -92,7 +92,7 @@ object ToolInstallError:
   /** Render an install failure with terminal safety and redaction applied. */
   def render(
       error: ToolInstallError,
-      redactions: SensitiveValueRedactions
+      redactions: SensitiveValueRedactions = SensitiveValueRedactions.empty
   ): String = error match
     case ToolInstallError.DownloadFailed(toolName, url, message, provenance) => detailBlock(
         s"download: $url: $message",
@@ -226,9 +226,11 @@ object ToolInstallError:
       label: String,
       provenance: Option[UrlProvenance]
   ): Vector[(String, String)] = provenance.filter(_.redirected) match
-    case Some(value) => Vector(
-        s"$label initial url" -> value.initialUrl,
-        s"$label final url"   -> value.finalUrl,
-        s"$label redirects"   -> UrlProvenance.redirectChainForDisplay(value)
+    case Some(value) =>
+      val sanitized = value.withoutRedirectQueries
+      Vector(
+        s"$label initial url" -> sanitized.initialUrl,
+        s"$label final url"   -> sanitized.finalUrl,
+        s"$label redirects"   -> UrlProvenance.redirectChainForDisplay(sanitized)
       )
     case None => Vector.empty

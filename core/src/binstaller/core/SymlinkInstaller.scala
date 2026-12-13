@@ -3,6 +3,7 @@ package binstaller.core
 import binstaller.config.PolicyOverride
 import binstaller.config.SymlinkPrivilege
 
+import java.nio.file.Files
 import java.nio.file.Path
 
 private[core] object SymlinkInstaller:
@@ -46,10 +47,38 @@ private[core] object SymlinkInstaller:
       path   <- linkPath(tool, symlink).left.map(ToolInstallError.StagingFailed(tool.name, _))
       target <- resolveSymlinkTarget(tool, symlink)
       _      <- distinctEnds(tool, symlink, path, target)
+      _      <- rejectReservedMetadataOrExecutable(tool, installRoot, path, target)
       _      <- fileSystem.createLocalSymlink(installRoot, path, target).left.map(message =>
         ToolInstallError.SymlinkFailed(tool.name, path.toString, target.toString, message)
       )
     yield ()
+
+  private def rejectReservedMetadataOrExecutable(
+      tool: ResolvedTool,
+      installRoot: Path,
+      path: Path,
+      target: Path
+  ): Either[ToolInstallError, Unit] =
+    val normalizedPath = path.toAbsolutePath.normalize()
+    if ResolvedPathValidator.isReservedMetadataPath(installRoot, normalizedPath) then
+      Left(ToolInstallError.SymlinkFailed(
+        tool.name,
+        path.toString,
+        target.toString,
+        "symlink path must not target reserved binstaller metadata"
+      ))
+    else
+      tool.executables.collectFirst:
+        case exec
+            if SafePaths.resolveInsideNormalized(installRoot, exec.path)
+              .exists(_.toAbsolutePath.normalize() == normalizedPath) =>
+          ToolInstallError.SymlinkFailed(
+            tool.name,
+            path.toString,
+            target.toString,
+            s"symlink path must not overwrite declared executable '${exec.path}'"
+          )
+      .toLeft(())
 
   private def rejectExistingDirectory(
       tool: ResolvedTool,
@@ -77,11 +106,13 @@ private[core] object SymlinkInstaller:
   ): Either[ToolInstallError, Unit] = policy.allowSudoSymlinks match
     case PolicyOverride.Disabled => Left(ToolInstallError.SudoSymlinkNotAllowed(tool.name))
     case PolicyOverride.Enabled  =>
+      val installRoot = Path.of(tool.installDir).toAbsolutePath.normalize()
       for
         path <- linkPath(tool, symlink).left
           .map(message => symlinkFailed(tool, symlink, s"sudo symlink path $message"))
         target <- resolveSymlinkTarget(tool, symlink)
         _      <- distinctEnds(tool, symlink, path, target)
+        _      <- rejectReservedMetadataOrExecutable(tool, installRoot, path, target)
         // GNU and BSD `ln -sfn <target> <path>` create `<path>/<basename(target)>` when `<path>`
         // is an existing directory instead of failing; refuse before invoking sudo.
         _ <- rejectExistingDirectory(tool, path, target, fileSystem)
@@ -112,7 +143,7 @@ private[core] object SymlinkInstaller:
       sudoCredentials: SudoCredentialProvider,
       redactions: SensitiveValueRedactions
   ): Either[ToolInstallError, Unit] =
-    val cwd = Path.of(tool.installDir).toAbsolutePath.normalize()
+    val cwd = neutralSudoCwd(tool.installDir)
     commandExecutor.run(cachedCredentialCheck(cwd)) match
       case Right(()) =>
         runSudoCommand(tool, path, target, cachedSudoSpec(cwd, path, target), commandExecutor)
@@ -155,16 +186,21 @@ private[core] object SymlinkInstaller:
               message
             ))
 
+  private def neutralSudoCwd(installDir: String): Path =
+    val root = Path.of("/")
+    if Files.isDirectory(root) then root
+    else SafePaths.parentOrCwd(Path.of(installDir).toAbsolutePath.normalize())
+
   private def cachedCredentialCheck(cwd: Path): CommandSpec = CommandSpec(
     Vector("sudo", "-n", "true"),
     cwd,
-    CommandEnvironment.baseline
+    CommandEnvironment.sudoBaseline
   )
 
   private def cachedSudoSpec(cwd: Path, path: Path, target: Path): CommandSpec = CommandSpec(
     Vector("sudo", "-n", "ln", "-sfn", target.toString, path.toString),
     cwd,
-    CommandEnvironment.baseline
+    CommandEnvironment.sudoBaseline
   )
 
   private def passwordSudoSpec(
@@ -175,7 +211,7 @@ private[core] object SymlinkInstaller:
   ): CommandSpec = CommandSpec(
     Vector("sudo", "-S", "-p", "", "ln", "-sfn", target.toString, path.toString),
     cwd,
-    CommandEnvironment.baseline,
+    CommandEnvironment.sudoBaseline,
     password.commandInput
   )
 

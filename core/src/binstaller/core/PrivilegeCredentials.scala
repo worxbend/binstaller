@@ -10,10 +10,20 @@ final case class SudoCredentialRequest(
     operation: String
 )
 
-/** Password supplied by an injected credential boundary. */
-final class SudoPassword private (private[core] val secret: SecretText):
+/**
+ * Password supplied by an injected credential boundary.
+ *
+ * Implements [[AutoCloseable]] so callers can wipe the underlying character buffer via
+ * `scala.util.Using.resource` or [[destroy]].
+ */
+final class SudoPassword private (private[core] val secret: SecretText) extends AutoCloseable:
   private[core] def commandInput: CommandInput = CommandInput.SecretLine(secret)
-  private[core] def destroy(): Unit            = secret.destroy()
+
+  /** Idempotently wipe the backing secret buffer. */
+  def destroy(): Unit = secret.destroy()
+
+  /** Alias for [[destroy]] supporting `scala.util.Using.resource`. */
+  override def close(): Unit = destroy()
 
   override def toString: String = "<redacted>"
 

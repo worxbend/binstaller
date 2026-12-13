@@ -244,7 +244,8 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
           "/usr/local/bin/alpha"
         )
       ))
-      assert(commandExecutor.commands.forall(_.env == CommandEnvironment.baseline))
+      assert(commandExecutor.commands.forall(_.env == CommandEnvironment.sudoBaseline))
+      assert(commandExecutor.commands.forall(_.cwd != installDir.toAbsolutePath.normalize()))
 
     test("sudo symlink apply requests credentials when sudo cache is unavailable"):
       val tempRoot        = tempDirectory("core-sudo-credentials")
@@ -660,3 +661,174 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       // Only `sudo -n true` and `sudo -n ln` for the first symlink ran; second was never attempted.
       assert(executor.commands.size == 2)
       assert(!executor.commands.exists(_.argv.contains(secondLink.toString)))
+
+    test(
+      "CommandEnvironment handles blank PATH, ProcessCommandExecutor resolves trusted sudo instead of decoy, and timeout reaps child"
+    ):
+      assert(CommandEnvironment.baselineFor(Map("PATH" -> "")) == Map("PATH" -> "/usr/bin:/bin"))
+      assert(CommandEnvironment.baselineFor(Map("PATH" -> "   ")) == Map("PATH" -> "/usr/bin:/bin"))
+      assert(CommandEnvironment.baselineFor(Map.empty) == Map("PATH" -> "/usr/bin:/bin"))
+      assert(CommandEnvironment.baselineFor(Map("PATH" -> "/custom/bin")) ==
+        Map("PATH" -> "/custom/bin"))
+      assert(CommandEnvironment.sudoBaseline ==
+        Map("PATH" -> CommandEnvironment.trustedSystemPath))
+
+      // Place a decoy `sudo` script in installDir and verify ProcessCommandExecutor uses the
+      // resolved trusted sudo executable rather than executing the decoy in cwd/PATH.
+      val tempRoot  = tempDirectory("core-trusted-sudo")
+      val decoyDir  = Files.createDirectory(tempRoot.resolve("decoy-bin"))
+      val decoyMark = tempRoot.resolve("decoy-ran")
+      val decoySudo = decoyDir.resolve("sudo")
+      Files.writeString(decoySudo, s"#!/bin/sh\necho pwned > '${decoyMark.toString}'\n")
+      decoySudo.toFile.setExecutable(true)
+
+      val trustedDir  = Files.createDirectory(tempRoot.resolve("trusted-bin"))
+      val trustedMark = tempRoot.resolve("trusted-ran")
+      val trustedSudo = trustedDir.resolve("sudo")
+      Files.writeString(trustedSudo, s"#!/bin/sh\necho ok > '${trustedMark.toString}'\n")
+      trustedSudo.toFile.setExecutable(true)
+
+      val resolved = TrustedExecutables.resolveSudo(Vector(
+        tempRoot.resolve("missing/sudo").toString,
+        trustedSudo.toString
+      ))
+      assert(resolved == trustedSudo.toString)
+
+      val executor = ProcessCommandExecutor(
+        java.time.Duration.ofSeconds(5),
+        resolveSudoExecutable = () => resolved
+      )
+      val secret = SecretText.fromString("decoy-guard-secret")
+      try
+        val runRes = executor.run(CommandSpec(
+          Vector("sudo", "-S", "true"),
+          decoyDir,
+          Map("PATH" -> s"${decoyDir.toString}:/usr/bin:/bin"),
+          CommandInput.SecretLine(secret)
+        ))
+        assert(runRes == Right(()))
+        assert(Files.exists(trustedMark))
+        assert(!Files.exists(decoyMark))
+      finally secret.destroy()
+
+      // Timeout kills and reaps a slow child process before returning.
+      val pidFile = tempRoot.resolve("child.pid")
+      val slowRes = CommandExecutor.processWithTimeout(java.time.Duration.ofMillis(200)).run(
+        CommandSpec(
+          Vector("sh", "-c", s"echo $$$$ > '${pidFile.toString}'; exec sleep 30"),
+          tempRoot,
+          CommandEnvironment.baseline
+        )
+      )
+      assert(slowRes.left.exists(_.message.contains("timed out")))
+      if Files.exists(pidFile) then
+        Files.readString(pidFile).trim.toLongOption.foreach: pid =>
+          assert(!ProcessHandle.of(pid).map(_.isAlive).orElse(false))
+
+    test(
+      "RenderSafety.envValue scrubs multiline PATH, redacts LC_TOKEN, and CommandSpec/CommandFailureDetails scrub env keys"
+    ):
+      assert(RenderSafety.envValue("PATH", "/usr/bin\nforged: line") == "/usr/bin forged: line")
+      assert(RenderSafety.envValue("LC_ALL", "C.UTF-8") == "C.UTF-8")
+      assert(RenderSafety.envValue("LC_TOKEN", "secret-lc-val") == "<redacted>")
+      assert(RenderSafety.envValue("LC_PASSWORD", "secret-lc-pass") == "<redacted>")
+
+      val spec = CommandSpec(
+        Vector("echo", "hi\nthere"),
+        Path.of("/tmp"),
+        Map(
+          "PATH"             -> "/usr/bin\nforged",
+          "LC_TOKEN"         -> "secret-lc-val",
+          "BAD\u001b[31mKEY" -> "x"
+        )
+      )
+      val specStr = spec.toString
+      assert(!specStr.contains("\n"))
+      assert(!specStr.contains("\u001b"))
+      assert(!specStr.contains("secret-lc-val"))
+
+      val renderedFailure =
+        CommandFailureDetails.render(CommandExecutionError(spec, "boom", Some(1)))
+      assert(!renderedFailure.contains("secret-lc-val"))
+      assert(!renderedFailure.contains("\u001b"))
+      assert(!renderedFailure.linesIterator.exists(_.startsWith("forged")))
+
+    test(
+      "signed CDN redirect query tokens never leak into UrlProvenance, ToolInstallError, or progress"
+    ):
+      val signedFinal =
+        "https://objects.example.invalid/bin?X-Amz-Signature=top-sig&X-Amz-Security-Token=tok-99"
+      val prov = UrlProvenance(
+        initialUrl = "https://example.invalid/release/tool?channel=stable",
+        finalUrl = signedFinal,
+        redirects = Vector(
+          UrlRedirectHop("https://example.invalid/release/tool?channel=stable", signedFinal, 302)
+        )
+      )
+      val suffix      = UrlProvenance.redirectSuffix(Some(prov))
+      val detailLines = UrlProvenance.redirectDetailLines("download", Some(prov)).mkString("\n")
+      val installErr  = ToolInstallError.render(
+        ToolInstallError.DownloadFailed(
+          toolName("alpha"),
+          prov.initialUrl,
+          "HTTP 500",
+          Some(prov)
+        )
+      )
+      Vector(suffix, detailLines, installErr).foreach: text =>
+        assert(!text.contains("X-Amz-Signature"))
+        assert(!text.contains("top-sig"))
+        assert(!text.contains("tok-99"))
+        assert(text.contains("https://objects.example.invalid/bin"))
+
+    test(
+      "SymlinkInstaller defense-in-depth refuses overwriting reserved metadata or declared executables"
+    ):
+      val tempRoot   = tempDirectory("core-symlink-collision-defense")
+      val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val binDir     = Files.createDirectories(installDir.resolve("bin"))
+      Files.writeString(binDir.resolve("alpha"), "alpha-bin")
+      Files.writeString(binDir.resolve("beta"), "beta-bin")
+      Files.writeString(installDir.resolve(InstalledMetadata.versionFileName), "1.0.0\n")
+
+      val localMetaTool = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink(
+          InstalledMetadata.versionFileName,
+          "bin/alpha",
+          SymlinkPrivilege.User
+        ))
+      )
+      assert(createSymlinks(localMetaTool, RecordingCommandExecutor()).left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("reserved")
+        case _                                            => false)
+      assert(Files.isRegularFile(
+        installDir.resolve(InstalledMetadata.versionFileName),
+        java.nio.file.LinkOption.NOFOLLOW_LINKS
+      ))
+
+      val execOverwriteTool = directTool(installDir).copy(
+        executables = Vector(
+          ResolvedExecutable("bin/alpha", None),
+          ResolvedExecutable("bin/beta", None)
+        ),
+        symlinks = Vector(ResolvedSymlink("bin/beta", "bin/alpha", SymlinkPrivilege.User))
+      )
+      assert(createSymlinks(execOverwriteTool, RecordingCommandExecutor()).left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) =>
+          msg.contains("must not overwrite declared executable")
+        case _ => false)
+
+      val sudoMetaExecutor = RecordingCommandExecutor()
+      val sudoMetaTool     = directTool(
+        installDir,
+        symlinks = Vector(ResolvedSymlink(
+          installDir.resolve(InstalledMetadata.checksumFileName).toString,
+          "bin/alpha",
+          SymlinkPrivilege.Sudo
+        ))
+      )
+      assert(createSymlinks(sudoMetaTool, sudoMetaExecutor).left.exists:
+        case ToolInstallError.SymlinkFailed(_, _, _, msg) => msg.contains("reserved")
+        case _                                            => false)
+      assert(sudoMetaExecutor.commands.isEmpty)

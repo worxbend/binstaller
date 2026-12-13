@@ -25,7 +25,7 @@ private[core] final case class ApplyRunContext(
     applyParallelism: ApplyParallelism,
     forceInstalled: ForceInstalled,
     stateFilePath: Option[String],
-    terminalObserver: TerminalToolResult => Either[String, Unit],
+    terminalObserver: (TerminalToolResult, InstallerEventContext) => Either[String, Unit],
     onVerifiedSkip: ResolvedTool => Unit
 ):
 
@@ -101,7 +101,7 @@ final class DirectBinaryInstaller(
       applyParallelism = applyParallelism,
       forceInstalled = forceInstalled,
       stateFilePath = stateFilePath,
-      terminalObserver = terminalObserver,
+      terminalObserver = (terminal, _) => terminalObserver(terminal),
       onVerifiedSkip = onVerifiedSkip
     )
     installPlanWithContext(plan, context)
@@ -368,7 +368,7 @@ final class DirectBinaryInstaller(
     val terminal = ApplyEventAdapter.terminalResult(finalized.outcome, context.redactions)
     context.eventContext.emit(ApplyEventAdapter.toolResultEvent(terminal, context.redactions))
     val terminalLines = Vector(TerminalToolResult.line(terminal, context.redactions))
-    context.terminalObserver(terminal) match
+    context.terminalObserver(terminal, context.eventContext) match
       case Left(message) => observed.copy(
           lines = observed.lines ++ finalized.verbose ++ terminalLines,
           results = observed.results :+ terminal,

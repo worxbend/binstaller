@@ -9,7 +9,8 @@ private[core] object ToolSelector:
 
   /** Plan entries whose `when` selector matches the host, each with its manifest index. */
   def hostEntries(plan: Vector[PlanEntry], host: HostPlatform): Vector[(PlanEntry, Int)] =
-    plan.zipWithIndex.filter((entry, _) => matchesHost(entry, host))
+    val normalized = HostPlatform.normalized(host.osFamily, host.architecture)
+    plan.zipWithIndex.filter((entry, _) => matchesNormalizedHost(entry, normalized))
 
   /**
    * Narrow the host entries to the ones `--only` and `--skip` keep.
@@ -47,7 +48,7 @@ private[core] object ToolSelector:
       selection: ToolSelection
   ): Vector[String] =
     val normalized    = HostPlatform.normalized(host.osFamily, host.architecture)
-    val excludedNames = plan.filterNot(matchesHost(_, normalized)).map(_.name.value).toSet
+    val excludedNames = plan.filterNot(matchesNormalizedHost(_, normalized)).map(_.name.value).toSet
     selection.only.distinct.filter(excludedNames).map: name =>
       s"tool '$name' is excluded for this host (${normalized.osFamily}/${normalized.architecture}) " +
         "by its when selector"
@@ -64,8 +65,7 @@ private[core] object ToolSelector:
 
     included.filterNot((entry, _) => skipNames(entry.name.value))
 
-  private def matchesHost(entry: PlanEntry, host: HostPlatform): Boolean =
-    val normalized = HostPlatform.normalized(host.osFamily, host.architecture)
+  private def matchesNormalizedHost(entry: PlanEntry, normalized: HostPlatform): Boolean =
     entry.when.forall: clause =>
       val osMatches = clause.os.flatMap(_.family).forall: expected =>
         HostPlatform.normalizeOs(expected) == normalized.osFamily

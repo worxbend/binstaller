@@ -125,14 +125,16 @@ private[core] object NetworkTargetGuard:
   private def parseIpv6Literal(host: String): Option[Array[Byte]] =
     if host.isEmpty || host.contains('%') then None
     else
-      val halves = host.split("::", -1)
-      if halves.length > 2 then None
-      else if halves.length == 1 then
-        parseIpv6Groups(halves(0), allowEmbeddedIpv4 = true).filter(_.length == 16)
+      val doubleColon = host.indexOf("::")
+      if doubleColon < 0 then
+        parseIpv6Groups(host, allowEmbeddedIpv4 = true).filter(_.length == 16)
+      else if host.indexOf("::", doubleColon + 2) >= 0 then None
       else
+        val leftPart  = host.substring(0, doubleColon)
+        val rightPart = host.substring(doubleColon + 2)
         for
-          left  <- parseIpv6Groups(halves(0), allowEmbeddedIpv4 = false)
-          right <- parseIpv6Groups(halves(1), allowEmbeddedIpv4 = true)
+          left  <- parseIpv6Groups(leftPart, allowEmbeddedIpv4 = false)
+          right <- parseIpv6Groups(rightPart, allowEmbeddedIpv4 = true)
           if left.length + right.length <= 14
         yield
           val result = Array.ofDim[Byte](16)

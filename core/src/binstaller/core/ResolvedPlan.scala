@@ -30,11 +30,14 @@ final case class ResolutionOptions(
 ):
 
   override def toString: String =
-    val safeVars = runtimeVariables.map: (name, value) =>
-      val rendered =
-        if SensitiveValueRedactions.isSensitiveName(name) then "<redacted>"
-        else RenderSafety.display(value, redactions)
-      s"$name -> $rendered"
+    val safeVars = runtimeVariables.toVector
+      .sortBy((name, _) => name)
+      .map: (name, value) =>
+        val safeName = RenderSafety.terminalLine(name, redactions)
+        val rendered =
+          if SensitiveValueRedactions.isSensitiveName(name) then "<redacted>"
+          else RenderSafety.terminalLine(value, redactions)
+        s"$safeName -> $rendered"
     s"ResolutionOptions(runtimeVariables=Map(${safeVars.mkString(", ")}), redactions=$redactions, hostPlatform=$hostPlatform)"
 
 /** Resolution option constructors. */
@@ -96,9 +99,11 @@ object HostPlatform:
   def normalized(osFamily: String, architecture: String): HostPlatform =
     HostPlatform(normalizeOs(osFamily), normalizeArchitecture(architecture))
 
+  private val whitespaceRun = "\\s+".r
+
   /** Normalize common operating-system aliases. */
   def normalizeOs(value: String): String = HostVocabulary.hostOsFamily(value)
-    .getOrElse(value.trim.toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "-"))
+    .getOrElse(whitespaceRun.replaceAllIn(value.trim.toLowerCase(java.util.Locale.ROOT), "-"))
 
   /** Normalize common CPU architecture aliases. */
   def normalizeArchitecture(value: String): String =
@@ -293,10 +298,4 @@ object ResolvePlanError:
   private def renderConfigLoadError(
       error: ConfigLoadError,
       redactions: SensitiveValueRedactions
-  ): Vector[String] = error match
-    case ConfigLoadError.ValidationFailed(errors) =>
-      errors.map(error => RenderSafety.display(s"${error.path}: ${error.message}", redactions))
-    case ConfigLoadError.ReadFailed(path, message) =>
-      Vector(RenderSafety.display(s"config read failed for $path: $message", redactions))
-    case ConfigLoadError.ParseFailed(message) =>
-      Vector(RenderSafety.display(s"config parse failed: $message", redactions))
+  ): Vector[String] = RenderSafety.displayLines(ConfigLoadError.renderLines(error), redactions)

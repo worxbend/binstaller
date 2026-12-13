@@ -86,7 +86,7 @@ private[core] object LockedApplyValidator:
       metadataClient: BinaryMetadataClient
   ): Either[LockedApplyError, LockedApplyProvenance] =
     val normalized = lockPath.toAbsolutePath.normalize()
-    lockFileStore.load(lockPath) match
+    lockFileStore.load(normalized) match
       case Left(error)     => Left(LockedApplyError.LockFile(error))
       case Right(lockFile) => validateLoaded(prepared, normalized, lockFile, metadataClient)
 

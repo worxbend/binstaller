@@ -930,3 +930,161 @@ object PlanResolutionTest extends TestSuite with CoreTestSupport:
         "spec.versions.yVer.dynamic.type",
         "spec.versions.zVer.dynamic.type"
       ))
+
+    test("pinned versions reject whitespace-only and space-padded values at plan time"):
+      val paddedYaml = """apiVersion: binstaller.io/v1alpha1
+                         |kind: BinaryDistributionProfile
+                         |metadata:
+                         |  name: whitespace-version
+                         |spec:
+                         |  policy:
+                         |    appsDir: /home/test/.apps
+                         |  vars: {}
+                         |  versions:
+                         |    padded: " 1.0.0 "
+                         |    blank: "   "
+                         |  plan:
+                         |    - name: alpha
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: padded
+                         |        installDir: /home/test/.apps/alpha
+                         |        download:
+                         |          url: https://example.invalid/alpha
+                         |          filename: alpha
+                         |        executables:
+                         |          - path: bin/alpha
+                         |    - name: beta
+                         |      kind: binary-tool
+                         |      spec:
+                         |        versionRef: blank
+                         |        installDir: /home/test/.apps/beta
+                         |        download:
+                         |          url: https://example.invalid/beta
+                         |          filename: beta
+                         |        executables:
+                         |          - path: bin/beta
+                         |""".stripMargin
+      val errors = resolveErrors(paddedYaml)
+      assert(errors.exists(e =>
+        e.path == "spec.versions.padded" && e.message.contains("leading or trailing whitespace")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.versions.blank" && e.message.contains("did not resolve to a concrete value")
+      ))
+
+    test(
+      "failed download.filename interpolation skips live checksum-discovery fetch when discover.file is omitted"
+    ):
+      var httpCalls = 0
+      val client    = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          httpCalls += 1
+          Right(HttpTextResponse("", UrlProvenance.direct(url)))
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: bad-filename-discover
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        download:
+                   |          url: https://example.invalid/alpha-1.0.0.tar.gz
+                   |          filename: alpha-${typo}.tar.gz
+                   |          checksum:
+                   |            algorithm: sha256
+                   |            discover:
+                   |              type: sha256sum
+                   |              url: https://example.invalid/SHA256SUMS
+                   |        executables:
+                   |          - path: bin/alpha
+                   |""".stripMargin
+      val profile = ConfigModule.loadString(yaml).toOption.get
+      val errors  = PlanResolver.resolve(
+        profile,
+        ResolutionOptions(Map.empty, HostPlatform("linux", "amd64")),
+        client
+      ) match
+        case Left(ResolvePlanError.ValidationFailed(errs)) => errs
+        case Right(_)                                      => abort("expected validation errors")
+      assert(httpCalls == 0)
+      assert(errors.exists(_.path == "spec.plan[0].spec.download.filename"))
+      assert(!errors.exists(_.message.contains("checksum discovery missing sha256sum entry")))
+
+    test(
+      "plan resolution rejects reserved .binstaller-* metadata paths and symlinks overwriting declared executables"
+    ):
+      val yaml = """apiVersion: binstaller.io/v1alpha1
+                   |kind: BinaryDistributionProfile
+                   |metadata:
+                   |  name: reserved-and-collision
+                   |spec:
+                   |  policy:
+                   |    appsDir: /home/test/.apps
+                   |    allowSudoSymlinks: true
+                   |  vars: {}
+                   |  versions:
+                   |    alpha: "1.0.0"
+                   |  plan:
+                   |    - name: alpha
+                   |      kind: binary-tool
+                   |      spec:
+                   |        versionRef: alpha
+                   |        installDir: /home/test/.apps/alpha
+                   |        createDirectories:
+                   |          - .binstaller-version
+                   |        download:
+                   |          url: https://example.invalid/alpha.tar.gz
+                   |          filename: alpha.tar.gz
+                   |          archive:
+                   |            type: tar.gz
+                   |            extract:
+                   |              files:
+                   |                - from: pkg/alpha
+                   |                  to: .binstaller-checksum
+                   |              directories:
+                   |                - from: pkg/share
+                   |                  to: .binstaller-version/sub
+                   |        executables:
+                   |          - path: bin/alpha
+                   |          - path: bin/beta
+                   |        symlinks:
+                   |          - path: .binstaller-version
+                   |            target: bin/alpha
+                   |          - path: /home/test/.apps/alpha/.binstaller-checksum
+                   |            target: bin/alpha
+                   |            sudo: true
+                   |          - path: bin/beta
+                   |            target: bin/alpha
+                   |""".stripMargin
+      val errors = resolveErrors(yaml)
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.createDirectories[0]" && e.message.contains("reserved")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.files[0].to" &&
+          e.message.contains("reserved")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.download.archive.extract.directories[0].to" &&
+          e.message.contains("reserved")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[0].path" && e.message.contains("reserved")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[1].path" && e.message.contains("reserved")
+      ))
+      assert(errors.exists(e =>
+        e.path == "spec.plan[0].spec.symlinks[2].path" &&
+          e.message.contains("must not overwrite declared executable")
+      ))
