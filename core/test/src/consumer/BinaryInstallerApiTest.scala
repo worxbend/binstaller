@@ -268,6 +268,29 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(ExecutableInstallMode.fromString("0755") == Right(ExecutableInstallMode.default))
       assert(ExecutableInstallMode.fromString("not-octal").isLeft)
       assert(VersionSummaryRow.header.packageName == "package")
+      val sampleRows = Vector(
+        VersionSummaryRow.header,
+        VersionSummaryRow("kubectl", "v1.34.0", NewerVersionStatus.UpToDate),
+        VersionSummaryRow("helm", "v3.18.0", NewerVersionStatus.Available("v3.19.0")),
+        VersionSummaryRow("jq", "1.7", NewerVersionStatus.Unknown)
+      )
+      val layout = VersionSummaryRow.layoutFor(sampleRows)
+      assert(
+        VersionSummaryRow.renderPlainRow(VersionSummaryRow.header, layout) ==
+          "package  version  newer version"
+      )
+      assert(
+        VersionSummaryRow.renderPlainRow(sampleRows(1), layout) ==
+          "kubectl  v1.34.0  -"
+      )
+      assert(
+        VersionSummaryRow.renderPlainRow(sampleRows(2), layout) ==
+          "helm     v3.18.0  v3.19.0"
+      )
+      assert(
+        VersionSummaryRow.renderPlainRow(sampleRows(3), layout) ==
+          "jq       1.7      ?"
+      )
 
       assert(BinaryInstaller.useDefault(SudoCredentialProvider.unavailable)(_ => "ok") == "ok")
       assert(DirectBinaryInstaller.useDefault(_ => "ok") == "ok")

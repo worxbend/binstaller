@@ -26,13 +26,12 @@ private[cli] final class CliApplyEventRenderer(
       case value: InstallerEvent.Summary                        => summary = Some(value)
       case InstallerEvent.ToolResult(toolName, status, _, _, _) =>
         retireFromResult(toolName, status)
-      case InstallerEvent.ToolSkipped(toolName, _, _, _) => retireSilently(toolName)
-      case InstallerEvent.ToolPhaseChanged(toolName, phase, _)
-          if phase != InstallerPhase.Downloading => retireSilently(toolName)
-      // The state path already reaches the terminal through core's rendered result lines, so there
-      // is nothing for a progress row to add here.
-      case _: InstallerEvent.StateLoading => ()
-      case _                              => ()
+      case InstallerEvent.ToolSkipped(toolName, _, _, _)       => retireSilently(toolName)
+      case InstallerEvent.ToolPhaseChanged(toolName, phase, _) =>
+        if phase != InstallerPhase.Downloading then retireSilently(toolName)
+      // Lifecycle, planning, state-loading, and log events do not own a live progress row.
+      case _: (InstallerEvent.ResolvingStarted | InstallerEvent.PlanReady |
+            InstallerEvent.StateLoading | InstallerEvent.ToolStarted | InstallerEvent.LogLine) => ()
 
   override def onDownloadFailed(toolName: ToolName, url: String, reason: String): Unit =
     stateLock.synchronized:
@@ -58,17 +57,12 @@ private[cli] final class CliApplyEventRenderer(
         val nextStep    = previous.map(_.row.animationStep + 1).getOrElse(1)
         val row         = downloadRow(progress, animationStep = nextStep)
         val priorBucket = previous.map(_.lastBucket).getOrElse(-1)
-        activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = priorBucket))
-        display.updateTool(
-          shouldRender = concurrent =>
-            val bucket = ProgressRowFormatter.progressBucket(row, concurrent)
-            if bucket != priorBucket then
-              activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = bucket))
-              true
-            else false
-          ,
-          activeLines = activeRows
-        )
+        if outputStyle.supportsAnsi then
+          val bucket = ProgressRowFormatter.progressBucket(row, display.isConcurrent)
+          activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = bucket))
+          if bucket != priorBucket then display.updateTool(activeRows)
+        else
+          activeDownloads.update(row.toolName, ActiveDownloadState(row, lastBucket = priorBucket))
       case DownloadProgressStatus.Finished =>
         val previous = activeDownloads.remove(progress.toolName)
         val step     = previous.map(_.row.animationStep).getOrElse(0)
@@ -113,66 +107,70 @@ private final case class ActiveDownloadState(row: DownloadRow, lastBucket: Int)
  * viewport.
  */
 private[cli] final class ProgressBlockDisplay(out: PrintWriter, outputStyle: CliOutputStyle):
-  private var concurrentLineMode: Boolean = false
-  private var progressBlockHeight: Int    = 0
-  private var activeLinePresent: Boolean  = false
+
+  private enum CursorState:
+    case SingleLine(active: Boolean)
+    case ConcurrentBlock(height: Int)
+
+  private var state: CursorState = CursorState.SingleLine(active = false)
+
+  def isConcurrent: Boolean = state match
+    case _: CursorState.ConcurrentBlock => true
+    case _: CursorState.SingleLine      => false
 
   def startTool(activeLines: => Vector[String]): Unit =
     if outputStyle.supportsAnsi then renderActiveLines(activeLines)
 
-  def updateTool(
-      shouldRender: Boolean => Boolean,
-      activeLines: => Vector[String]
-  ): Unit = if outputStyle.supportsAnsi && shouldRender(concurrentLineMode) then
-    renderActiveLines(activeLines)
+  def updateTool(activeLines: => Vector[String]): Unit =
+    if outputStyle.supportsAnsi then renderActiveLines(activeLines)
 
   def completeTool(terminalLine: String, activeLines: => Vector[String]): Unit =
     if !outputStyle.supportsAnsi then
       out.println(terminalLine)
       out.flush()
-    else if concurrentLineMode then
-      val remaining = activeLines
-      renderBlock(committedLine = Some(terminalLine), activeLines = remaining)
-      if remaining.isEmpty then finish()
-    else renderCompleted(terminalLine)
+    else
+      state match
+        case CursorState.ConcurrentBlock(height) =>
+          val remaining = activeLines
+          renderBlock(height, committedLine = Some(terminalLine), activeLines = remaining)
+          if remaining.isEmpty then finish()
+        case _: CursorState.SingleLine => renderCompleted(terminalLine)
 
   def retireTool(activeLines: => Vector[String]): Unit = if outputStyle.supportsAnsi then
-    if concurrentLineMode then
-      val remaining = activeLines
-      renderBlock(committedLine = None, activeLines = remaining)
-      if remaining.isEmpty then finish()
-    else clearActiveLine()
+    state match
+      case CursorState.ConcurrentBlock(height) =>
+        val remaining = activeLines
+        renderBlock(height, committedLine = None, activeLines = remaining)
+        if remaining.isEmpty then finish()
+      case _: CursorState.SingleLine => clearActiveLine()
 
-  def finish(): Unit =
-    if concurrentLineMode then
-      if progressBlockHeight > 0 then
-        renderBlock(committedLine = None, activeLines = Vector.empty)
+  def finish(): Unit = state match
+    case CursorState.ConcurrentBlock(height) =>
+      if height > 0 then renderBlock(height, committedLine = None, activeLines = Vector.empty)
       else out.flush()
-      concurrentLineMode = false
-      progressBlockHeight = 0
-      activeLinePresent = false
-    else clearActiveLine()
+      state = CursorState.SingleLine(active = false)
+    case _: CursorState.SingleLine => clearActiveLine()
 
-  private def renderActiveLines(lines: Vector[String]): Unit =
-    if !concurrentLineMode && lines.size > 1 then
+  private def renderActiveLines(lines: Vector[String]): Unit = state match
+    case _: CursorState.SingleLine if lines.size > 1 =>
       clearActiveLine()
-      concurrentLineMode = true
-      renderBlock(committedLine = None, activeLines = lines)
-    else if concurrentLineMode then renderBlock(committedLine = None, activeLines = lines)
-    else lines.headOption.foreach(renderInPlace)
+      renderBlock(previousHeight = 0, committedLine = None, activeLines = lines)
+    case CursorState.ConcurrentBlock(height) =>
+      renderBlock(previousHeight = height, committedLine = None, activeLines = lines)
+    case _: CursorState.SingleLine => lines.headOption.foreach(renderInPlace)
 
   private def renderBlock(
+      previousHeight: Int,
       committedLine: Option[String],
       activeLines: Vector[String]
   ): Unit =
-    val previousHeight = progressBlockHeight
     if previousHeight > 0 then out.print(s"\u001b[${previousHeight}A")
     committedLine.foreach(printClearedRow)
     activeLines.foreach(printClearedRow)
     val written = committedLine.size + activeLines.size
     clearVacatedRows(previousHeight - written)
     out.flush()
-    progressBlockHeight = activeLines.size
+    state = CursorState.ConcurrentBlock(height = activeLines.size)
 
   private def clearVacatedRows(count: Int): Unit = if count > 0 then
     var index = 0
@@ -186,17 +184,19 @@ private[cli] final class ProgressBlockDisplay(out: PrintWriter, outputStyle: Cli
   private def renderInPlace(line: String): Unit =
     printClipped(s"\r$line\u001b[K")
     out.flush()
-    activeLinePresent = true
+    state = CursorState.SingleLine(active = true)
 
   private def renderCompleted(line: String): Unit =
     printClipped(s"\r$line\u001b[K\n")
     out.flush()
-    activeLinePresent = false
+    state = CursorState.SingleLine(active = false)
 
-  private def clearActiveLine(): Unit = if activeLinePresent then
-    out.print("\r\u001b[K")
-    out.flush()
-    activeLinePresent = false
+  private def clearActiveLine(): Unit = state match
+    case CursorState.SingleLine(active = true) =>
+      out.print("\r\u001b[K")
+      out.flush()
+      state = CursorState.SingleLine(active = false)
+    case CursorState.SingleLine(active = false) | _: CursorState.ConcurrentBlock => ()
 
   // Terminal auto-wrap (DECAWM) is off only while one row is written, so a row wider than the
   // terminal is clipped at the right edge. A wrapped row takes a second physical line that neither

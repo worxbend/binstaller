@@ -32,10 +32,7 @@ private[core] object VersionsReportRenderer:
   private def renderTable(rows: Vector[VersionSummaryRow]): Vector[String] =
     val displayRows = VersionSummaryRow.header +: rows
     val layout      = VersionSummaryRow.layoutFor(displayRows)
-    displayRows.map: row =>
-      s"${row.packageName.padTo(layout.packageWidth, ' ')}  " +
-        s"${row.version.padTo(layout.versionWidth, ' ')}  " +
-        NewerVersionStatus.render(row.newer)
+    displayRows.map(VersionSummaryRow.renderPlainRow(_, layout))
 
 private[core] object LockReportRenderer:
 

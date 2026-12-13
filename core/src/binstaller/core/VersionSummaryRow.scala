@@ -32,6 +32,12 @@ object VersionSummaryRow:
     rows.map(_.version.length).maxOption.getOrElse(0)
   )
 
+  /** Render one row of the plain versions table using the computed column widths. */
+  def renderPlainRow(row: VersionSummaryRow, layout: Layout): String =
+    s"${row.packageName.padTo(layout.packageWidth, ' ')}  " +
+      s"${row.version.padTo(layout.versionWidth, ' ')}  " +
+      NewerVersionStatus.render(row.newer)
+
 /** Whether a newer upstream release is known for a tool. */
 enum NewerVersionStatus:
 

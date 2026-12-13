@@ -18,10 +18,7 @@ private[cli] object CliVersionsOutput:
     VersionSummaryRow.layoutFor(Vector(VersionSummaryRow.header))
 
   private val plainEmptyHeaderLine: String =
-    val header = VersionSummaryRow.header
-    s"${header.packageName.padTo(emptyHeaderLayout.packageWidth, ' ')}  " +
-      s"${header.version.padTo(emptyHeaderLayout.versionWidth, ' ')}  " +
-      NewerVersionStatus.render(header.newer)
+    VersionSummaryRow.renderPlainRow(VersionSummaryRow.header, emptyHeaderLayout)
 
   def colorLines(
       result: InstallerResult,

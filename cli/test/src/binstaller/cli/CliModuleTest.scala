@@ -329,6 +329,91 @@ object CliModuleTest extends TestSuite:
       assert(service.planOptions.map(_.selection) ==
         Some(ToolSelection(Vector("a", "b", "c"), Vector("x"))))
 
+    test("repeated selection flags reject empty or separator-only subsequent values"):
+      Vector(
+        ("apply", "--only", "alpha", ","),
+        ("plan", "--skip", "beta", ""),
+        ("plan", "--only", "alpha", ""),
+        ("apply", "--skip", "beta", " , ")
+      ).foreach: (command, flag, valid, invalid) =>
+        val service = RecordingInstallerService()
+        val result  = runCli(Vector(command, flag, valid, flag, invalid), service)
+
+        assert(result.exitCode == CommandLine.ExitCode.USAGE)
+        assert(result.err.contains(s"$flag needs at least one tool name"))
+        assert(service.planOptions.isEmpty)
+        assert(service.applyOptions.isEmpty)
+
+      // Valid repeated names (including duplicates) still grow the collected list and succeed.
+      val duplicateService = RecordingInstallerService()
+      val duplicateResult  = runCli(
+        Vector("plan", "--only", "alpha", "--only", "alpha"),
+        duplicateService
+      )
+      assert(duplicateResult.exitCode == 0)
+      assert(duplicateService.planOptions.map(_.selection) ==
+        Some(ToolSelection(Vector("alpha", "alpha"), Vector.empty)))
+
+    test(
+      "public CliModule.commandLine flushes non-auto-flushing PrintWriters for output and errors"
+    ):
+      case class BufferedResult(exitCode: Int, out: String, err: String)
+
+      def executeBuffered(
+          service: BinaryInstallerService,
+          args: Vector[String]
+      ): BufferedResult =
+        val outBytes = ByteArrayOutputStream()
+        val errBytes = ByteArrayOutputStream()
+        // PrintWriter(OutputStream) defaults to autoFlush = false (backed by BufferedWriter).
+        val out      = PrintWriter(outBytes)
+        val err      = PrintWriter(errBytes)
+        val exitCode = CliModule.commandLine(service, out, err).execute(args*)
+        BufferedResult(
+          exitCode = exitCode,
+          out = outBytes.toString(StandardCharsets.UTF_8),
+          err = errBytes.toString(StandardCharsets.UTF_8)
+        )
+
+      val stubService = StubBinaryInstallerService
+      Vector(
+        (Vector("plan"), "binstaller plan"),
+        (Vector("apply"), "binstaller apply"),
+        (Vector("versions"), "binstaller versions"),
+        (Vector("lock"), "binstaller lock")
+      ).foreach: (args, expectedOut) =>
+        val result = executeBuffered(stubService, args)
+        assert(result.exitCode == 0)
+        assert(result.out.contains(expectedOut))
+        assert(result.err.isEmpty)
+
+      val failingService = new BinaryInstallerService:
+        override def planWithEvents(
+            options: InstallerOptions,
+            eventObserver: InstallerEventObserver
+        ): InstallerResult = InstallerResult(Vector("plan failed"), InstallerRunStatus.Failed)
+
+        override def applyWithEvents(
+            options: InstallerOptions,
+            eventObserver: InstallerEventObserver
+        ): InstallerResult = InstallerResult(Vector("apply failed"), InstallerRunStatus.Failed)
+
+        override def versions(options: InstallerOptions): InstallerResult =
+          InstallerResult(Vector("versions failed"), InstallerRunStatus.Failed)
+
+        override def lock(options: InstallerOptions, lockOptions: LockOptions): InstallerResult =
+          InstallerResult(Vector("lock failed"), InstallerRunStatus.Failed)
+
+      val failed = executeBuffered(failingService, Vector("plan"))
+      assert(failed.exitCode == 1)
+      assert(failed.out.isEmpty)
+      assert(failed.err.contains("plan failed"))
+
+      val usage = executeBuffered(stubService, Vector("apply", "--parallelism", "0"))
+      assert(usage.exitCode == CommandLine.ExitCode.USAGE)
+      assert(usage.out.isEmpty)
+      assert(usage.err.contains("--parallelism must be at least 1, got 0"))
+
     test("apply forwards state override and reset-state"):
       val service = RecordingInstallerService()
       val result  = runCli(
@@ -1905,6 +1990,34 @@ object CliModuleTest extends TestSuite:
       assert(!plainOut.contains("\r"))
       assert(plainOut.contains("✅ completed beta (2.0.0)"))
       assert(plainOut.contains("✅ completed alpha (1.0.0)"))
+
+    test("ProgressBlockDisplay tracks SingleLine and ConcurrentBlock cursor state cleanly"):
+      val buffer  = StringWriter()
+      val display = ProgressBlockDisplay(PrintWriter(buffer, true), CliOutputStyle.Ansi)
+
+      assert(!display.isConcurrent)
+      display.startTool(Vector("alpha 10%"))
+      assert(!display.isConcurrent)
+
+      display.startTool(Vector("alpha 10%", "beta 0%"))
+      assert(display.isConcurrent)
+
+      display.updateTool(Vector("alpha 50%", "beta 20%"))
+      assert(display.isConcurrent)
+
+      // Completing one of two tools keeps concurrent block mode until the last active row drains.
+      display.completeTool("alpha done", Vector("beta 20%"))
+      assert(display.isConcurrent)
+
+      // Retiring the final active row exits concurrent block mode automatically.
+      display.retireTool(Vector.empty)
+      assert(!display.isConcurrent)
+
+      // Interrupting mid-concurrent block via finish() resets back to single-line mode.
+      display.startTool(Vector("gamma 0%", "delta 0%"))
+      assert(display.isConcurrent)
+      display.finish()
+      assert(!display.isConcurrent)
 
     test(
       "terminal sudo stream scrubs operation, emits newline on overflow, and bounds process wait"

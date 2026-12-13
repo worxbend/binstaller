@@ -158,7 +158,6 @@ jobs:
           package_root="dist/binstaller-${version}-${target}"
           archive="binstaller-${version}-${target}.tar.gz"
 
-          echo "::group::📦 Package ${archive}"
           mkdir -p "${package_root}"
           cp "${NATIVE_IMAGE_PATH}" "${package_root}/binstaller"
           chmod +x "${package_root}/binstaller"
@@ -295,6 +294,7 @@ jobs:
           )
           echo "::endgroup::"
 
+          echo "::group::📦 Package ${archive}"
           tar -C dist -czf "${archive}" "binstaller-${version}-${target}"
           shasum -a 256 "${archive}" > "${archive}.sha256"
           echo "✅ Artifact ready: ${archive}"
@@ -434,7 +434,8 @@ jobs:
           notes=$'🚀 Automated binstaller release for '"${version}"$'.\n\nInstall on Linux:\n\n```\ncurl --proto \'=https\' --tlsv1.2 -sSfL https://github.com/'"${GITHUB_REPOSITORY}"$'/releases/latest/download/install.sh | sh\n```\n\nArtifacts:\n- 🐧 Linux amd64 GraalVM native CLI\n- 🐧 Linux arm64 GraalVM native CLI\n- 🍎 macOS amd64 GraalVM native CLI\n- 🍎 macOS arm64 GraalVM native CLI\n- 🧰 Example configuration\n- 📜 install.sh\n\nEach release asset includes a SHA-256 checksum where applicable and a keyless Sigstore bundle tied to this GitHub Actions workflow identity.'
 
           if gh release view "${version}" >/dev/null 2>&1; then
-            if [[ "$(gh release view "${version}" --json isDraft --jq '.isDraft')" == "true" ]]; then
+            is_draft="$(gh release view "${version}" --json isDraft --jq '.isDraft')"
+            if [[ "${is_draft}" == "true" ]]; then
               echo "♻️ Updating existing draft release ${version}"
               gh release upload "${version}" release-artifacts/* --clobber
             else

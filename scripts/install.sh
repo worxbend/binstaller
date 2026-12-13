@@ -42,7 +42,7 @@ validate_version() {
 }
 
 quote_sh_single() {
-  escaped="$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+  escaped="$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")"
   printf "'%s'" "${escaped}"
 }
 
