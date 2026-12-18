@@ -920,11 +920,6 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       Files.write(betaBin, betaBytes)
       val _ = Files.setPosixFilePermissions(betaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       val betaSha = binstaller.config.Sha256Digest.trusted(sha256(betaBytes))
-      assert(NioInstalledMetadataStore.writeToStagingDir(
-        betaDir,
-        "dynamic latest-url",
-        betaSha
-      ).isRight)
 
       val yaml = s"""apiVersion: binstaller.io/v1alpha1
                     |kind: BinaryDistributionProfile
@@ -965,6 +960,9 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
                     |        executables:
                     |          - path: bin/beta
                     |""".stripMargin
+      val betaTool = resolve(yaml).tools.find(_.name.value == "beta")
+        .getOrElse(abort("expected beta in the plan"))
+      val _         = seedInstalledMetadata(betaDir, betaTool, betaSha)
       val config    = writeConfig(tempRoot, yaml)
       val store     = ApplyStateStore.nio(tempRoot)
       val downloads = RoutingBinaryDownloadClient(Map(
@@ -1000,7 +998,6 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       Files.createDirectories(alphaBin.getParent)
       Files.write(alphaBin, v2Bytes)
       val _ = Files.setPosixFilePermissions(alphaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
-      assert(NioInstalledMetadataStore.writeToStagingDir(alphaDir, "2.0.0", v2Sha).isRight)
 
       val yaml = s"""apiVersion: binstaller.io/v1alpha1
                     |kind: BinaryDistributionProfile
@@ -1028,6 +1025,10 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
                     |        executables:
                     |          - path: bin/alpha
                     |""".stripMargin
+      val versionClient = new HttpTextClient:
+        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
+          Right(HttpTextResponse("2.0.0", UrlProvenance.direct(url)))
+      val _      = seedInstalledMetadata(alphaDir, onlyTool(resolve(yaml, versionClient)), v2Sha)
       val config = writeConfig(tempRoot, yaml)
       val store  = ApplyStateStore.nio(tempRoot)
       val fp = ManifestFingerprint.profile(binstaller.config.ConfigModule.load(config).toOption.get)
@@ -1047,10 +1048,6 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
           ))
         )
       ).isRight)
-
-      val versionClient = new HttpTextClient:
-        def getTextWithProvenance(url: String): Either[HttpTextError, HttpTextResponse] =
-          Right(HttpTextResponse("2.0.0", UrlProvenance.direct(url)))
 
       val service = testResolvingService(
         versionClient,
@@ -1321,7 +1318,6 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
       val _         = Files.setPosixFilePermissions(alphaBin, execPerms)
       val _         = Files.setPosixFilePermissions(betaBin, execPerms)
       val alphaSha  = digest(sha256("alpha-payload".getBytes(StandardCharsets.UTF_8)))
-      assert(NioInstalledMetadataStore.writeToStagingDir(alphaDir, "1.0.0", alphaSha).isRight)
 
       val alphaTool = directTool(alphaDir).copy(
         name = binstaller.config.ToolName.trusted("alpha"),
@@ -1336,6 +1332,7 @@ object ApplyStateAndEventsTest extends TestSuite with CoreTestSupport:
           archive = None
         )
       )
+      val _        = seedInstalledMetadata(alphaDir, alphaTool, alphaSha)
       val betaTool = directTool(betaDir).copy(
         name = binstaller.config.ToolName.trusted("beta"),
         download = ResolvedDownload("https://example.invalid/beta", "beta", None, None),

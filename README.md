@@ -278,17 +278,21 @@ spec:
 ## ↩️ State, Idempotency And Resume
 
 `apply` writes state after each per-tool result and persists `.binstaller-version` and a
-`sha256sum`-compatible `.binstaller-checksum` inside every installed tool directory. State is tied
-to the profile name and the manifest fingerprint, and on-disk metadata lets a later `apply` skip
-tools whose installed version, artifact digest, per-file checksums, executables and symlinks
-already match — even without a state file or after `--reset-state`. A completed tool is installed
-again when its resolved version, download URL or checksum changes, or when installed files drift.
+`sha256sum`-compatible `.binstaller-checksum` inside every installed tool directory. The checksum
+file also records a SHA-256 of the tool's resolved install spec: its download URL, archive type and
+mappings, executables and their modes, `createDirectories`, and local (non-sudo) symlinks. State is
+tied to the profile name and the manifest fingerprint, and on-disk metadata lets a later `apply`
+skip tools whose installed version, artifact digest, install spec, per-file checksums, executables
+and symlinks already match — even without a state file or after `--reset-state`. A completed tool
+is installed again when its resolved version or checksum changes, when any part of its install spec
+changes (including the download URL of a tool without a checksum), or when installed files drift.
 
 - 📍 The state path comes from `--state` or `spec.policy.stateFile`.
 - 🔒 State paths are current-directory filenames only — absolute, nested and empty paths are rejected.
 - 🧊 `plan` never touches state.
 - 🔄 Use `--reset-state` to ignore compatible saved state, and `--force-installed` to bypass both state and `.binstaller-version` / `.binstaller-checksum` skip checks and reinstall every selected tool.
 - 📊 At the end of `apply`, the summary includes a `versions:` section listing each tool's version transition (`previous -> target (outcome)`).
+- ⬆️ Tools installed by a release that did not record the install spec are reinstalled once on the first `apply` after upgrading, then skipped as usual. That run needs network access: offline, each such tool reports a download failure and the run exits failed, while every existing install stays untouched. Tools with sudo symlinks ask for sudo once. Run one online `apply`, or `--skip` the tools that cannot be reached.
 
 ---
 

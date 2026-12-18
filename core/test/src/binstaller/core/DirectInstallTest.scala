@@ -978,7 +978,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         override def writeInstalledMetadata(
             stagedInstall: StagedInstall,
             version: String,
-            artifactSha256: binstaller.config.Sha256Digest
+            artifactSha256: binstaller.config.Sha256Digest,
+            installSpecSha256: binstaller.config.Sha256Digest
         ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
           throw new InterruptedException("cancelled during metadata write")
 
@@ -1513,17 +1514,13 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       Files.write(postSudoBin, postSudoBytes)
       val _ =
         Files.setPosixFilePermissions(postSudoBin, PosixFilePermissions.fromString("rwxr-xr-x"))
-      val _ = NioInstalledMetadataStore.writeToStagingDir(
-        postSudoDir,
-        ResolvedVersion.render(ResolvedVersion.DynamicLatestUrl(None)),
-        postSudoSha
-      )
       val postSudoTool = directTool(postSudoDir).copy(
         name = toolName("post-sudo"),
         version = ResolvedVersion.DynamicLatestUrl(None),
         download = ResolvedDownload("https://example.invalid/post-sudo", "post-sudo", None, None),
         executables = Vector(ResolvedExecutable("bin/post-sudo", None))
       )
+      val _ = seedInstalledMetadata(postSudoDir, postSudoTool, postSudoSha)
 
       val client = new BytesBinaryDownloadClient:
         protected def bytesFor(
@@ -1699,8 +1696,12 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         override def writeInstalledMetadata(
             stagedInstall: StagedInstall,
             version: String,
-            artifactSha256: binstaller.config.Sha256Digest
-        ) = { val _ = called += "writeInstalledMetadata"; Right(meta) }
+            artifactSha256: binstaller.config.Sha256Digest,
+            installSpecSha256: binstaller.config.Sha256Digest
+        ) = {
+          val _ = called += "writeInstalledMetadata"
+          Right(meta.copy(installSpecSha256 = Some(installSpecSha256)))
+        }
         override def readInstalledMetadata(installDir: Path) = {
           val _ = called += "readInstalledMetadata"
           Some(meta)
@@ -1732,7 +1733,10 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
       assert(decorator.applyExecutableModes(stage, Vector.empty).isRight)
       assert(decorator.replaceInstall(stage).isRight)
       decorator.discardStaged(stage)
-      assert(decorator.writeInstalledMetadata(stage, "1.0.0", digestValue) == Right(meta))
+      // Echoing the spec digest back proves the decorator forwards all four arguments.
+      val specValue = digest("b" * 64)
+      assert(decorator.writeInstalledMetadata(stage, "1.0.0", digestValue, specValue) ==
+        Right(meta.copy(installSpecSha256 = Some(specValue))))
       assert(decorator.readInstalledMetadata(target).contains(meta))
       assert(decorator.readInstalledVersion(target).contains("1.0.0"))
       assert(decorator.verifyInstalledChecksums(target, meta))
@@ -2016,7 +2020,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
         override def writeInstalledMetadata(
             stagedInstall: StagedInstall,
             version: String,
-            artifactSha256: binstaller.config.Sha256Digest
+            artifactSha256: binstaller.config.Sha256Digest,
+            installSpecSha256: binstaller.config.Sha256Digest
         ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
           throw new RuntimeException("metadata boom")
       assert(DirectBinaryInstaller(client, metaThrowFs).installTool(alpha) match
@@ -2488,7 +2493,8 @@ object DirectInstallTest extends TestSuite with CoreTestSupport:
           override def writeInstalledMetadata(
               stagedInstall: StagedInstall,
               version: String,
-              artifactSha256: binstaller.config.Sha256Digest
+              artifactSha256: binstaller.config.Sha256Digest,
+              installSpecSha256: binstaller.config.Sha256Digest
           ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] = reply()
         val res = DirectBinaryInstaller(directCli, fs).installTool(alpha)
         assert(res match

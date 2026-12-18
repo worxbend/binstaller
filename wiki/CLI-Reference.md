@@ -116,12 +116,20 @@ binstaller apply --parallelism 1
 | `--force-installed` | Reinstall tools even when the installed version and checksum already match. |
 
 **Idempotency and metadata:** each installed tool directory stores `.binstaller-version` and a
-`sha256sum`-compatible `.binstaller-checksum` file. On re-runs, tools whose installed version,
-artifact digest, per-file checksums, executables and symlinks already match are skipped
-automatically — even without a state file or after `--reset-state`. Unchecksummed dynamic
-latest-URL tools are checked against the downloaded artifact digest before replacing the live
-install. Pass `--force-installed` to bypass both state and metadata skips and reinstall every
+`sha256sum`-compatible `.binstaller-checksum` file, which also records a SHA-256 of the tool's
+resolved install spec (download URL, archive type and mappings, executables and their modes,
+`createDirectories`, and local symlinks). On re-runs, tools whose installed version, artifact
+digest, install spec, per-file checksums, executables and symlinks already match are skipped
+automatically — even without a state file or after `--reset-state`. Changing any part of the
+install spec reinstalls the tool, even when its version and checksum are unchanged. Unchecksummed
+dynamic latest-URL tools are checked against the downloaded artifact digest before replacing the
+live install. Pass `--force-installed` to bypass both state and metadata skips and reinstall every
 selected tool.
+
+Tools installed by a release that did not record the install spec are reinstalled once on the
+first `apply` after upgrading. That run needs network access: offline, each such tool reports a
+download failure and the run exits non-zero, while existing installs stay untouched. Tools with
+sudo symlinks ask for sudo once.
 
 **Per-tool phases:** `Resolving` → `Planning` → `LoadingState` → `Downloading` →
 `VerifyingChecksum` → `Staging` → `ApplyingModes` → `ReplacingInstall` →

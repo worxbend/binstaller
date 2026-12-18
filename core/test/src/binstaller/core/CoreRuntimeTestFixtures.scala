@@ -503,9 +503,10 @@ private[core] class StubInstallFileSystem extends InstallFileSystem:
   override def writeInstalledMetadata(
       stagedInstall: StagedInstall,
       version: String,
-      artifactSha256: Sha256Digest
+      artifactSha256: Sha256Digest,
+      installSpecSha256: Sha256Digest
   ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
-    Right(InstalledMetadata(version, artifactSha256, Vector.empty))
+    Right(InstalledMetadata(version, artifactSha256, Vector.empty, Some(installSpecSha256)))
 
   override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] = None
 
@@ -615,9 +616,10 @@ private[core] final class RecordingInstallFileSystem(
   override def writeInstalledMetadata(
       stagedInstall: StagedInstall,
       version: String,
-      artifactSha256: Sha256Digest
+      artifactSha256: Sha256Digest,
+      installSpecSha256: Sha256Digest
   ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
-    Right(InstalledMetadata(version, artifactSha256, Vector.empty))
+    Right(InstalledMetadata(version, artifactSha256, Vector.empty, Some(installSpecSha256)))
 
   override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] = None
 

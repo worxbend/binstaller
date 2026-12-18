@@ -134,7 +134,11 @@ Installed-metadata and transition tests should verify `.binstaller-version` and
 `.binstaller-checksum` persistence, symlink refusal, pre- and post-download
 idempotent skipping, `--force-installed` / `ForceInstalled.Enabled` override,
 and manifest-ordered `VersionTransition` reporting across skipped, installed,
-updated, reinstalled, and failed outcomes.
+updated, reinstalled, and failed outcomes. The checksum file also persists the
+install-spec digest: a changed download URL or install layout must reinstall,
+and metadata written without the digest must reinstall once and then skip. Seed
+hand-written metadata with `seedInstalledMetadata(dir, tool, digest)` so it
+carries the digest of the tool the test probes.
 
 ## Native Image Checks
 
