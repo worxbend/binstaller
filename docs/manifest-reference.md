@@ -267,8 +267,9 @@ Beyond unsafe member names, links and the byte budgets, extraction refuses:
 
 - a zip whose central directory is missing or malformed (including names that
   are not valid UTF-8), spans several disks, does not line up exactly with its
-  end record (including any data appended after the end record), exceeds 64 MiB
-  or the entry limit, or lists a member twice;
+  end record, exceeds 64 MiB or the entry limit, or lists a member twice. Bytes
+  appended after the end record, such as a server's padding, are ignored as
+  long as the end record still lies within the last 64 KiB of the file;
 - a tar whose file member has a mode field that is not octal.
 
 File mapping example:

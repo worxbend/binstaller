@@ -117,7 +117,7 @@ then reads `checksum source: pinned by lock file <path>`. Verify the artifact, t
 | `symlink path must not equal its target` | A symlink's `path` and `target` name the same file. Creating the link would delete the executable it should expose. Give the link its own name. |
 | `installDir must not be nested inside tool 'X' installDir` / `installDir must not contain the installDir of tool 'X'` | Two tools share an install directory, or one sits inside the other. Installing one would replace the other, so this fails even when `--only` or `--skip` leaves X out. Give each tool its own directory. |
 | `archive source must not be current directory` / `archive target must not be current directory` | A `files` mapping uses `.` as its `from:` or `to:`. Only a `directories` mapping may: `from: "."` is the whole archive, `to: "."` the install directory. |
-| `zip end of central directory record not found` / `malformed zip central directory` | The zip is damaged or truncated, or has data appended after it. Check the checksum and download it again. |
+| `zip end of central directory record not found` / `malformed zip central directory` | The file is not a zip, is damaged or truncated, or has so much appended after it that its end record is no longer within the last 64 KiB. Check the checksum and download it again. |
 | `multi-disk zip archives are not supported` | The zip is one part of a split archive. Download the single-file release instead. |
 | `invalid tar entry mode` | A file member's mode field in the tar is not an octal number. The archive is damaged or was written by a broken tool. |
 

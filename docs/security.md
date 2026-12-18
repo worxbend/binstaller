@@ -82,9 +82,13 @@ executable. A `mode` configured for a declared executable is applied after
 extraction and always wins.
 
 The zip central directory is validated before any member is written: its end
-record must close the file exactly, a ZIP64 end record must sit where its
-locator says, the directory must line up with the record that follows it,
-names must be valid UTF-8, safe and unique, and multi-disk archives are refused.
+record must lie within the last 64 KiB of the file, a ZIP64 end record must sit
+where its locator says, the directory must line up with the record that follows
+it, names must be valid UTF-8, safe and unique, and multi-disk archives are
+refused. An end record that closes the file exactly is preferred. Bytes
+appended after the end record, such as padding, are tolerated, as the JDK's own
+zip reader tolerates them, but never read: members are streamed from the start
+of the file, and the directory must still line up with the record.
 A tar file member whose mode field is not octal is refused.
 
 ### Extraction Budgets

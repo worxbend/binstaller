@@ -50,8 +50,8 @@ sudo behaviour out of the manifest contract entirely.
   Setuid, setgid, sticky, write and ownership bits from an archive are never applied, and a
   configured `mode` for a declared executable always wins.
 - A zip's central directory is validated and bounded (64 MiB, no more records than the
-  entry-count limit) before any member is written; malformed, multi-disk and appended-to zips are
-  rejected.
+  entry-count limit) before any member is written; malformed and multi-disk zips are rejected.
+  Padding after a zip's end record is tolerated but never read.
 - Path confinement is equivalent across all three archive types.
 
 ---

@@ -90,19 +90,21 @@ private[core] object ZipCentralDirectory:
       else classicLocation(tail, endRecord, position)
     validated(location, maxEntries)
 
-  // The record's comment, whose length is at +20, must reach exactly the last byte of the file.
-  // That is deliberate strictness, so data appended after a zip fails closed; it does not resolve
-  // ambiguity. A crafted comment can still end in a fake record, but the archive is untrusted
-  // anyway, so such a record can only change execute bits or get the archive rejected.
-  private def endRecordIndex(tail: ByteBuffer): Int =
-    var index = tail.limit() - endRecordLength
-    while index >= 0 && !isEndRecordAt(tail, index) do index -= 1
-    if index < 0 then throw IllegalArgumentException(endRecordNotFoundMessage)
-    index
+  // The end record is the last one whose comment (length at +20) ends exactly at the last byte of
+  // the file, so a signature inside a real comment is passed over. Failing that, it is the last one
+  // whose comment fits: a zip padded after its end record still installs, as it did before archive
+  // modes were read and as the JDK's ZipFile allows. validated still requires the directory to line
+  // up with that record, and the padding is never read. A crafted comment can still end in a fake
+  // record, but the archive is untrusted anyway, so such a record can only change execute bits or
+  // get the archive rejected.
+  private def endRecordIndex(tail: ByteBuffer): Int = lastEndRecordIndex(tail, _ == tail.limit())
+    .orElse(lastEndRecordIndex(tail, _ <= tail.limit()))
+    .getOrElse(throw IllegalArgumentException(endRecordNotFoundMessage))
 
-  private def isEndRecordAt(tail: ByteBuffer, index: Int): Boolean =
-    tail.getInt(index) == endRecordSignature &&
-      index + endRecordLength + unsignedShort(tail, index + 20) == tail.limit()
+  private def lastEndRecordIndex(tail: ByteBuffer, acceptsCommentEnd: Int => Boolean): Option[Int] =
+    (tail.limit() - endRecordLength to 0 by -1).find: index =>
+      tail.getInt(index) == endRecordSignature &&
+        acceptsCommentEnd(index + endRecordLength + unsignedShort(tail, index + 20))
 
   private def hasZip64Locator(tail: ByteBuffer, endRecord: Int): Boolean =
     endRecord >= zip64LocatorLength &&

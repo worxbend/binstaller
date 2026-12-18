@@ -182,14 +182,17 @@ object ArchiveMemberModeTest extends TestSuite with CoreTestSupport:
       val tempRoot        = tempDirectory("mode-zip-rejected")
       val zip             = zipArchive(Vector("pkg/alpha" -> "alpha"))
       val directoryOffset = littleEndianAt(zip, zip.length - 22 + 16, 4)
+      val misaligned      = withEndRecordField(zip, 16, directoryOffset + 1L, 4)
       val cases           = Vector(
-        zip.dropRight(22)                 -> "zip end of central directory record not found",
-        (zip :+ 0.toByte)                 -> "zip end of central directory record not found",
-        withEndRecordField(zip, 4, 1L, 2) -> "multi-disk zip archives are not supported",
+        zip.dropRight(22) -> "zip end of central directory record not found",
+        // The end record is searched for only in the last 64 KiB, as the JDK's ZipFile does.
+        (zip ++ Array.fill[Byte](128 * 1024)(0)) -> "zip end of central directory record not found",
+        withEndRecordField(zip, 4, 1L, 2)        -> "multi-disk zip archives are not supported",
         withEndRecordField(zip, 12, 64L * 1024L * 1024L + 1L, 4) ->
           "zip central directory exceeds 67108864 bytes",
-        withEndRecordField(zip, 16, directoryOffset + 1L, 4) -> "malformed zip central directory",
-        withMalformedCentralName(zip, "pkg/alpha")           -> "malformed zip central directory",
+        misaligned                                 -> "malformed zip central directory",
+        (misaligned :+ 0.toByte)                   -> "malformed zip central directory",
+        withMalformedCentralName(zip, "pkg/alpha") -> "malformed zip central directory",
         zipArchiveWithDuplicateLocalEntries(
           Vector("pkg/alpha" -> "alpha"),
           centralNames = Vector("pkg/alpha", "pkg/alpha")
@@ -262,18 +265,47 @@ object ArchiveMemberModeTest extends TestSuite with CoreTestSupport:
 
     test("a zip comment containing an end-record signature does not hide the real one"):
       val tempRoot = tempDirectory("mode-zip-comment")
-      // The fake record's comment-length field falls inside the spaces, so its comment would run
-      // far past the end of the file.
-      val zip = zipArchiveWithUnixModes(
-        Vector("pkg/alpha" -> "alpha"),
-        Map("pkg/alpha"    -> (3, octal("100755"))),
-        comment = "PK\u0005\u0006" + " " * 40
+      val comments = Vector(
+        // The fake record's comment-length field falls inside the spaces, so its comment would run
+        // far past the end of the file.
+        "PK\u0005\u0006" + " " * 40,
+        // The fake record is whole and its empty comment fits, but it does not close the file, so
+        // the record that does is still preferred.
+        "PK\u0005\u0006" + "\u0000" * 18 + "release notes"
       )
       withPlainModes(tempRoot, "a zip comment does not hide the real end record"): plain =>
-        val staging =
-          extracted(tempRoot, ArchiveType.Zip, zip, files = Vector("pkg/alpha" -> "bin/alpha"))
+        comments.foreach: comment =>
+          val zip = zipArchiveWithUnixModes(
+            Vector("pkg/alpha" -> "alpha"),
+            Map("pkg/alpha"    -> (3, octal("100755"))),
+            comment = comment
+          )
+          val staging =
+            extracted(tempRoot, ArchiveType.Zip, zip, files = Vector("pkg/alpha" -> "bin/alpha"))
 
-        assertExecutable(staging.resolve("bin/alpha"), plain)
+          assertExecutable(staging.resolve("bin/alpha"), plain)
+
+    test("a zip padded after its end record keeps its execute bits"):
+      val tempRoot = tempDirectory("mode-zip-padded")
+      val entries  = Vector("pkg/alpha" -> "alpha")
+      val modes    = Map("pkg/alpha" -> (3, octal("100755")))
+      // Extraction before archive modes were kept never read past the central directory, so a
+      // release zip a server padded with zeros installed; it still must.
+      val padded = Vector(
+        zipArchiveWithUnixModes(entries, modes),
+        zipArchiveWithUnixModes(entries, modes, comment = "release build"),
+        asZip64(zipArchiveWithUnixModes(entries, modes))
+      ).map(_ ++ Array.fill[Byte](512)(0))
+      withPlainModes(tempRoot, "a zip padded after its end record keeps its execute bits"): plain =>
+        padded.foreach: bytes =>
+          val staging = extracted(
+            tempRoot,
+            ArchiveType.Zip,
+            bytes,
+            files = Vector("pkg/alpha" -> "bin/alpha")
+          )
+
+          assertExecutable(staging.resolve("bin/alpha"), plain)
 
     test("a configured executables mode wins over the archive's execute bit"):
       Vector(

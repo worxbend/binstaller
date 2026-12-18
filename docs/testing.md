@@ -93,10 +93,10 @@ behavior are tested through them too.
 Archive tests build small in-memory artifacts:
 
 - ZIP tests use `ZipOutputStream`. Mode tests patch a central-directory
-  record's host system and Unix mode (with an optional archive comment), and
-  rewrite the end record into the ZIP64 form. Duplicate-member regressions
-  hand-build local headers plus a central directory that lists a name once or
-  twice.
+  record's host system and Unix mode (with an optional archive comment),
+  rewrite the end record into the ZIP64 form, and append zero padding after
+  the end record. Duplicate-member regressions hand-build local headers plus a
+  central directory that lists a name once or twice.
 - `tar.gz` tests write minimal ustar headers through `GZIPOutputStream` and vary
   entry type flags to cover files, directories, links, and unsupported metadata.
   Mode tests also set the ustar mode field.
