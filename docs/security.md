@@ -72,6 +72,21 @@ Extraction enforces an aggregate expanded-byte budget across all copied members,
 independent of the compressed download cap, to bound decompression bombs that
 would otherwise exhaust disk.
 
+Exactly one bit of an archive's permission metadata reaches disk: whether a
+member is executable, read from the tar header mode or from the Unix mode in a
+zip central-directory record made on Unix or macOS. Every extracted file is
+created with a constant mode chosen by that bit, so the umask decides who may
+read or run it. Read, write, setuid, setgid, sticky and ownership bits from the
+archive are never applied, and zip symlink-typed entries are never made
+executable. A `mode` configured for a declared executable is applied after
+extraction and always wins.
+
+The zip central directory is validated before any member is written: its end
+record must close the file exactly, a ZIP64 end record must sit where its
+locator says, the directory must line up with the record that follows it,
+names must be valid UTF-8, safe and unique, and multi-disk archives are refused.
+A tar file member whose mode field is not octal is refused.
+
 ### Extraction Budgets
 
 Extraction refuses an archive as soon as it would exceed any of these budgets:
@@ -80,6 +95,8 @@ Extraction refuses an archive as soon as it would exceed any of these budgets:
 - Bytes inflated from the compressed stream, including members that are only
   skipped over: 4 GiB. This is the decompression-bomb guard.
 - Entry count: 65536, bounding archives of millions of tiny members.
+- Zip central directory: 64 MiB and no more records than the entry-count
+  limit, read once before extraction.
 - Wall-clock time: 5 minutes, catching degenerate stalls that stay under the
   byte budgets.
 

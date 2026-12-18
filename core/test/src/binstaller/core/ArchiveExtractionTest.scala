@@ -228,11 +228,12 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       val existingFile = installDir.resolve("bin/alpha")
       Files.createDirectories(existingFile.getParent)
       Files.writeString(existingFile, "existing")
+      // The central directory lists the member once, so only the streamed local headers repeat it.
       val installer = DirectBinaryInstaller(
-        FakeBinaryDownloadClient.success(zipArchiveWithDuplicateLocalEntries(Vector(
-          "pkg/alpha" -> "first",
-          "pkg/alpha" -> "second"
-        ))),
+        FakeBinaryDownloadClient.success(zipArchiveWithDuplicateLocalEntries(
+          Vector("pkg/alpha" -> "first", "pkg/alpha" -> "second"),
+          centralNames = Vector("pkg/alpha")
+        )),
         InstallFileSystem.nio
       )
 

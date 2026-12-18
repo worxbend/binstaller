@@ -149,6 +149,10 @@ When the tool ships a whole tree that must stay together:
 
 An archive with no top-level directory installs whole with `from: "."`.
 
+Helpers inside the tree, such as Go's `pkg/tool/linux_amd64/compile`, stay executable when the
+archive records them so; list under `executables` only what must be verified, linked, or given a
+specific `mode`.
+
 ---
 
 ## 🤐 Recipe: `zip` with several executables
@@ -177,7 +181,8 @@ An archive with no top-level directory installs whole with `from: "."`.
 
 Supported archive types: `zip`, `tar.gz`, `tar.xz`. All are extracted natively in-process —
 no `unzip`, `tar` or shell involved. Member names are normalized and confined to a
-staging directory, and only declared mappings are copied into the install directory.
+staging directory, and only declared mappings are copied into the install directory. Only the
+execute bit of an archive member's mode is kept; your umask decides the rest.
 
 ---
 

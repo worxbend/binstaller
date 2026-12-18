@@ -9,6 +9,13 @@ import scala.collection.mutable
 private[core] enum ArchiveEntryKind:
   case File, Directory
 
+private[core] object ArchiveMemberMode:
+  // Octal 0111: the owner, group and other execute bits. Whether any is set is the only part of an
+  // archive's recorded mode that reaches disk; who may run the file is the umask's call.
+  private val anyExecuteBits: Long = 0x49L
+
+  def grantsExecute(mode: Long): Boolean = (mode & anyExecuteBits) != 0L
+
 private[core] final case class ArchiveExtractionLimits(
     maxExtractedBytes: Long,
     maxInflatedBytes: Long,

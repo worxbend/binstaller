@@ -92,10 +92,15 @@ behavior are tested through them too.
 
 Archive tests build small in-memory artifacts:
 
-- ZIP tests use `ZipOutputStream` and hand-built duplicate local headers for
-  duplicate-member regressions.
+- ZIP tests use `ZipOutputStream`. Mode tests patch a central-directory
+  record's host system and Unix mode (with an optional archive comment), and
+  rewrite the end record into the ZIP64 form. Duplicate-member regressions
+  hand-build local headers plus a central directory that lists a name once or
+  twice.
 - `tar.gz` tests write minimal ustar headers through `GZIPOutputStream` and vary
   entry type flags to cover files, directories, links, and unsupported metadata.
+  Mode tests also set the ustar mode field.
+- Modes are written with `octal("0755")`: Scala 3 has no octal literals.
 - `tar.xz` tests compress tar fixtures with `XZOutputStream` and exercise the
   in-process extractor without depending on system `tar`.
 
