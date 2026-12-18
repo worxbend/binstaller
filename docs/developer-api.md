@@ -72,7 +72,8 @@ for the validated configuration model and compatibility notes.
 ## Additive Metadata, Force-Install, And Transition Types
 
 Recent core extensions are additive and preserve source compatibility for existing callers via
-defaulted parameters and default trait methods:
+defaulted parameters and default trait methods, except where noted under the source-incompatible
+changes below:
 
 - `ForceInstalled` (`Enabled` | `Disabled`, with `ForceInstalled.fromFlag(Boolean)`): policy toggle
   for bypassing both state-based and on-disk metadata skip checks during `apply`.
@@ -95,8 +96,8 @@ defaulted parameters and default trait methods:
     the digest too.
 - `InstallFileSystem` default NIO-backed methods: `writeInstalledMetadata`,
   `readInstalledMetadata`, `readInstalledVersion`, `verifyInstalledChecksums`, and
-  `hasInstalledMetadata`. Custom implementations that override `writeInstalledMetadata` must add
-  its `installSpecSha256` parameter; see below.
+  `hasInstalledMetadata`. Implementations and direct callers of `writeInstalledMetadata` must add
+  or pass its `installSpecSha256` parameter; see below.
 - `VersionTransition(toolName, previousVersion, targetVersion, outcome)` and
   `VersionTransitionOutcome` (`Installed` | `Updated` | `Reinstalled` | `Skipped` | `Failed`):
   manifest-ordered version transition records with `VersionTransition.forCompleted`,
@@ -119,11 +120,12 @@ Source-incompatible changes to the prerelease core types:
 - `UrlProvenance.fromResponse` is removed. Build `UrlProvenance(initialUrl, finalUrl, redirects)`
   directly.
 - `InstalledMetadataPort.writeInstalledMetadata` (and so `InstallFileSystem` and
-  `DelegatingInstallFileSystem`) has a fourth parameter, `installSpecSha256: Sha256Digest`.
-  Overrides must add it. A port must persist the digest and return it as `Some` from
-  `readInstalledMetadata`; a port that returns `None` gets no metadata-based skips, so its tools are
-  reinstalled on every run. `renderChecksumFile` and `parseMetadataFiles` cover a port that stores
-  the files elsewhere.
+  `DelegatingInstallFileSystem`) has a fourth parameter, `installSpecSha256: Sha256Digest`, with
+  no default. Overrides must add it, and direct callers, such as a hand-written decorator that
+  forwards to its delegate, must pass it. A port must persist the digest and return it as `Some`
+  from `readInstalledMetadata`; a port that returns `None` gets no metadata-based skips, so its
+  tools are reinstalled on every run. `renderChecksumFile` and `parseMetadataFiles` cover a port
+  that stores the files elsewhere.
 - `InstalledMetadata` has a fourth field, `installSpecSha256: Option[Sha256Digest] = None`.
   Three-argument construction still compiles, but patterns that bind three fields break, and
   equality now compares the digest too.
