@@ -143,7 +143,8 @@ updated, reinstalled, and failed outcomes. The checksum file also persists the
 install-spec digest: a changed download URL or install layout must reinstall,
 and metadata written without the digest must reinstall once and then skip. Seed
 hand-written metadata with `seedInstalledMetadata(dir, tool, digest)` so it
-carries the digest of the tool the test probes.
+carries the digest of the tool the test probes, and stand in for an install
+made by an older release with `rewriteAsLegacyMetadata(installDir)`.
 
 ## Native Image Checks
 

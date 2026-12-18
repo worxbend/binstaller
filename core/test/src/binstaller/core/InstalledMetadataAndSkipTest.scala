@@ -32,15 +32,6 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         .left.map(message => BinaryDownloadError(url, message))
         .map(bytes => BinaryDownloadResult(bytes, UrlProvenance.direct(url)))
 
-  // Rewrites `.binstaller-checksum` the way binstaller wrote it before it recorded the install-spec
-  // digest, so a test can stand in for an install made by an older release.
-  private def rewriteAsLegacyMetadata(installDir: Path): Unit =
-    val current = NioInstalledMetadataStore.read(installDir).getOrElse(abort("expected metadata"))
-    val _       = Files.writeString(
-      installDir.resolve(InstalledMetadata.checksumFileName),
-      InstalledMetadata.renderChecksumFile(current.artifactSha256, current.fileChecksums)
-    )
-
   val tests: Tests = Tests:
     test("direct binary install writes version and checksum metadata files"):
       val tempRoot   = tempDirectory("meta-direct")

@@ -144,6 +144,15 @@ private[core] trait CoreTestSupport
     case Right(metadata) => metadata
     case Left(error)     => abort(s"expected metadata write to succeed, got $error")
 
+  // Rewrites `.binstaller-checksum` the way binstaller wrote it before it recorded the install-spec
+  // digest, so a test can stand in for an install made by an older release.
+  protected def rewriteAsLegacyMetadata(installDir: Path): Unit =
+    val current = NioInstalledMetadataStore.read(installDir).getOrElse(abort("expected metadata"))
+    val _       = Files.writeString(
+      installDir.resolve(InstalledMetadata.checksumFileName),
+      InstalledMetadata.renderChecksumFile(current.artifactSha256, current.fileChecksums)
+    )
+
   protected def sudoSymlinkTool(installDir: Path): ResolvedTool = directTool(
     installDir,
     symlinks = Vector(

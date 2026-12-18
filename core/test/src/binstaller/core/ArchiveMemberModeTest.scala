@@ -142,16 +142,7 @@ object ArchiveMemberModeTest extends TestSuite with CoreTestSupport:
       val tempRoot = tempDirectory("mode-go-toolchain")
       val appsDir  = tempRoot.resolve("apps")
       val config   = writeConfig(tempRoot, goToolchainYaml(appsDir))
-      val service  = statefulService(
-        tempRoot,
-        FakeBinaryDownloadClient.success(gzipped(tarBytesWithModes(Vector(
-          ("go/bin/go", "go", octal("0755")),
-          ("go/bin/gofmt", "gofmt", octal("0755")),
-          ("go/pkg/tool/linux_amd64/compile", "compile", octal("0755")),
-          ("go/pkg/tool/linux_amd64/link", "link", octal("0755")),
-          ("go/src/README.md", "readme", octal("0644"))
-        ))))
-      )
+      val service  = statefulService(tempRoot, FakeBinaryDownloadClient.success(goToolchainTarGz))
       withPlainModes(tempRoot, "a Go-like toolchain can run its unlisted helpers"): plain =>
         val first = service.apply(applyOptions(config))
 
@@ -161,6 +152,28 @@ object ArchiveMemberModeTest extends TestSuite with CoreTestSupport:
         assertExecutable(goRoot.resolve("pkg/tool/linux_amd64/link"), plain)
         assertPlain(goRoot.resolve("src/README.md"), plain)
         assert(permissions(goRoot.resolve("bin/go")) == permissionsOf("rwxr-xr-x"))
+        assert(service.apply(applyOptions(config)).skippedTools == 1)
+
+    test("the first apply after upgrading restores helper execute bits an older release dropped"):
+      val tempRoot = tempDirectory("mode-go-upgrade")
+      val appsDir  = tempRoot.resolve("apps")
+      val config   = writeConfig(tempRoot, goToolchainYaml(appsDir))
+      val service  = statefulService(tempRoot, FakeBinaryDownloadClient.success(goToolchainTarGz))
+      withPlainModes(tempRoot, "the first apply after upgrading restores execute bits"): plain =>
+        assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+        // Stand in for an install made by a release that kept no archive modes: the unlisted helper
+        // lost its execute bit, and the metadata carries no install-spec digest. That missing
+        // digest, not the helper's mode, is what makes the next apply reinstall.
+        val goRoot  = appsDir.resolve("go")
+        val compile = goRoot.resolve("pkg/tool/linux_amd64/compile")
+        val _       = Files.setPosixFilePermissions(compile, plain.file.asJava)
+        rewriteAsLegacyMetadata(goRoot)
+
+        val upgraded = service.apply(applyOptions(config))
+
+        assert(upgraded.status == InstallerRunStatus.Succeeded)
+        assert(upgraded.skippedTools == 0)
+        assertExecutable(compile, plain)
         assert(service.apply(applyOptions(config)).skippedTools == 1)
 
     test(
@@ -384,6 +397,17 @@ object ArchiveMemberModeTest extends TestSuite with CoreTestSupport:
         tar.write(header)
         tar.write(payload)
         tar.write(Array.fill[Byte]((512 - payload.length % 512) % 512)(0))
+
+  /**
+   * A Go-like toolchain whose unlisted helpers under pkg/tool are executable only by their mode.
+   */
+  private def goToolchainTarGz: Array[Byte] = gzipped(tarBytesWithModes(Vector(
+    ("go/bin/go", "go", octal("0755")),
+    ("go/bin/gofmt", "gofmt", octal("0755")),
+    ("go/pkg/tool/linux_amd64/compile", "compile", octal("0755")),
+    ("go/pkg/tool/linux_amd64/link", "link", octal("0755")),
+    ("go/src/README.md", "readme", octal("0644"))
+  )))
 
   private def goToolchainYaml(appsDir: Path): String =
     s"""

@@ -121,10 +121,12 @@ then reads `checksum source: pinned by lock file <path>`. Verify the artifact, t
 | `multi-disk zip archives are not supported` | The zip is one part of a split archive. Download the single-file release instead. |
 | `invalid tar entry mode` | A file member's mode field in the tar is not an octal number. The archive is damaged or was written by a broken tool. |
 
-**A helper fails with `permission denied`** — a tool installed by a binstaller older than the
-release that keeps archive execute bits has its unlisted helpers (Go's
-`pkg/tool/<os>_<arch>/compile`, for example) installed without them, and `apply` keeps skipping
-it as already installed. Reinstall it once with `binstaller apply --force-installed`.
+**A helper fails with `permission denied`** — a binstaller older than the release that keeps
+archive execute bits installed unlisted helpers (Go's `pkg/tool/<os>_<arch>/compile`, for example)
+without them. The first `apply` after upgrading reinstalls every tool whose `.binstaller-checksum`
+lacks the install spec (see State and resume below), which restores those bits. A tool whose
+install directory has neither `.binstaller-version` nor `.binstaller-checksum` can still be skipped
+from saved state and keep the old modes: reinstall it once with `binstaller apply --force-installed`.
 
 **Debugging a `from:` mismatch** — list the archive's real member names:
 
