@@ -9,6 +9,7 @@ import binstaller.config.ExtractMapping
 import binstaller.config.SymlinkPrivilege
 import utest.*
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import scala.compiletime.constValueTuple
 import scala.deriving.Mirror
@@ -199,8 +200,25 @@ object InstallSpecFingerprintTest extends TestSuite with CoreTestPrimitives:
   val tests: Tests = Tests:
     test("the install-spec digest of a known tool never changes"):
       // Every install records this value. A different digest for the same tool would reinstall
-      // every tool once. The constant is the SHA-256 of the canonical text written out by hand.
-      assert(baseDigest.value == "f6b1121a9725a9944d8de00d249a662d9d678f18127c83ab9d19458f26ec0eaa")
+      // every tool once. The canonical text of `baseTool` is written out by hand, one
+      // length-prefixed key and value per line, so an intended encoding change has to edit it and
+      // shows up as a readable diff rather than only a new hex constant.
+      val canonical = """12:download.url=42:https://example.invalid/alpha-1.0.0.tar.gz
+                        |21:download.archive.type=6:tar.gz
+                        |30:download.archive.files[0].from=9:pkg/alpha
+                        |28:download.archive.files[0].to=9:bin/alpha
+                        |36:download.archive.directories[0].from=9:pkg/share
+                        |34:download.archive.directories[0].to=11:share/alpha
+                        |20:createDirectories[0]=5:share
+                        |19:executables[0].path=9:bin/alpha
+                        |19:executables[0].mode=4:0755
+                        |16:symlinks[0].path=8:bin/link
+                        |18:symlinks[0].target=9:bin/alpha
+                        |""".stripMargin
+      val pinned = "f6b1121a9725a9944d8de00d249a662d9d678f18127c83ab9d19458f26ec0eaa"
+
+      assert(Sha256.digest(canonical.getBytes(StandardCharsets.UTF_8)) == pinned)
+      assert(baseDigest.value == pinned)
 
     test("every resolved field is hashed, excluded, or only holds other accounted fields"):
       val included = includedEdits.map(_.field).toSet
