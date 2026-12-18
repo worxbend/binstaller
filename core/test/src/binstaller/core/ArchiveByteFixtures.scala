@@ -29,29 +29,195 @@ private[core] trait ArchiveByteFixtures:
           zip.closeEntry()
     output.toByteArray
 
-  protected def zipArchiveWithDuplicateLocalEntries(entries: Vector[(String, String)])
-      : Array[Byte] =
-    val output = ByteArrayOutputStream()
-    entries.foreach:
+  /** Scala 3 has no octal literals, so file modes are written as their octal digits. */
+  protected def octal(digits: String): Int = Integer.parseInt(digits, 8)
+
+  /**
+   * Hand-built STORED local headers, which `ZipOutputStream` refuses to write twice under one name,
+   * followed by one central-directory record per `centralNames` entry and an end record. Each
+   * central record points at the first local header of its name, so the central directory can list
+   * a member once while the local headers repeat it, or the other way round. An empty
+   * `centralNames` lists every local header's name, in order.
+   */
+  protected def zipArchiveWithDuplicateLocalEntries(
+      entries: Vector[(String, String)],
+      centralNames: Vector[String] = Vector.empty
+  ): Array[Byte] =
+    val output       = ByteArrayOutputStream()
+    val localHeaders = entries.map:
       case (name, content) =>
-        val nameBytes    = name.getBytes(StandardCharsets.UTF_8)
-        val contentBytes = content.getBytes(StandardCharsets.UTF_8)
-        val crc          = CRC32()
-        crc.update(contentBytes)
+        val header = StoredLocalHeader(name, content, output.size())
         writeLittleInt(output, 0x04034b50)
         writeLittleShort(output, 20)
         writeLittleShort(output, 0)
         writeLittleShort(output, 0)
         writeLittleShort(output, 0)
         writeLittleShort(output, 0)
-        writeLittleInt(output, crc.getValue.toInt)
-        writeLittleInt(output, contentBytes.length)
-        writeLittleInt(output, contentBytes.length)
-        writeLittleShort(output, nameBytes.length)
+        writeLittleInt(output, header.crc)
+        writeLittleInt(output, header.contentBytes.length)
+        writeLittleInt(output, header.contentBytes.length)
+        writeLittleShort(output, header.nameBytes.length)
         writeLittleShort(output, 0)
-        output.write(nameBytes)
-        output.write(contentBytes)
+        output.write(header.nameBytes)
+        output.write(header.contentBytes)
+        header
+    val listed          = if centralNames.isEmpty then entries.map(_._1) else centralNames
+    val directoryOffset = output.size()
+    listed.foreach: name =>
+      val header = localHeaders.find(_.name == name).getOrElse(
+        throw IllegalArgumentException(s"no local header named $name")
+      )
+      writeLittleInt(output, 0x02014b50)
+      writeLittleShort(output, 20)
+      writeLittleShort(output, 20)
+      writeLittleShort(output, 0)
+      writeLittleShort(output, 0)
+      writeLittleInt(output, 0)
+      writeLittleInt(output, header.crc)
+      writeLittleInt(output, header.contentBytes.length)
+      writeLittleInt(output, header.contentBytes.length)
+      writeLittleShort(output, header.nameBytes.length)
+      writeLittleShort(output, 0)
+      writeLittleShort(output, 0)
+      writeLittleShort(output, 0)
+      writeLittleShort(output, 0)
+      writeLittleInt(output, 0)
+      writeLittleInt(output, header.offset)
+      output.write(header.nameBytes)
+    writeEndRecord(output, listed.length, output.size() - directoryOffset, directoryOffset)
     output.toByteArray
+
+  private final case class StoredLocalHeader(name: String, content: String, offset: Int):
+    val nameBytes: Array[Byte]    = name.getBytes(StandardCharsets.UTF_8)
+    val contentBytes: Array[Byte] = content.getBytes(StandardCharsets.UTF_8)
+
+    val crc: Int =
+      val checksum = CRC32()
+      checksum.update(contentBytes)
+      checksum.getValue.toInt
+
+  private def writeEndRecord(
+      output: ByteArrayOutputStream,
+      records: Int,
+      directorySize: Int,
+      directoryOffset: Int
+  ): Unit =
+    writeLittleInt(output, 0x06054b50)
+    writeLittleShort(output, 0)
+    writeLittleShort(output, 0)
+    writeLittleShort(output, records)
+    writeLittleShort(output, records)
+    writeLittleInt(output, directorySize)
+    writeLittleInt(output, directoryOffset)
+    writeLittleShort(output, 0)
+
+  /**
+   * A `ZipOutputStream` zip whose central-directory records for the names in `modes` claim the
+   * given (host system, Unix st_mode) pair. `ZipOutputStream` itself always records host 0 (MS-DOS)
+   * and no attributes, so the pair is patched into the "version made by" high byte and the high 16
+   * bits of the external attributes, exactly where Info-ZIP and Go's archive/zip put them.
+   */
+  protected def zipArchiveWithUnixModes(
+      entries: Vector[(String, String)],
+      modes: Map[String, (Int, Int)],
+      comment: String = ""
+  ): Array[Byte] =
+    val output = ByteArrayOutputStream()
+    Using.resource(ZipOutputStream(output)): zip =>
+      if comment.nonEmpty then zip.setComment(comment)
+      entries.foreach:
+        case (name, content) =>
+          zip.putNextEntry(ZipEntry(name))
+          zip.write(content.getBytes(StandardCharsets.UTF_8))
+          zip.closeEntry()
+    val bytes = output.toByteArray
+    centralRecords(bytes, comment.getBytes(StandardCharsets.UTF_8).length).foreach:
+      (record, name) =>
+        modes.get(name).foreach: (host, stMode) =>
+          bytes(record + 5) = host.toByte
+          patchLittleEndian(bytes, record + 38, stMode.toLong << 16, 4)
+    bytes
+
+  /**
+   * A copy of a comment-less zip whose central-directory name `name` starts with 0xFF, a byte that
+   * is never valid UTF-8. The local header keeps the valid name.
+   */
+  protected def withMalformedCentralName(zip: Array[Byte], name: String): Array[Byte] =
+    val bytes  = zip.clone()
+    val record = centralRecords(bytes, 0).collectFirst:
+      case (offset, `name`) => offset
+    .getOrElse(throw IllegalArgumentException(s"no central record named $name"))
+    bytes(record + 46) = 0xff.toByte
+    bytes
+
+  /**
+   * The same comment-less zip with a ZIP64 end record and locator in front of an end record whose
+   * counts, size and offset are saturated, as a writer must lay out an archive past 4 GiB or 65535
+   * members. The central directory and every member are unchanged.
+   */
+  protected def asZip64(zip: Array[Byte]): Array[Byte] =
+    val endRecord = zip.length - 22
+    val records   = littleEndianAt(zip, endRecord + 10, 2)
+    val size      = littleEndianAt(zip, endRecord + 12, 4)
+    val offset    = littleEndianAt(zip, endRecord + 16, 4)
+    val output    = ByteArrayOutputStream()
+    output.write(zip, 0, endRecord)
+    writeLittleInt(output, 0x06064b50)
+    writeLittleLong(output, 44L)
+    writeLittleShort(output, 45)
+    writeLittleShort(output, 45)
+    writeLittleInt(output, 0)
+    writeLittleInt(output, 0)
+    writeLittleLong(output, records)
+    writeLittleLong(output, records)
+    writeLittleLong(output, size)
+    writeLittleLong(output, offset)
+    writeLittleInt(output, 0x07064b50)
+    writeLittleInt(output, 0)
+    writeLittleLong(output, offset + size)
+    writeLittleInt(output, 1)
+    writeEndRecord(output, 0xffff, 0xffffffff, 0xffffffff)
+    output.toByteArray
+
+  /** A copy of a comment-less zip whose end-record field at `fieldOffset` holds `value`. */
+  protected def withEndRecordField(
+      zip: Array[Byte],
+      fieldOffset: Int,
+      value: Long,
+      width: Int
+  ): Array[Byte] =
+    val bytes = zip.clone()
+    patchLittleEndian(bytes, bytes.length - 22 + fieldOffset, value, width)
+    bytes
+
+  /** A copy of an [[asZip64]] archive whose locator points its ZIP64 end record at `value`. */
+  protected def withLocatorOffset(zip64: Array[Byte], value: Long): Array[Byte] =
+    val bytes = zip64.clone()
+    patchLittleEndian(bytes, bytes.length - 22 - 20 + 8, value, 8)
+    bytes
+
+  /** The little-endian unsigned field of `width` bytes at `offset`. */
+  protected def littleEndianAt(bytes: Array[Byte], offset: Int, width: Int): Long =
+    (0 until width).foldLeft(0L): (value, index) =>
+      value | ((bytes(offset + index) & 0xffL) << (8 * index))
+
+  /** Each central-directory record's offset and name, walked from the end record. */
+  private def centralRecords(zip: Array[Byte], commentLength: Int): Vector[(Int, String)] =
+    val endRecord                   = zip.length - 22 - commentLength
+    def field(record: Int, at: Int) = littleEndianAt(zip, record + at, 2).toInt
+    def recordLength(record: Int)   = 46 + field(record, 28) + field(record, 30) + field(record, 32)
+    def recordName(record: Int)     =
+      String(zip, record + 46, field(record, 28), StandardCharsets.UTF_8)
+    val first   = littleEndianAt(zip, endRecord + 16, 4).toInt
+    val records = littleEndianAt(zip, endRecord + 10, 2).toInt
+    Iterator.iterate(first)(record => record + recordLength(record))
+      .take(records)
+      .map(record => record -> recordName(record))
+      .toVector
+
+  private def patchLittleEndian(bytes: Array[Byte], offset: Int, value: Long, width: Int): Unit =
+    (0 until width).foreach: index =>
+      bytes(offset + index) = (value >>> (8 * index)).toByte
 
   protected def writeLittleShort(output: ByteArrayOutputStream, value: Int): Unit =
     output.write(value & 0xff)
@@ -60,6 +226,10 @@ private[core] trait ArchiveByteFixtures:
   protected def writeLittleInt(output: ByteArrayOutputStream, value: Int): Unit =
     writeLittleShort(output, value & 0xffff)
     writeLittleShort(output, (value >>> 16) & 0xffff)
+
+  private def writeLittleLong(output: ByteArrayOutputStream, value: Long): Unit =
+    writeLittleInt(output, value.toInt)
+    writeLittleInt(output, (value >>> 32).toInt)
 
   protected def tarGzArchive(entries: Vector[(String, String)]): Array[Byte] =
     val output = ByteArrayOutputStream()
@@ -204,11 +374,30 @@ private[core] trait ArchiveByteFixtures:
    * One ustar file member: the header (whose name field keeps only the first 100 bytes, as the
    * format forces) followed by the payload padded out to the 512-byte record boundary.
    */
-  protected def writeTarMember(output: OutputStream, name: String, content: String): Unit =
+  protected def writeTarMember(
+      output: OutputStream,
+      name: String,
+      content: String,
+      mode: Int = 0
+  ): Unit =
     val bytes = content.getBytes(StandardCharsets.UTF_8)
-    output.write(tarHeader(name.take(100), bytes.length, '0'))
+    output.write(tarHeader(name.take(100), bytes.length, '0', mode))
     output.write(bytes)
     output.write(Array.fill[Byte]((512 - (bytes.length % 512)) % 512)(0))
+
+  /**
+   * An uncompressed tar of (name, content, mode) file members, for callers to wrap in [[gzipped]]
+   * or [[xzCompressed]]. A name longer than the 100-byte header field gets a GNU long-name
+   * pseudo-entry first, as GNU tar writes it.
+   */
+  protected def tarBytesWithModes(entries: Vector[(String, String, Int)]): Array[Byte] =
+    val output = ByteArrayOutputStream()
+    entries.foreach:
+      case (name, content, mode) =>
+        if name.length > 100 then writeLongNameEntry(output, name)
+        writeTarMember(output, name, content, mode)
+    output.write(Array.fill[Byte](1024)(0))
+    output.toByteArray
 
   /**
    * Gzip whatever `write` puts into the tar, closing the archive with the two zero blocks that end
@@ -249,9 +438,11 @@ private[core] trait ArchiveByteFixtures:
     gzip.close()
     output.toByteArray
 
-  protected def tarHeader(name: String, size: Long, entryType: Char): Array[Byte] =
+  /** A ustar header. A zero `mode` leaves the mode field all NUL, which reads as mode 0. */
+  protected def tarHeader(name: String, size: Long, entryType: Char, mode: Int = 0): Array[Byte] =
     val header = Array.fill[Byte](512)(0)
     writeTarField(header, 0, 100, name)
+    if mode != 0 then writeTarField(header, 100, 8, f"$mode%07o")
     writeTarField(header, 124, 12, f"$size%011o")
     header(156) = entryType.toByte
     header

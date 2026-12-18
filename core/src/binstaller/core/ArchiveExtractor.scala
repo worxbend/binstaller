@@ -9,15 +9,20 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.OpenOption
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
 import scala.util.Try
 import scala.util.Using
 
 private[core] object ArchiveExtractor:
+  private type CreationMode = FileAttribute[java.util.Set[PosixFilePermission]]
+
   // Bytes actually written to disk (the extracted output). Shared with InstalledMetadata so local
   // checksum hashing accepts any extracted regular file up to this limit.
   private[core] val maxExtractedBytes: Long = 1024L * 1024L * 1024L
@@ -56,11 +61,30 @@ private[core] object ArchiveExtractor:
   // blow the budget between entry boundaries. 128 chunks of 64 KiB copyBufferBytes is 8 MiB.
   private val deadlineCheckIntervalChunks: Int = 128
 
+  // Every target is created with a constant mode chosen by one archive bit: whether the member is
+  // executable. An executable member asks for every permission so the umask alone decides, exactly
+  // as mkdir does for a directory (0755 under umask 022); any other member asks for what any new
+  // file gets (0644 under the same umask). Nothing else from the archive's mode reaches disk: no
+  // setuid, setgid or sticky bit, and no write bit.
+  private val executableCreationMode: CreationMode =
+    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxrwxrwx"))
+
+  private val plainCreationMode: CreationMode =
+    PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))
+
+  private val createOptions: java.util.Set[OpenOption] = java.util.Set.of(
+    StandardOpenOption.CREATE,
+    StandardOpenOption.WRITE,
+    LinkOption.NOFOLLOW_LINKS
+  )
+
   /**
    * Extract the manifest's selected members from an archive file into a staging directory.
    *
    * Always streamed from the file: the archive is never held in the JVM heap, so a multi-hundred
-   * megabyte release artifact costs a buffer rather than its own size.
+   * megabyte release artifact costs a buffer rather than its own size. A zip first gets one bounded
+   * pass over its central directory (at most 64 MiB and `maxEntries` records), the only place its
+   * members' Unix modes are recorded.
    */
   def extractFile(
       archive: ResolvedArchive,
@@ -77,8 +101,9 @@ private[core] object ArchiveExtractor:
         val buffered = use(BufferedInputStream(raw, decompressionBufferBytes))
         archive.original.archiveType match
           case ArchiveType.Zip =>
-            val zip = use(ZipInputStream(buffered))
-            streamZipEntries(run, zip)
+            val executables = ZipCentralDirectory.executableMembers(artifact, run)
+            val zip         = use(ZipInputStream(buffered))
+            streamZipEntries(run, zip, executables)
           case ArchiveType.TarGz =>
             val gzip = use(GZIPInputStream(buffered, decompressionBufferBytes))
             streamTarEntries(run, gzip)
@@ -88,7 +113,11 @@ private[core] object ArchiveExtractor:
       .map(_ => run.finish())
     extracted.toEither.left.map(Diagnostics.describe)
 
-  private def streamZipEntries(run: ExtractionRun, zip: ZipInputStream): Unit =
+  private def streamZipEntries(
+      run: ExtractionRun,
+      zip: ZipInputStream,
+      executables: Set[String]
+  ): Unit =
     var entry = zip.getNextEntry
     while entry != null do
       run.beginEntry()
@@ -105,9 +134,10 @@ private[core] object ArchiveExtractor:
           throw IllegalArgumentException("archive file member must not name root directory '.'")
         run.targetsFor(name) match
           case primary +: extras =>
-            writingTo(primary, run): output =>
+            val mode = creationMode(executables.contains(name))
+            writingTo(primary, mode, run): output =>
               copyToEof(zip, output, run)
-            duplicateTo(primary, extras, run)
+            duplicateTo(primary, extras, mode, run)
           case _ => drainToEof(zip, run)
       zip.closeEntry()
       entry = zip.getNextEntry
@@ -122,25 +152,41 @@ private[core] object ArchiveExtractor:
           drainBounded(content, entry.size, run)
         case ArchiveEntryKind.File => run.targetsFor(entry.name) match
             case primary +: extras =>
+              val mode = creationMode(entry.executable)
               // Charged before a single byte is written, so an oversized member is rejected rather
               // than partially extracted.
               run.budget.extract(entry.size)
-              writingTo(primary, run): output =>
+              writingTo(primary, mode, run): output =>
                 copyPreChargedBounded(content, output, entry.size, run)
-              duplicateTo(primary, extras, run)
+              duplicateTo(primary, extras, mode, run)
             case _ => drainBounded(content, entry.size, run)
 
-  // Create the target's parent directories and open it for a full overwrite. TRUNCATE_EXISTING
-  // matters: re-extracting over an older, longer file must not leave that file's tail behind, which
-  // would silently produce a corrupt binary rather than a failure.
-  private def writingTo(target: Path, run: ExtractionRun)(body: OutputStream => Unit): Unit =
+  private def creationMode(executable: Boolean): CreationMode =
+    if executable then executableCreationMode else plainCreationMode
+
+  // Create the target with `mode`, then open it for a full overwrite. TRUNCATE_EXISTING matters:
+  // re-extracting over an older, longer file must not leave that file's tail behind, which would
+  // silently produce a corrupt binary rather than a failure. Extraction never creates links, so a
+  // link at a target's own name was planted, and both opens refuse to write through it.
+  private def writingTo(target: Path, mode: CreationMode, run: ExtractionRun)(
+      body: OutputStream => Unit
+  ): Unit =
     run.ensureParent(target)
+    create(target, mode)
     Using.resource(Files.newOutputStream(
       target,
-      StandardOpenOption.CREATE,
       StandardOpenOption.TRUNCATE_EXISTING,
-      StandardOpenOption.WRITE
+      StandardOpenOption.WRITE,
+      LinkOption.NOFOLLOW_LINKS
     ))(body)
+
+  // Files.newOutputStream cannot pass a creation mode. Files.newByteChannel can, but its channel is
+  // interruptible, so it only creates the file and is closed with no I/O on it: the copy goes
+  // through the uninterruptible newOutputStream, so a cancel stays an InterruptedException. Staging
+  // is fresh and ExtractionRun.recordTarget claims each target once, so this always creates the
+  // file; one that already existed would keep its mode.
+  private def create(target: Path, mode: CreationMode): Unit =
+    Files.newByteChannel(target, createOptions, mode).close()
 
   private def tickChunk(chunks: Int, run: ExtractionRun): Int =
     val next = chunks + 1
@@ -214,17 +260,21 @@ private[core] object ArchiveExtractor:
     if offset > 0 then output.write(buffer, 0, offset)
 
   // A disk-to-disk duplicate does not inflate the archive again, but it is additional extracted
-  // output and must consume the on-disk byte budget.
+  // output and must consume the on-disk byte budget. Each duplicate is created with the primary's
+  // mode, so a member is executable at all of its targets or at none, by construction rather than
+  // by a platform copy's unspecified attribute handling. Files.copy(Path, OutputStream) reads
+  // through the uninterruptible newInputStream, so the kernel copy and cancel semantics are kept.
   private def duplicateTo(
       source: Path,
       extras: Vector[Path],
+      mode: CreationMode,
       run: ExtractionRun
   ): Unit = if extras.nonEmpty then
     val bytes = Files.size(source)
     extras.foreach: target =>
       run.checkDeadline()
       run.budget.writeCopy(bytes)
-      run.ensureParent(target)
       if Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS) then
         throw IllegalArgumentException(s"archive target path is an existing directory: $target")
-      val _ = Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
+      writingTo(target, mode, run): output =>
+        val _ = Files.copy(source, output)

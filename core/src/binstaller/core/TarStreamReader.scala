@@ -3,7 +3,16 @@ package binstaller.core
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
 
-private[core] final case class TarEntry(name: String, kind: ArchiveEntryKind, size: Long)
+/**
+ * One tar member as extraction sees it. `executable` is whether the header mode grants execute to
+ * anyone; nothing else of the mode is kept.
+ */
+private[core] final case class TarEntry(
+    name: String,
+    kind: ArchiveEntryKind,
+    size: Long,
+    executable: Boolean
+)
 
 private[core] object TarStreamReader:
 
@@ -15,6 +24,8 @@ private[core] object TarStreamReader:
   private val blockSize: Int      = 512
   private val nameOffset: Int     = 0
   private val nameLength: Int     = 100
+  private val modeOffset: Int     = 100
+  private val modeLength: Int     = 8
   private val sizeOffset: Int     = 124
   private val sizeLength: Int     = 12
   private val typeFlagOffset: Int = 156
@@ -24,6 +35,7 @@ private[core] object TarStreamReader:
   private[core] val unexpectedEndOfTarEntry: String = "unexpected end of tar entry"
   private val negativeSizeMessage: String           = "tar entry declares a negative size"
   private val invalidSizeMessage: String            = "invalid tar entry size"
+  private val invalidModeMessage: String            = "invalid tar entry mode"
   private val truncatedArchiveMessage: String       = "truncated tar archive"
 
   // A path too long for the 100-byte header field is stored in a GNU 'L'/'K' pseudo-entry or a
@@ -192,7 +204,14 @@ private[core] object TarStreamReader:
       case other => throw IllegalArgumentException(s"unsupported tar entry type '$other': $source")
     if kind == ArchiveEntryKind.File && source == "." then
       throw IllegalArgumentException("archive file member must not name root directory '.'")
-    TarEntry(source, kind, size)
+    // Only file members' modes are consulted, so a directory header with an odd mode is no reason
+    // to refuse the archive; every file member's mode is validated, mapped or not, as its size is.
+    // A base-256 byte (0x80 or above) is not an octal digit and is rejected: no writer uses
+    // base-256 for a mode. PAX defines no mode keyword, and the 'L', 'K', 'x' and 'g'
+    // pseudo-entries never reach this point.
+    val executable = kind == ArchiveEntryKind.File &&
+      ArchiveMemberMode.grantsExecute(tarOctal(header, modeOffset, modeLength, invalidModeMessage))
+    TarEntry(source, kind, size, executable)
 
   private def readTarBlock(input: InputStream, buffer: Array[Byte]): Boolean =
     var offset = 0
@@ -216,7 +235,7 @@ private[core] object TarStreamReader:
     val first = header(offset) & 0xff
     val size  =
       if (first & 0x80) != 0 then decodeBase256(header, offset, length)
-      else tarOctal(header, offset, length)
+      else tarOctal(header, offset, length, invalidSizeMessage)
     if size < 0 then throw IllegalArgumentException(negativeSizeMessage)
     size
 
@@ -233,14 +252,19 @@ private[core] object TarStreamReader:
       index += 1
     value
 
-  private def tarOctal(header: Array[Byte], offset: Int, length: Int): Long =
+  private def tarOctal(
+      header: Array[Byte],
+      offset: Int,
+      length: Int,
+      invalidMessage: String
+  ): Long =
     val end   = indexOfByteOrEnd(header, 0.toByte, offset, offset + length)
     val start = skipLeadingSpaces(header, offset, end)
     if start == end then 0L
     else
       val digitEnd = indexOfByteOrEnd(header, ' '.toByte, start, end)
-      val value    = parseOctalDigits(header, start, digitEnd)
-      requireTrailingSpaces(header, digitEnd, end)
+      val value    = parseOctalDigits(header, start, digitEnd, invalidMessage)
+      requireTrailingSpaces(header, digitEnd, end, invalidMessage)
       value
 
   private def indexOfByteOrEnd(bytes: Array[Byte], value: Byte, from: Int, until: Int): Int =
@@ -253,25 +277,35 @@ private[core] object TarStreamReader:
     while index < until && bytes(index) == ' '.toByte do index += 1
     index
 
-  private def parseOctalDigits(header: Array[Byte], from: Int, until: Int): Long =
+  private def parseOctalDigits(
+      header: Array[Byte],
+      from: Int,
+      until: Int,
+      invalidMessage: String
+  ): Long =
     var value = 0L
     var index = from
     while index < until do
       val byte = header(index)
       if byte < '0'.toByte || byte > '7'.toByte then
-        throw IllegalArgumentException(invalidSizeMessage)
+        throw IllegalArgumentException(invalidMessage)
       val digit = (byte - '0'.toByte).toLong
       if value > (Long.MaxValue - digit) / 8L then
-        throw IllegalArgumentException(invalidSizeMessage)
+        throw IllegalArgumentException(invalidMessage)
       value = (value << 3) | digit
       index += 1
     value
 
-  private def requireTrailingSpaces(header: Array[Byte], from: Int, until: Int): Unit =
+  private def requireTrailingSpaces(
+      header: Array[Byte],
+      from: Int,
+      until: Int,
+      invalidMessage: String
+  ): Unit =
     var index = from
     while index < until do
       if header(index) != ' '.toByte then
-        throw IllegalArgumentException(invalidSizeMessage)
+        throw IllegalArgumentException(invalidMessage)
       index += 1
 
   private def tarPadding(size: Long): Int =

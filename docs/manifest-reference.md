@@ -232,9 +232,11 @@ plan:
           mode: "0755"
 ```
 
-`mode` applies to declared executables only. The install directory and the
-directories inside it get the mode a plain `mkdir` would give them, so the umask
-of the account running `apply` decides who else can use the tool.
+`mode` applies to declared executables, and it always wins: it is set after
+extraction, whatever mode an archive recorded for that member. The install
+directory and the directories inside it get the mode a plain `mkdir` would give
+them, so the umask of the account running `apply` decides who else can use the
+tool.
 
 ## Archives
 
@@ -244,6 +246,30 @@ All three types use native, in-process extraction. Each archive member name is
 normalized and confined to a staging directory before any bytes are written, and
 only declared mapped members are copied into the install directory. Extraction
 also enforces an aggregate expanded-byte budget to bound decompression bombs.
+
+### Member permissions
+
+Only the execute bit of a member's recorded mode is kept: the tar header mode,
+or the Unix mode in a zip central-directory record made on Unix or macOS. A
+member that any of the owner, group or others may execute gets the mode a plain
+`mkdir` gives a directory (`0755` under umask `022`); every other member gets
+the mode any new file gets (`0644` under the same umask). Read, write, setuid,
+setgid, sticky and ownership bits are never applied, and zip entries made on
+other systems are plain files.
+
+So a directory mapping installs helpers such as Go's
+`pkg/tool/<os>_<arch>/compile` executable without listing them. List under
+`executables` what must be verified, linked, or given a specific `mode`.
+
+### Rejected archives
+
+Beyond unsafe member names, links and the byte budgets, extraction refuses:
+
+- a zip whose central directory is missing or malformed (including names that
+  are not valid UTF-8), spans several disks, does not line up exactly with its
+  end record (including any data appended after the end record), exceeds 64 MiB
+  or the entry limit, or lists a member twice;
+- a tar whose file member has a mode field that is not octal.
 
 File mapping example:
 

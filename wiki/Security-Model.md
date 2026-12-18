@@ -46,6 +46,12 @@ sudo behaviour out of the manifest contract entirely.
 - Duplicate member sources and duplicate output targets are rejected.
 - An aggregate expanded-byte budget bounds decompression bombs, independent of the compressed
   download cap.
+- Only the execute bit of a member's recorded mode reaches disk; the umask decides the rest.
+  Setuid, setgid, sticky, write and ownership bits from an archive are never applied, and a
+  configured `mode` for a declared executable always wins.
+- A zip's central directory is validated and bounded (64 MiB, no more records than the
+  entry-count limit) before any member is written; malformed, multi-disk and appended-to zips are
+  rejected.
 - Path confinement is equivalent across all three archive types.
 
 ---

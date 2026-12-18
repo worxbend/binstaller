@@ -51,8 +51,9 @@ reporting, tests, and release workflow.
   where the JDK client exposes it.
 - Add retry policy for transient HTTP failures, keeping retries off for scripts
   unless idempotence is modeled.
-- Add broader malformed archive tests for symlink, hardlink, device, duplicate,
-  and permission metadata cases across all supported archive types.
+- Add broader malformed archive tests for symlink, hardlink, device, and
+  duplicate cases across all supported archive types. Permission metadata is
+  now covered: tar and zip tests pin which mode bits reach disk.
 - Add richer structured reporting for apply, including per-tool phases and
   redacted command/env detail in verbose mode.
 - Exercise the GitHub release workflow in CI with a real native-image run and
@@ -85,10 +86,12 @@ reporting, tests, and release workflow.
   same pre-write confinement as the other formats.
 - Can archives create unsafe symlinks, hardlinks, special files, duplicate
   paths, permissions, or ownership escapes? The native tar path (used by both
-  tar.gz and tar.xz) rejects link and unsupported tar entry types, and extraction
-  ignores archive ownership and mode metadata. Duplicate mapped targets are
-  rejected. Native zip currently treats non-directory entries as files and should
-  gain explicit symlink metadata tests.
+  tar.gz and tar.xz) rejects link and unsupported tar entry types. Extraction
+  ignores archive ownership and keeps only the execute bit of a member's mode;
+  setuid, setgid, sticky and write bits are never applied. Duplicate mapped
+  targets are rejected. Native zip treats non-directory entries as files: a
+  symlink-typed entry is never made executable, but it is still extracted as a
+  file holding the link text, and should gain explicit rejection.
 - Can manifest paths escape appsDir or clobber user files? Resolved install dirs
   now must be under `appsDir` and cannot nest inside another tool. Executable,
   create-directory, local symlink, and archive target writes are constrained
