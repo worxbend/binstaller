@@ -12,6 +12,8 @@ import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 /** Installed version/checksum metadata, idempotent skip behavior, and ForceInstalled policy. */
 object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
@@ -31,6 +33,14 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       payloadFor(url)
         .left.map(message => BinaryDownloadError(url, message))
         .map(bytes => BinaryDownloadResult(bytes, UrlProvenance.direct(url)))
+
+  /** Every regular file under `installDir`, by relative path, with its content. */
+  private def installedFiles(installDir: Path): Map[String, String] =
+    Using.resource(Files.walk(installDir)): paths =>
+      paths.iterator().asScala
+        .filter(path => Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+        .map(path => installDir.relativize(path).toString -> Files.readString(path))
+        .toMap
 
   val tests: Tests = Tests:
     test("direct binary install writes version and checksum metadata files"):
@@ -2923,6 +2933,36 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(settled.status == InstallerRunStatus.Succeeded)
       assert(settled.skippedTools == 1)
       assert(downloads.downloadCount == 2)
+
+    test(
+      "offline, the upgrade reinstall keeps every install and stops at the first tool unless continueOnError"
+    ):
+      // The upgrade notes in README.md and the wiki promise exactly this for an offline host.
+      Vector(
+        false -> Vector("alpha"),
+        true  -> Vector("alpha", "beta")
+      ).foreach: (continueOnError, attempted) =>
+        val tempRoot = tempDirectory(s"spec-legacy-offline-$continueOnError")
+        val config   =
+          writeConfig(tempRoot, twoToolYaml(tempRoot, "offline.state.json", continueOnError))
+        val online    = CountingDownloadClient(_ => Right("v1".getBytes(StandardCharsets.UTF_8)))
+        val installed = statefulService(tempRoot, online).apply(applyOptions(config))
+        assert(installed.status == InstallerRunStatus.Succeeded)
+        val installs = Vector("alpha", "beta").map(name => tempRoot.resolve(s"apps/$name"))
+        installs.foreach(rewriteAsLegacyMetadata)
+        val before  = installs.map(installedFiles)
+        val offline = CountingDownloadClient(_ => Left("network is unreachable"))
+
+        // One download at a time, so which tools are attempted does not depend on timing.
+        val upgraded = statefulService(tempRoot, offline).apply(
+          applyOptions(config).copy(applyParallelism = parallelism(1))
+        )
+
+        val outcomes = upgraded.versionTransitions.map(t => t.toolName -> t.outcome)
+        assert(upgraded.status == InstallerRunStatus.Failed)
+        assert(offline.downloadCount == attempted.size)
+        assert(outcomes == attempted.map(name => toolName(name) -> VersionTransitionOutcome.Failed))
+        assert(installs.map(installedFiles) == before)
 
     test(
       "a state-completed tool whose metadata lacks the digest is reinstalled, then resumes from state"

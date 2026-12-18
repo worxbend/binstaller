@@ -127,9 +127,10 @@ live install. Pass `--force-installed` to bypass both state and metadata skips a
 selected tool.
 
 Tools installed by a release that did not record the install spec are reinstalled once on the
-first `apply` after upgrading. That run needs network access: offline, each such tool reports a
-download failure and the run exits non-zero, while existing installs stay untouched. Tools with
-sudo symlinks ask for sudo once.
+first `apply` after upgrading. That run needs network access. Offline, the first such tool in
+manifest order fails its download and the run stops there and exits non-zero; later tools are
+cancelled unless `spec.policy.continueOnError` is `true`. Existing installs stay untouched. Tools
+with sudo symlinks ask for sudo once.
 
 **Per-tool phases:** `Resolving` → `Planning` → `LoadingState` → `Downloading` →
 `VerifyingChecksum` → `Staging` → `ApplyingModes` → `ReplacingInstall` →

@@ -165,9 +165,10 @@ or mappings, executables or their modes, `createDirectories`, or local symlinks.
 
 Every tool reinstalling once on the first `apply` after upgrading binstaller is expected: older
 releases did not record the install spec in `.binstaller-checksum`. That run needs network access.
-Offline, each tool reports a download failure and the run exits failed, while existing installs
-stay untouched; run one online `apply`, or `--skip` the tools that cannot be reached. Tools with
-sudo symlinks ask for sudo once.
+Offline, the first tool in manifest order fails its download and the run stops there and exits
+failed, while existing installs stay untouched. Run one online `apply`, or `--skip` the tools that
+cannot be reached: with the default policy they show up one per run, and with
+`spec.policy.continueOnError: true` all in one run. Tools with sudo symlinks ask for sudo once.
 
 ---
 

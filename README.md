@@ -292,7 +292,7 @@ changes (including the download URL of a tool without a checksum), or when insta
 - 🧊 `plan` never touches state.
 - 🔄 Use `--reset-state` to ignore compatible saved state, and `--force-installed` to bypass both state and `.binstaller-version` / `.binstaller-checksum` skip checks and reinstall every selected tool.
 - 📊 At the end of `apply`, the summary includes a `versions:` section listing each tool's version transition (`previous -> target (outcome)`).
-- ⬆️ Tools installed by a release that did not record the install spec are reinstalled once on the first `apply` after upgrading, then skipped as usual. That run needs network access: offline, each such tool reports a download failure and the run exits failed, while every existing install stays untouched. Tools with sudo symlinks ask for sudo once. Run one online `apply`, or `--skip` the tools that cannot be reached.
+- ⬆️ Tools installed by a release that did not record the install spec are reinstalled once on the first `apply` after upgrading, then skipped as usual. That run needs network access. Offline, the first such tool in manifest order fails its download and the run stops there and exits failed; later tools are cancelled unless `spec.policy.continueOnError` is `true`. Every existing install stays untouched. Tools with sudo symlinks ask for sudo once. Run one online `apply`, or `--skip` the tools that cannot be reached; with the default policy they show up one per run.
 
 ---
 

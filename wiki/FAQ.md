@@ -157,9 +157,10 @@ reinstalls it, even when the version and checksum stay the same. Sudo symlinks l
 install directory and are checked directly instead.
 
 After upgrading from a release that did not record the install spec, every tool is reinstalled once
-on the next `apply`. That run needs network access: offline, each tool reports a download failure
-and the run exits failed, but existing installs stay untouched. Tools with sudo symlinks ask for
-sudo once.
+on the next `apply`. That run needs network access. Offline, the first tool in manifest order fails
+its download and the run stops there and exits failed; later tools are cancelled unless
+`spec.policy.continueOnError` is `true`. Existing installs stay untouched. Tools with sudo symlinks
+ask for sudo once.
 
 ---
 
