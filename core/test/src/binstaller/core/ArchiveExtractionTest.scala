@@ -935,14 +935,24 @@ object ArchiveExtractionTest extends TestSuite with CoreTestSupport:
       Files.writeString(preFileStage.resolve(InstalledMetadata.versionFileName), "planted")
       assert(
         NioInstalledMetadataStore
-          .writeToStagingDir(preFileStage, "1.0.0", Sha256Digest.trusted("a" * 64))
+          .writeToStagingDir(
+            preFileStage,
+            "1.0.0",
+            Sha256Digest.trusted("a" * 64),
+            Sha256Digest.trusted("b" * 64)
+          )
           .left.exists(_.contains("pre-existing"))
       )
       val preDirStage = Files.createDirectories(tempRoot.resolve("pre-dir-stage"))
       Files.createDirectories(preDirStage.resolve(InstalledMetadata.checksumFileName))
       assert(
         NioInstalledMetadataStore
-          .writeToStagingDir(preDirStage, "1.0.0", Sha256Digest.trusted("a" * 64))
+          .writeToStagingDir(
+            preDirStage,
+            "1.0.0",
+            Sha256Digest.trusted("a" * 64),
+            Sha256Digest.trusted("b" * 64)
+          )
           .left.exists(_.contains("pre-existing"))
       )
 

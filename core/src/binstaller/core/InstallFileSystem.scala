@@ -158,20 +158,28 @@ trait InstalledMetadataPort:
   /**
    * Write `.binstaller-version` and `.binstaller-checksum` into a staged install tree.
    *
+   * `installSpecSha256` is the digest of the resolved install spec that produced the tree. An
+   * implementation must persist it so [[readInstalledMetadata]] can return it as `Some`; without it
+   * the tool is never skipped as already installed.
+   *
    * Default performs host NIO writes under `stagedInstall.stagingDir`; override in
    * non-NIO/in-memory implementations.
    */
   def writeInstalledMetadata(
       stagedInstall: StagedInstall,
       version: String,
-      artifactSha256: Sha256Digest
+      artifactSha256: Sha256Digest,
+      installSpecSha256: Sha256Digest
   ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] = NioInstalledMetadataStore
-    .writeToStagingDir(stagedInstall.stagingDir, version, artifactSha256)
+    .writeToStagingDir(stagedInstall.stagingDir, version, artifactSha256, installSpecSha256)
     .left
     .map(InstallFileSystemError.StagingFailed.apply)
 
   /**
    * Read installed version and checksum metadata from `installDir`, if valid.
+   *
+   * Metadata whose `installSpecSha256` is `None` (written before binstaller recorded the digest, or
+   * by a port that does not persist it) never justifies a skip, so the tool is reinstalled.
    *
    * Default performs host NIO reads under `installDir`; override in non-NIO/in-memory
    * implementations.
@@ -319,9 +327,10 @@ abstract class DelegatingInstallFileSystem(protected val delegate: InstallFileSy
   override def writeInstalledMetadata(
       stagedInstall: StagedInstall,
       version: String,
-      artifactSha256: Sha256Digest
+      artifactSha256: Sha256Digest,
+      installSpecSha256: Sha256Digest
   ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
-    delegate.writeInstalledMetadata(stagedInstall, version, artifactSha256)
+    delegate.writeInstalledMetadata(stagedInstall, version, artifactSha256, installSpecSha256)
 
   override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
     delegate.readInstalledMetadata(installDir)

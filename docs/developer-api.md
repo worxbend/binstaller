@@ -77,15 +77,26 @@ defaulted parameters and default trait methods:
 - `ForceInstalled` (`Enabled` | `Disabled`, with `ForceInstalled.fromFlag(Boolean)`): policy toggle
   for bypassing both state-based and on-disk metadata skip checks during `apply`.
   `InstallerOptions.forceInstalled` defaults to `ForceInstalled.Disabled`.
-- `InstalledMetadata(version, artifactSha256, fileChecksums)` and
+- `InstalledMetadata(version, artifactSha256, fileChecksums, installSpecSha256 = None)` and
   `InstalledFileChecksum(relativePath, sha256)`: typed representation and codec for
   `.binstaller-version` (`InstalledMetadata.versionFileName`) and the `sha256sum`-compatible
   `.binstaller-checksum` (`InstalledMetadata.checksumFileName`) written inside each staged install
-  directory, with `renderVersionFile`, `parseVersionFile`, `renderChecksumFile`, and
-  `parseChecksumFile`.
+  directory, with `renderVersionFile`, `parseVersionFile`, `renderChecksumFile`,
+  `parseChecksumFile`, and `parseMetadataFiles`.
+  - `installSpecSha256` is the SHA-256 of the tool's resolved install spec (download URL, archive
+    type and mappings, executables and modes, `createDirectories`, local symlinks).
+    `InstalledMetadata.installSpecSha256For(tool)` computes it for a `ResolvedTool`. `None` means
+    the metadata predates the digest, and such metadata never justifies a skip.
+  - `renderChecksumFile(artifactSha256, fileChecksums, installSpecSha256 = None)` writes an
+    `# install-spec-sha256:` header after `# artifact-sha256:` when the digest is given.
+  - `parseChecksumFile` validates that header (a duplicate or malformed one rejects the file) but
+    still returns only `(artifactSha256, fileChecksums)`. `parseMetadataFiles(versionContent,
+    checksumContent)` is the inverse of `renderVersionFile` plus `renderChecksumFile` and returns
+    the digest too.
 - `InstallFileSystem` default NIO-backed methods: `writeInstalledMetadata`,
   `readInstalledMetadata`, `readInstalledVersion`, `verifyInstalledChecksums`, and
-  `hasInstalledMetadata`. Existing custom implementations continue to compile without changes.
+  `hasInstalledMetadata`. Custom implementations that override `writeInstalledMetadata` must add
+  its `installSpecSha256` parameter; see below.
 - `VersionTransition(toolName, previousVersion, targetVersion, outcome)` and
   `VersionTransitionOutcome` (`Installed` | `Updated` | `Reinstalled` | `Skipped` | `Failed`):
   manifest-ordered version transition records with `VersionTransition.forCompleted`,
@@ -107,3 +118,12 @@ Source-incompatible changes to the prerelease core types:
   compatible existing lock file.
 - `UrlProvenance.fromResponse` is removed. Build `UrlProvenance(initialUrl, finalUrl, redirects)`
   directly.
+- `InstalledMetadataPort.writeInstalledMetadata` (and so `InstallFileSystem` and
+  `DelegatingInstallFileSystem`) has a fourth parameter, `installSpecSha256: Sha256Digest`.
+  Overrides must add it. A port must persist the digest and return it as `Some` from
+  `readInstalledMetadata`; a port that returns `None` gets no metadata-based skips, so its tools are
+  reinstalled on every run. `renderChecksumFile` and `parseMetadataFiles` cover a port that stores
+  the files elsewhere.
+- `InstalledMetadata` has a fourth field, `installSpecSha256: Option[Sha256Digest] = None`.
+  Three-argument construction still compiles, but patterns that bind three fields break, and
+  equality now compares the digest too.

@@ -76,8 +76,9 @@ happens.
 5. `plan` renders the selected `ResolvedPlan` directly as script-friendly text.
 6. `apply` checks state compatibility and on-disk install metadata
    (`.binstaller-version` and `.binstaller-checksum`), skips unchanged tools
-   whose version, artifact digest, per-file checksums, executables, and symlinks
-   already match (unless `ForceInstalled.Enabled` / `--force-installed` is set),
+   whose version, artifact digest, install-spec digest, per-file checksums,
+   executables, and symlinks already match (unless `ForceInstalled.Enabled` /
+   `--force-installed` is set),
    stages downloads with `.binstaller-version` and `sha256sum`-compatible
    `.binstaller-checksum` metadata before atomic replacement, writes apply state
    after terminal tool results, tracks per-tool `VersionTransition` outcomes in
@@ -154,7 +155,12 @@ Current phases are `Resolving`, `Planning`, `LoadingState`, `Downloading`,
   (`NOFOLLOW_LINKS`) and enforce bounded strict UTF-8 decoding.
 - Idempotent skipping checks on-disk metadata, per-file SHA-256 checksums,
   executables, and symlinks; `ForceInstalled.Enabled` (`--force-installed`)
-  bypasses both state-based and metadata-based skips.
+  bypasses both state-based and metadata-based skips. `.binstaller-checksum`
+  also records `InstallSpecFingerprint`, a SHA-256 of the resolved fields that
+  decide what a reinstall puts into the install directory (download URL,
+  archive type and mappings, executables and modes, `createDirectories`, local
+  symlinks). Every metadata-based skip, including state resume, requires it to
+  match, so metadata without it is reinstalled once.
 - `Summary.versionTransitions` and `InstallerResult.versionTransitions` preserve
   manifest order across skipped, installed, updated, reinstalled, and failed
   tools.

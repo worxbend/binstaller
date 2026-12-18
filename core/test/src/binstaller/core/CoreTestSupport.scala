@@ -5,6 +5,7 @@ import binstaller.config.ArchiveExtract
 import binstaller.config.ArchiveSpec
 import binstaller.config.ArchiveType
 import binstaller.config.ExtractMapping
+import binstaller.config.Sha256Digest
 import binstaller.config.ValidationError
 import binstaller.config.SymlinkPrivilege
 import utest.*
@@ -125,6 +126,23 @@ private[core] trait CoreTestSupport
     executables = executables,
     symlinks = symlinks
   )
+
+  /**
+   * Write metadata into `dir` as apply would after installing `tool`, install-spec digest included,
+   * so a probe of that same `tool` sees an install made from its spec.
+   */
+  protected def seedInstalledMetadata(
+      dir: Path,
+      tool: ResolvedTool,
+      artifactSha256: Sha256Digest
+  ): InstalledMetadata = NioInstalledMetadataStore.writeToStagingDir(
+    dir,
+    ResolvedVersion.render(tool.version),
+    artifactSha256,
+    InstallSpecFingerprint.of(tool)
+  ) match
+    case Right(metadata) => metadata
+    case Left(error)     => abort(s"expected metadata write to succeed, got $error")
 
   protected def sudoSymlinkTool(installDir: Path): ResolvedTool = directTool(
     installDir,

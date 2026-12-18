@@ -1378,7 +1378,11 @@ object VersionsAndLockTest extends TestSuite with CoreTestSupport:
       val driftedArtifactSha = digest("0" * 64)
       Files.writeString(
         appsDir.resolve("gamma").resolve(InstalledMetadata.checksumFileName),
-        InstalledMetadata.renderChecksumFile(driftedArtifactSha, gammaMeta.fileChecksums)
+        InstalledMetadata.renderChecksumFile(
+          driftedArtifactSha,
+          gammaMeta.fileChecksums,
+          gammaMeta.installSpecSha256
+        )
       )
       val run3 = makeService(Map(alphaUrl -> alphaBytes, gammaUrl -> gammaBytes))
       val res3 = run3.service.apply(lockedOptions)

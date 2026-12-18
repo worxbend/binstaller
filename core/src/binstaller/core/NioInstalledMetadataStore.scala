@@ -59,12 +59,22 @@ private[core] object NioInstalledMetadataStore:
       case Failure(error) => Left(Diagnostics.describe(error))
       case Success(files) => digestAll(files.sortBy(_._1))
 
-  /** Compute checksums and write both metadata files to `stagingDir`, refusing symlinks. */
+  /**
+   * Compute checksums and write both metadata files to `stagingDir`, refusing symlinks.
+   *
+   * `installSpecSha256` is recorded in `.binstaller-checksum` so a later skip can prove the install
+   * was produced by the same resolved spec.
+   */
   def writeToStagingDir(
       stagingDir: Path,
       version: String,
-      artifactSha256: Sha256Digest
+      artifactSha256: Sha256Digest,
+      installSpecSha256: Sha256Digest
   ): Either[String, InstalledMetadata] =
+    // Checked before any file is touched: the version file is written first, so a late failure
+    // would leave a half-written staging directory behind.
+    val validInstallSpec =
+      Objects.requireNonNull(installSpecSha256, "installSpecSha256 must not be null")
     val normalizedStaging = stagingDir.toAbsolutePath.normalize()
     val versionPath       = normalizedStaging.resolve(InstalledMetadata.versionFileName)
     val checksumPath      = normalizedStaging.resolve(InstalledMetadata.checksumFileName)
@@ -80,7 +90,8 @@ private[core] object NioInstalledMetadataStore:
       _ <- rejectExistingMetadataTarget(versionPath, InstalledMetadata.versionFileName)
       _ <- rejectExistingMetadataTarget(checksumPath, InstalledMetadata.checksumFileName)
       fileChecksums <- computeFileChecksums(normalizedStaging)
-      metadata = InstalledMetadata(normalizedVersion, artifactSha256, fileChecksums)
+      metadata =
+        InstalledMetadata(normalizedVersion, artifactSha256, fileChecksums, Some(validInstallSpec))
       written <- writeMetadataFiles(versionPath, checksumPath, metadata)
     yield written
 
@@ -94,18 +105,27 @@ private[core] object NioInstalledMetadataStore:
         maxVersionFileBytes
       ).flatMap(InstalledMetadata.parseVersionFile)
 
-  /** Read both `.binstaller-version` and `.binstaller-checksum` without following symlinks. */
+  /**
+   * Read both `.binstaller-version` and `.binstaller-checksum` without following symlinks.
+   *
+   * `installSpecSha256` is `None` when the checksum file has no install-spec header.
+   */
   def read(installDir: Path): Option[InstalledMetadata] =
     val normalizedDir = installDir.toAbsolutePath.normalize()
     if !Files.isDirectory(normalizedDir, LinkOption.NOFOLLOW_LINKS) then None
     else
       for
-        version                         <- readVersion(normalizedDir)
-        (artifactSha256, fileChecksums) <- readChecksumFileStreaming(
+        version <- readVersion(normalizedDir)
+        parsed  <- readChecksumFileStreaming(
           normalizedDir.resolve(InstalledMetadata.checksumFileName),
           maxChecksumFileBytes
         )
-      yield InstalledMetadata(version, artifactSha256, fileChecksums)
+      yield InstalledMetadata(
+        version,
+        parsed.artifactSha256,
+        parsed.fileChecksums,
+        parsed.installSpecSha256
+      )
 
   /**
    * Verify every file recorded in `metadata` exists as a non-symlink regular file matching SHA-256.
@@ -180,7 +200,7 @@ private[core] object NioInstalledMetadataStore:
   private[core] def readChecksumFileStreaming(
       path: Path,
       maxBytes: Long
-  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
+  ): Option[ChecksumFileContents] =
     if !isRegularFileWithinLimit(path, maxBytes) then None
     else
       Using.Manager: use =>
@@ -191,7 +211,7 @@ private[core] object NioInstalledMetadataStore:
   private[core] def parseBoundedChecksumStream(
       input: InputStream,
       maxBytes: Long
-  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] = Using.Manager: use =>
+  ): Option[ChecksumFileContents] = Using.Manager: use =>
     val bounded = use(BoundedInputStream(input, maxBytes))
     val reader  = use(BufferedReader(InputStreamReader(bounded, PersistedJson.strictUtf8Decoder())))
     val parsed  = InstalledMetadata.parseChecksumLines(reader)
@@ -260,7 +280,12 @@ private[core] object NioInstalledMetadataStore:
       StandardOpenOption.CREATE_NEW,
       StandardOpenOption.WRITE
     )): writer =>
-      InstalledMetadata.writeChecksumFile(writer, metadata.artifactSha256, metadata.fileChecksums)
+      InstalledMetadata.writeChecksumFile(
+        writer,
+        metadata.artifactSha256,
+        metadata.installSpecSha256,
+        metadata.fileChecksums
+      )
     metadata
   match
     case Success(written) => Right(written)

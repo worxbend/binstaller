@@ -149,6 +149,16 @@ the feature, not a bug. Use `--reset-state` to ignore incompatible or stale stat
 `--force-installed` when you want to bypass on-disk version/checksum checks and reinstall every
 selected tool.
 
+A tool is reinstalled, not skipped, when its install spec changed: the download URL, archive type
+or mappings, executables or their modes, `createDirectories`, or local symlinks. Fixing a wrong
+`download.url` therefore takes effect on the next `apply` without `--force-installed`.
+
+Every tool reinstalling once on the first `apply` after upgrading binstaller is expected: older
+releases did not record the install spec in `.binstaller-checksum`. That run needs network access.
+Offline, each tool reports a download failure and the run exits failed, while existing installs
+stay untouched; run one online `apply`, or `--skip` the tools that cannot be reached. Tools with
+sudo symlinks ask for sudo once.
+
 ---
 
 ## 🧑‍💼 Sudo symlinks

@@ -180,7 +180,8 @@ private[core] final class ToolArtifactPreparer(
       stagedInstall: StagedInstall,
       artifactSha256: Sha256Digest
   ): Either[ToolInstallError, Unit] =
-    val onFailure = ToolInstallError.StagingFailed(tool.name, _)
+    val onFailure   = ToolInstallError.StagingFailed(tool.name, _)
+    val installSpec = InstallSpecFingerprint.of(tool)
     InstallStageSupport
       .isolateFileSystemValue(
         valueLabel = "installed metadata",
@@ -188,10 +189,12 @@ private[core] final class ToolArtifactPreparer(
         mapError = (error: InstallFileSystemError.StagingFailed) =>
           onFailure(InstallStageSupport.nonNullFileSystemMessage(error.message))
       )(
+        // Named: both digests share one type, and swapping them would silently break every skip.
         fileSystem.writeInstalledMetadata(
           stagedInstall,
           ResolvedVersion.render(tool.version),
-          artifactSha256
+          artifactSha256 = artifactSha256,
+          installSpecSha256 = installSpec
         )
       )
       .map(_ => ())

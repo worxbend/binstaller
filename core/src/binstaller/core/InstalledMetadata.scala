@@ -15,10 +15,24 @@ import scala.util.Using
 /** One installed file's relative path paired with its SHA-256 digest. */
 final case class InstalledFileChecksum(relativePath: String, sha256: Sha256Digest)
 
-/** Version and integrity metadata persisted inside an installed tool directory. */
+/**
+ * Version and integrity metadata persisted inside an installed tool directory.
+ *
+ * `installSpecSha256` is the digest of the resolved install spec that produced the directory (see
+ * [[InstalledMetadata.installSpecSha256For]]). `None` means the metadata was written before
+ * binstaller recorded that digest, or a port did not persist it; it never justifies a skip.
+ */
 final case class InstalledMetadata(
     version: String,
     artifactSha256: Sha256Digest,
+    fileChecksums: Vector[InstalledFileChecksum],
+    installSpecSha256: Option[Sha256Digest] = None
+)
+
+/** Parsed `.binstaller-checksum` body, including the optional install-spec header. */
+private[core] final case class ChecksumFileContents(
+    artifactSha256: Sha256Digest,
+    installSpecSha256: Option[Sha256Digest],
     fileChecksums: Vector[InstalledFileChecksum]
 )
 
@@ -34,11 +48,13 @@ object InstalledMetadata:
   /** All reserved metadata filenames managed by binstaller inside a tool install directory. */
   val metadataFileNames: Set[String] = Set(versionFileName, checksumFileName)
 
-  private val checksumHeaderLine: String   = "# binstaller-checksum v1"
-  private val artifactHeaderKey: String    = "# artifact-sha256:"
-  private val artifactHeaderPrefix: String = "# artifact-sha256: "
-  private val checksumSeparatorLength: Int = 2
-  private val checksumPathOffset: Int      = Sha256Digest.hexLength + checksumSeparatorLength
+  private val checksumHeaderLine: String      = "# binstaller-checksum v1"
+  private val artifactHeaderKey: String       = "# artifact-sha256:"
+  private val artifactHeaderPrefix: String    = "# artifact-sha256: "
+  private val installSpecHeaderKey: String    = "# install-spec-sha256:"
+  private val installSpecHeaderPrefix: String = "# install-spec-sha256: "
+  private val checksumSeparatorLength: Int    = 2
+  private val checksumPathOffset: Int         = Sha256Digest.hexLength + checksumSeparatorLength
 
   /** Render `.binstaller-version` as a single trimmed line terminated by a newline. */
   def renderVersionFile(version: String): String =
@@ -54,35 +70,87 @@ object InstalledMetadata:
       if trimmed.isEmpty || trimmed.exists(Character.isISOControl) then None
       else Some(trimmed)
 
-  /** Render `.binstaller-checksum` in sha256sum-compatible format with artifact-digest header. */
+  /**
+   * Digest of `tool`'s resolved install spec, as apply records it in `.binstaller-checksum`.
+   *
+   * For ports and test doubles that synthesise metadata instead of writing it through the default
+   * [[InstalledMetadataPort.writeInstalledMetadata]]. Throws `NullPointerException` when `tool` or
+   * one of its nested fields is null.
+   */
+  def installSpecSha256For(tool: ResolvedTool): Sha256Digest =
+    InstallSpecFingerprint.of(Objects.requireNonNull(tool, "tool must not be null"))
+
+  /**
+   * Render `.binstaller-checksum` in sha256sum-compatible format with an artifact-digest header
+   * and, when given, an install-spec digest header.
+   */
   def renderChecksumFile(
       artifactSha256: Sha256Digest,
-      fileChecksums: Vector[InstalledFileChecksum]
+      fileChecksums: Vector[InstalledFileChecksum],
+      installSpecSha256: Option[Sha256Digest] = None
   ): String =
-    val validArtifact  = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
-    val validChecksums = requireValidFileChecksums(fileChecksums)
-    val writer         = StringWriter()
-    writeValidatedChecksumFile(writer, validArtifact, validChecksums)
+    val validArtifact    = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
+    val validInstallSpec = requireValidInstallSpec(installSpecSha256)
+    val validChecksums   = requireValidFileChecksums(fileChecksums)
+    val writer           = StringWriter()
+    writeValidatedChecksumFile(writer, validArtifact, validInstallSpec, validChecksums)
     writer.toString
 
   /**
    * Parse `.binstaller-checksum`, requiring an `# artifact-sha256:` header and at least one valid,
    * unique, traversal-free file entry.
+   *
+   * An `# install-spec-sha256:` header is validated but not returned; [[parseMetadataFiles]]
+   * returns it.
    */
   def parseChecksumFile(content: String): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
-    if content == null then None
-    else Using.resource(BufferedReader(StringReader(content)))(parseChecksumLines)
+    parseChecksumContents(content).map(parsed => parsed.artifactSha256 -> parsed.fileChecksums)
+
+  /**
+   * Parse a `.binstaller-version` and `.binstaller-checksum` pair: the inverse of
+   * [[renderVersionFile]] plus [[renderChecksumFile]].
+   *
+   * Returns `None` when either input is null or invalid. `installSpecSha256` is `None` for a
+   * checksum file written without the install-spec header.
+   */
+  def parseMetadataFiles(
+      versionContent: String,
+      checksumContent: String
+  ): Option[InstalledMetadata] =
+    for
+      version <- parseVersionFile(versionContent)
+      parsed  <- parseChecksumContents(checksumContent)
+    yield InstalledMetadata(
+      version,
+      parsed.artifactSha256,
+      parsed.fileChecksums,
+      parsed.installSpecSha256
+    )
 
   /** Stream `.binstaller-checksum` directly into `writer` as the single wire-format encoder. */
   private[core] def writeChecksumFile(
       writer: Writer,
       artifactSha256: Sha256Digest,
+      installSpecSha256: Option[Sha256Digest],
       fileChecksums: Vector[InstalledFileChecksum]
   ): Unit =
-    val validWriter    = Objects.requireNonNull(writer, "writer must not be null")
-    val validArtifact  = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
-    val validChecksums = requireValidFileChecksums(fileChecksums)
-    writeValidatedChecksumFile(validWriter, validArtifact, validChecksums)
+    val validWriter      = Objects.requireNonNull(writer, "writer must not be null")
+    val validArtifact    = Objects.requireNonNull(artifactSha256, "artifactSha256 must not be null")
+    val validInstallSpec = requireValidInstallSpec(installSpecSha256)
+    val validChecksums   = requireValidFileChecksums(fileChecksums)
+    writeValidatedChecksumFile(validWriter, validArtifact, validInstallSpec, validChecksums)
+
+  private def parseChecksumContents(content: String): Option[ChecksumFileContents] =
+    if content == null then None
+    else Using.resource(BufferedReader(StringReader(content)))(parseChecksumLines)
+
+  private def requireValidInstallSpec(
+      installSpecSha256: Option[Sha256Digest]
+  ): Option[Sha256Digest] =
+    val validOption =
+      Objects.requireNonNull(installSpecSha256, "installSpecSha256 must not be null")
+    validOption.foreach(Objects.requireNonNull(_, "installSpecSha256 must not be null"))
+    validOption
 
   private def requireValidFileChecksums(
       fileChecksums: Vector[InstalledFileChecksum]
@@ -100,6 +168,7 @@ object InstalledMetadata:
   private def writeValidatedChecksumFile(
       writer: Writer,
       artifactSha256: Sha256Digest,
+      installSpecSha256: Option[Sha256Digest],
       fileChecksums: Vector[InstalledFileChecksum]
   ): Unit =
     writer.write(checksumHeaderLine)
@@ -107,6 +176,10 @@ object InstalledMetadata:
     writer.write(artifactHeaderPrefix)
     writer.write(artifactSha256.value)
     writer.write('\n')
+    installSpecSha256.foreach: digest =>
+      writer.write(installSpecHeaderPrefix)
+      writer.write(digest.value)
+      writer.write('\n')
     val ordered =
       if isSortedByRelativePath(fileChecksums) then fileChecksums
       else fileChecksums.sortBy(_.relativePath)
@@ -122,9 +195,7 @@ object InstalledMetadata:
         writer.write(entry.relativePath)
       writer.write('\n')
 
-  private[core] def parseChecksumLines(
-      reader: BufferedReader
-  ): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
+  private[core] def parseChecksumLines(reader: BufferedReader): Option[ChecksumFileContents] =
     val accumulator = ChecksumLineAccumulator()
     var valid       = true
     var line        = reader.readLine()
@@ -134,15 +205,20 @@ object InstalledMetadata:
     if valid then accumulator.result() else None
 
   private final class ChecksumLineAccumulator:
-    private var artifactSha256 = Option.empty[Sha256Digest]
-    private val entries        = Vector.newBuilder[InstalledFileChecksum]
-    private val seenNormalized = mutable.HashSet.empty[String]
+    private var artifactSha256    = Option.empty[Sha256Digest]
+    private var installSpecSha256 = Option.empty[Sha256Digest]
+    private val entries           = Vector.newBuilder[InstalledFileChecksum]
+    private val seenNormalized    = mutable.HashSet.empty[String]
 
     def accept(line: String): Boolean =
       if line.isEmpty then true
       else if line.startsWith(artifactHeaderKey) then
-        parseArtifactHeader(artifactSha256, line).exists: digest =>
+        parseDigestHeader(artifactSha256, artifactHeaderPrefix, line).exists: digest =>
           artifactSha256 = Some(digest)
+          true
+      else if line.startsWith(installSpecHeaderKey) then
+        parseDigestHeader(installSpecSha256, installSpecHeaderPrefix, line).exists: digest =>
+          installSpecSha256 = Some(digest)
           true
       else if line.startsWith("#") then true
       else
@@ -150,9 +226,11 @@ object InstalledMetadata:
           val _ = entries += entry
           true
 
-    def result(): Option[(Sha256Digest, Vector[InstalledFileChecksum])] =
+    def result(): Option[ChecksumFileContents] =
       val collected = entries.result()
-      artifactSha256.filter(_ => collected.nonEmpty).map(_ -> collected)
+      artifactSha256
+        .filter(_ => collected.nonEmpty)
+        .map(ChecksumFileContents(_, installSpecSha256, collected))
 
   /** Whether a normalized relative path targets one of binstaller's reserved metadata files. */
   private[core] def isReservedMetadataTarget(normalizedRelative: Path): Boolean =
@@ -181,14 +259,15 @@ object InstalledMetadata:
     val raw = path.toString
     if File.separatorChar == '/' then raw else raw.replace(File.separatorChar, '/')
 
-  private def parseArtifactHeader(
+  // A repeated or malformed digest header rejects the whole file: the reader cannot tell which
+  // value the writer meant, and a skip must never rest on a guess.
+  private def parseDigestHeader(
       existing: Option[Sha256Digest],
+      prefix: String,
       line: String
   ): Option[Sha256Digest] =
-    if existing.isDefined || !line.startsWith(artifactHeaderPrefix) then None
-    else
-      val rawDigest = line.stripPrefix(artifactHeaderPrefix)
-      Sha256Digest.fromString(rawDigest).toOption
+    if existing.isDefined || !line.startsWith(prefix) then None
+    else Sha256Digest.fromString(line.stripPrefix(prefix)).toOption
 
   private def parseEntryLine(
       line: String,

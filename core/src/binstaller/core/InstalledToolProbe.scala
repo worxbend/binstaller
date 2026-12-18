@@ -50,8 +50,10 @@ private[core] object InstalledToolProbe:
   /**
    * Whether `tool` is already installed and verified up-to-date before downloading its artifact.
    *
-   * Unchecksummed dynamic latest-URL tools cannot be proven unchanged before download and return
-   * `false` here so they are checked via [[isPostDownloadUpToDate]] after download.
+   * Requires the recorded install-spec digest to match `tool`, so a changed download URL or layout
+   * reinstalls even an unchecksummed tool whose version is unchanged. Unchecksummed dynamic
+   * latest-URL tools cannot be proven unchanged before download and return `false` here so they are
+   * checked via [[isPostDownloadUpToDate]] after download.
    */
   def isPreDownloadUpToDate(
       tool: ResolvedTool,
@@ -67,7 +69,8 @@ private[core] object InstalledToolProbe:
    * Whether `tool` is already installed and matches a freshly downloaded artifact digest.
    *
    * Used for unchecksummed dynamic latest-URL tools so an unchanged upstream artifact skips
-   * replacing the live install directory.
+   * replacing the live install directory. The recorded install-spec digest must also match, so a
+   * layout change replaces the install even when the bytes are unchanged.
    */
   def isPostDownloadUpToDate(
       tool: ResolvedTool,
@@ -82,6 +85,9 @@ private[core] object InstalledToolProbe:
   /**
    * Whether `tool`'s installed files, directories, symlinks, and metadata satisfy state-resume skip
    * invariants.
+   *
+   * Whenever metadata is present it must carry a matching install-spec digest, under both
+   * verification modes; see [[metadataConsistentIfPresent]] for installs without metadata.
    */
   def isStatefulInstallPresent(
       tool: ResolvedTool,
@@ -94,8 +100,9 @@ private[core] object InstalledToolProbe:
   /**
    * Whether on-disk metadata exists and agrees with `tool` under a non-symlink `installDir`.
    *
-   * Fails closed when either metadata file is absent so locked or discovered-checksum applies never
-   * skip unverified legacy or tampered installs.
+   * Fails closed when either metadata file is absent, or when the metadata has no matching
+   * install-spec digest, so locked or discovered-checksum applies never skip unverified legacy or
+   * tampered installs.
    */
   def metadataConsistent(
       tool: ResolvedTool,
@@ -107,8 +114,8 @@ private[core] object InstalledToolProbe:
    *
    * Returns `true` when neither metadata file exists under a non-symlink `installDir` so legacy
    * installs without metadata keep existing state-resume behavior. When either file (or a symlink
-   * at its path) is present, both files must be valid, match the planned version and any configured
-   * checksum, and pass full file checksum verification.
+   * at its path) is present, both files must be valid, match the planned version, any configured
+   * checksum and the install-spec digest, and pass full file checksum verification.
    */
   def metadataConsistentIfPresent(
       tool: ResolvedTool,
@@ -238,6 +245,11 @@ private[core] object InstalledToolProbe:
   ):
     private val pathProbe = PathProbe(tool, normalizedRoot, fileSystem)
 
+    // Version, artifact digest and installed files can all match while the manifest now points at
+    // another download or layout; only the recorded spec digest tells those installs apart.
+    // Metadata written without the digest fails here, so such a tool is reinstalled once.
+    private lazy val expectedInstallSpec = InstallSpecFingerprint.of(tool)
+
     def isUpToDate(
         expectedVersion: String,
         appsDir: Option[Path]
@@ -273,8 +285,12 @@ private[core] object InstalledToolProbe:
       fileSystem.readInstalledMetadata(normalizedRoot).exists: installed =>
         installed.version == expectedVersion &&
           checksumMatches(installed) &&
+          matchesInstallSpec(installed) &&
           declaredFilesCoveredByMetadata(tool, installed) &&
           fileSystem.verifyInstalledChecksums(normalizedRoot, installed)
+
+    private def matchesInstallSpec(installed: InstalledMetadata): Boolean =
+      installed.installSpecSha256.contains(expectedInstallSpec)
 
   private def declaredFilesCoveredByMetadata(
       tool: ResolvedTool,
@@ -348,5 +364,7 @@ private[core] object InstalledToolProbe:
     case ResolvedVersion.DynamicLatestUrl(_) =>
       Option.when(tool.download.checksum.isDefined)(ResolvedVersion.render(tool.version))
 
+  // `forall` passes an unchecksummed tool on purpose: nothing pins its artifact bytes, and which
+  // download it came from is covered by the install-spec digest that every skip also requires.
   private def configuredChecksumMatches(tool: ResolvedTool, installed: InstalledMetadata): Boolean =
     tool.download.checksum.forall(expected => installed.artifactSha256 == expected.value)

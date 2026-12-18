@@ -230,10 +230,30 @@ object BinaryInstallerApiTest extends TestSuite:
       val renderedVersion = InstalledMetadata.renderVersionFile(metadata.version)
       val renderedSums    =
         InstalledMetadata.renderChecksumFile(metadata.artifactSha256, metadata.fileChecksums)
+      assert(metadata.installSpecSha256 == None)
       assert(InstalledMetadata.parseVersionFile(renderedVersion) == Some("1.0.0"))
       assert(InstalledMetadata.parseChecksumFile(renderedSums) == Some(digest -> Vector(fileEntry)))
+      assert(InstalledMetadata.parseMetadataFiles(renderedVersion, renderedSums) == Some(metadata))
       assert(InstalledMetadata.metadataFileNames ==
         Set(".binstaller-version", ".binstaller-checksum"))
+
+      // The install-spec digest is deterministic per resolved tool and round-trips through the
+      // public codec; parseChecksumFile keeps its two-value result.
+      val installSpecs = installSpecsByTool(testResolutionOptions)
+      assert(installSpecsByTool(testResolutionOptions) == installSpecs)
+      assert(installSpecs.keySet == Set("alpha", "beta"))
+      assert(installSpecs("alpha") != installSpecs("beta"))
+      val alphaSpec     = installSpecs("alpha")
+      val renderedSpecd = InstalledMetadata.renderChecksumFile(
+        metadata.artifactSha256,
+        metadata.fileChecksums,
+        Some(alphaSpec)
+      )
+      assert(renderedSpecd.contains(s"# install-spec-sha256: ${alphaSpec.value}\n"))
+      assert(InstalledMetadata.parseChecksumFile(renderedSpecd) ==
+        Some(digest -> Vector(fileEntry)))
+      assert(InstalledMetadata.parseMetadataFiles(renderedVersion, renderedSpecd) ==
+        Some(metadata.copy(installSpecSha256 = Some(alphaSpec))))
 
     test("external CommandExecutor can write and redact CommandInput.SecretLine"):
       val secretValue = "sudo-secret-pass-42"
@@ -451,6 +471,7 @@ object BinaryInstallerApiTest extends TestSuite:
       val digest   = Sha256Digest.fromString(checksum) match
         case Right(value) => value
         case Left(error)  => throw new java.lang.AssertionError(s"unexpected digest error: $error")
+      val installSpecs  = installSpecsByTool(testResolutionOptions)
       var metadataReads = 0
       val spyFs         = new DelegatingInstallFileSystem(nioFs):
         override def isSymbolicLink(path: Path): Boolean                    = false
@@ -460,10 +481,14 @@ object BinaryInstallerApiTest extends TestSuite:
           val _ = super.readInstalledVersion(installDir)
           if installDir.toString.endsWith("/alpha") then Some("1.0.0") else Some("2.0.0")
         override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
-          val (ver, bin) =
-            if installDir.toString.endsWith("/alpha") then ("1.0.0", "bin/alpha")
-            else ("2.0.0", "bin/beta")
-          Some(InstalledMetadata(ver, digest, Vector(InstalledFileChecksum(bin, digest))))
+          val (name, ver) =
+            if installDir.toString.endsWith("/alpha") then ("alpha", "1.0.0") else ("beta", "2.0.0")
+          Some(InstalledMetadata(
+            ver,
+            digest,
+            Vector(InstalledFileChecksum(s"bin/$name", digest)),
+            installSpecs.get(name)
+          ))
         override def verifyInstalledChecksums(installDir: Path, meta: InstalledMetadata): Boolean =
           true
 
@@ -722,6 +747,7 @@ object BinaryInstallerApiTest extends TestSuite:
       val commandExecutor = new CommandExecutor:
         def run(spec: CommandSpec): Either[CommandExecutionError, Unit] = Right(())
       val profileSource = ProfileSource.yamlText(profileYaml)
+      val installSpecs  = installSpecsByTool(resOptions)
       var versionReads  = 0
       val skipFs        = new DelegatingInstallFileSystem(InstallFileSystem.nio):
         override def isSymbolicLink(path: Path): Boolean                    = false
@@ -730,10 +756,14 @@ object BinaryInstallerApiTest extends TestSuite:
           versionReads += 1
           if installDir.toString.endsWith("/alpha") then Some("1.0.0") else Some("2.0.0")
         override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
-          val (ver, bin) =
-            if installDir.toString.endsWith("/alpha") then ("1.0.0", "bin/alpha")
-            else ("2.0.0", "bin/beta")
-          Some(InstalledMetadata(ver, digest, Vector(InstalledFileChecksum(bin, digest))))
+          val (name, ver) =
+            if installDir.toString.endsWith("/alpha") then ("alpha", "1.0.0") else ("beta", "2.0.0")
+          Some(InstalledMetadata(
+            ver,
+            digest,
+            Vector(InstalledFileChecksum(s"bin/$name", digest)),
+            installSpecs.get(name)
+          ))
         override def verifyInstalledChecksums(installDir: Path, meta: InstalledMetadata): Boolean =
           true
 
@@ -859,10 +889,11 @@ object BinaryInstallerApiTest extends TestSuite:
         override def writeInstalledMetadata(
             stagedInstall: StagedInstall,
             version: String,
-            artifactSha256: Sha256Digest
+            artifactSha256: Sha256Digest,
+            installSpecSha256: Sha256Digest
         ): Either[InstallFileSystemError.StagingFailed, InstalledMetadata] =
           val _ = calls += "writeInstalledMetadata"
-          Right(meta)
+          Right(meta.copy(installSpecSha256 = Some(installSpecSha256)))
         override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
           val _ = calls += "readInstalledMetadata"
           Some(meta)
@@ -893,7 +924,10 @@ object BinaryInstallerApiTest extends TestSuite:
       assert(decorator.applyExecutableModes(stage, Vector.empty) == Right(()))
       assert(decorator.replaceInstall(stage) == Right(()))
       decorator.discardStaged(stage)
-      assert(decorator.writeInstalledMetadata(stage, "1.0.0", digestValue) == Right(meta))
+      // Echoing the spec digest back proves the decorator forwards all four arguments.
+      val specValue = Sha256Digest.fromString("b" * 64).toOption.get
+      assert(decorator.writeInstalledMetadata(stage, "1.0.0", digestValue, specValue) ==
+        Right(meta.copy(installSpecSha256 = Some(specValue))))
       assert(decorator.readInstalledMetadata(target) == Some(meta))
       assert(decorator.readInstalledVersion(target) == Some("1.0.0"))
       assert(decorator.verifyInstalledChecksums(target, meta))
@@ -1179,6 +1213,23 @@ object BinaryInstallerApiTest extends TestSuite:
       assertNpeContains("fileChecksums must not be null")(
         InstalledMetadata.renderChecksumFile(sampleDigest, null)
       )
+      assertNpeContains("tool must not be null")(InstalledMetadata.installSpecSha256For(null))
+      val nullSpecStage = java.nio.file.Files.createTempDirectory("binstaller-consumer-null-spec")
+      try
+        assertNpeContains("installSpecSha256 must not be null")(
+          InstallFileSystem.nio.writeInstalledMetadata(
+            StagedInstall(nullSpecStage, nullSpecStage.resolveSibling("unused-install")),
+            "1.0.0",
+            sampleDigest,
+            null
+          )
+        )
+        // The guard runs before any file is written, so the stage is not left half-written.
+        assert(!java.nio.file.Files.exists(
+          nullSpecStage.resolve(InstalledMetadata.versionFileName),
+          java.nio.file.LinkOption.NOFOLLOW_LINKS
+        ))
+      finally deleteRecursivelyBestEffort(nullSpecStage)
 
     test(
       "PlanResolver and BinaryInstaller reject null internal option fields fail-fast without emitting ResolvingStarted"
@@ -1885,6 +1936,12 @@ object BinaryInstallerApiTest extends TestSuite:
       assertNpeMessage("fileChecksum.sha256 must not be null")(
         InstalledMetadata.renderChecksumFile(digest, withNullShaEntry)
       )
+      assertNpeMessage("installSpecSha256 must not be null")(
+        InstalledMetadata.renderChecksumFile(digest, Vector(validEntry), null)
+      )
+      assertNpeMessage("installSpecSha256 must not be null")(
+        InstalledMetadata.renderChecksumFile(digest, Vector(validEntry), Some(null))
+      )
 
     test(
       "UrlProvenance toString/sanitization, ApplyPreflightError redaction overload, and core public null guards"
@@ -2241,6 +2298,7 @@ object BinaryInstallerApiTest extends TestSuite:
         )
       )
 
+      val installSpecs = installSpecsByTool(testResolutionOptions)
       stateSaveNullCases.foreach: (returned, expectedMessage) =>
         val brokenStateStore = new ApplyStateStore:
           val cwd: Path = Path.of(".").toAbsolutePath.normalize()
@@ -2256,11 +2314,16 @@ object BinaryInstallerApiTest extends TestSuite:
               override def readInstalledVersion(installDir: Path): Option[String] =
                 if installDir.toString.endsWith("/alpha") then Some("1.0.0") else Some("2.0.0")
               override def readInstalledMetadata(installDir: Path): Option[InstalledMetadata] =
-                val digest     = Sha256Digest.fromString(checksum).toOption.get
-                val (ver, bin) =
-                  if installDir.toString.endsWith("/alpha") then ("1.0.0", "bin/alpha")
-                  else ("2.0.0", "bin/beta")
-                Some(InstalledMetadata(ver, digest, Vector(InstalledFileChecksum(bin, digest))))
+                val digest      = Sha256Digest.fromString(checksum).toOption.get
+                val (name, ver) =
+                  if installDir.toString.endsWith("/alpha") then ("alpha", "1.0.0")
+                  else ("beta", "2.0.0")
+                Some(InstalledMetadata(
+                  ver,
+                  digest,
+                  Vector(InstalledFileChecksum(s"bin/$name", digest)),
+                  installSpecs.get(name)
+                ))
               override def verifyInstalledChecksums(
                   installDir: Path,
                   meta: InstalledMetadata
@@ -2276,6 +2339,8 @@ object BinaryInstallerApiTest extends TestSuite:
           legacyOptions(statePath = Some("broken.state.json")).copy(resetState = ResetState.Enabled)
         )
         assert(result.status == InstallerRunStatus.Failed)
+        // Both tools are skipped on disk, so the save of a skip is what fails, not a download.
+        assert(result.skippedTools == 2)
         assert(result.lines.exists(line =>
           line.contains("state write failed") && line.contains(expectedMessage)
         ))
@@ -3049,16 +3114,30 @@ object BinaryInstallerApiTest extends TestSuite:
       stateStore: ApplyStateStore = RecordingStateStore(),
       metadataClient: BinaryMetadataClient = CountingMetadataClient(),
       lockFileStore: LockFileStore = RecordingLockFileStore(),
-      profileSource: ProfileSource = ProfileSource.yamlText(profileYaml)
+      profileSource: ProfileSource = ProfileSource.yamlText(profileYaml),
+      resolutionOptions: ResolutionOptions = testResolutionOptions
   ): BinaryInstaller = BinaryInstallerService.resolving(
     httpTextClient,
     DirectBinaryInstaller(NoDownloadClient(), InstallFileSystem.nio),
     stateStore,
     metadataClient,
     lockFileStore,
-    resolutionOptions = testResolutionOptions,
+    resolutionOptions = resolutionOptions,
     profileSource = profileSource
   )
+
+  /**
+   * Install-spec digest of each `profileYaml` tool, keyed by tool name, as apply would record it
+   * under `resolutionOptions`. Fake ports report it so their synthesised metadata can be skipped;
+   * resolving with the service's own options keeps a templated path or URL in step with it.
+   */
+  private def installSpecsByTool(resolutionOptions: ResolutionOptions): Map[String, Sha256Digest] =
+    installer(ThrowingHttpTextClient(), resolutionOptions = resolutionOptions)
+      .plan(PlanRequest(ProfileInput.Yaml(profileYaml))) match
+      case Right(plan) => plan.tools.map(tool =>
+          tool.name.value -> InstalledMetadata.installSpecSha256For(tool)
+        ).toMap
+      case Left(error) => throw new java.lang.AssertionError(s"expected resolved plan, got $error")
 
   private def legacyOptions(
       statePath: Option[String] = None,

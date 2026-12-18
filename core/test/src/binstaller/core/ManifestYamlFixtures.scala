@@ -729,7 +729,8 @@ private[core] trait ManifestYamlFixtures:
       version: String,
       checksumHex: Option[String] = None,
       stateFile: Option[String] = None,
-      symlinks: Vector[(String, String)] = Vector.empty
+      symlinks: Vector[(String, String)] = Vector.empty,
+      downloadUrl: String = "https://example.invalid/alpha-${version}"
   ): String =
     val appsDir       = tempRoot.resolve("apps")
     val stateLine     = stateFile.map(s => s"\n    stateFile: \"$s\"").getOrElse("")
@@ -768,7 +769,7 @@ private[core] trait ManifestYamlFixtures:
        |        createDirectories:
        |          - bin
        |        download:
-       |          url: https://example.invalid/alpha-$${version}
+       |          url: $downloadUrl
        |          filename: alpha$checksumBlock
        |        executables:
        |          - path: bin/alpha$symlinksBlock

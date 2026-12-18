@@ -1691,7 +1691,7 @@ object SudoAndRedactionTest extends TestSuite with CoreTestSupport:
       badInputs.foreach: (expectedMsg, entries) =>
         val writer = java.io.StringWriter()
         val err    = assertThrows[NullPointerException]:
-          InstalledMetadata.writeChecksumFile(writer, digest, entries)
+          InstalledMetadata.writeChecksumFile(writer, digest, None, entries)
         assert(Option(err.getMessage).exists(_.contains(expectedMsg)))
         assert(writer.toString.isEmpty)
 

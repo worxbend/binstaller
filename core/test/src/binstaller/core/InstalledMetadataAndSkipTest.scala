@@ -1,6 +1,7 @@
 package binstaller.core
 
 import binstaller.config.ArchiveType
+import binstaller.config.ChecksumAlgorithm
 import binstaller.config.Sha256Digest
 import utest.*
 
@@ -30,6 +31,15 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       payloadFor(url)
         .left.map(message => BinaryDownloadError(url, message))
         .map(bytes => BinaryDownloadResult(bytes, UrlProvenance.direct(url)))
+
+  // Rewrites `.binstaller-checksum` the way binstaller wrote it before it recorded the install-spec
+  // digest, so a test can stand in for an install made by an older release.
+  private def rewriteAsLegacyMetadata(installDir: Path): Unit =
+    val current = NioInstalledMetadataStore.read(installDir).getOrElse(abort("expected metadata"))
+    val _       = Files.writeString(
+      installDir.resolve(InstalledMetadata.checksumFileName),
+      InstalledMetadata.renderChecksumFile(current.artifactSha256, current.fileChecksums)
+    )
 
   val tests: Tests = Tests:
     test("direct binary install writes version and checksum metadata files"):
@@ -446,7 +456,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(NioInstalledMetadataStore.writeToStagingDir(
         stagingDir,
         "1.0.0",
-        Sha256Digest.trusted("a" * 64)
+        Sha256Digest.trusted("a" * 64),
+        Sha256Digest.trusted("b" * 64)
       ).isLeft)
       Files.delete(symVersion)
 
@@ -456,7 +467,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       assert(NioInstalledMetadataStore.writeToStagingDir(
         stagingDir,
         "1.0.0",
-        Sha256Digest.trusted("a" * 64)
+        Sha256Digest.trusted("a" * 64),
+        Sha256Digest.trusted("b" * 64)
       ).isLeft)
       Files.delete(symChecksum)
 
@@ -591,7 +603,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val execFile  = Files.writeString(binDir.resolve("alpha"), "real-binary")
       val extraFile = Files.writeString(binDir.resolve("extra"), "extra-file")
       val artifact  = Sha256Digest.trusted("a" * 64)
-      assert(NioInstalledMetadataStore.writeToStagingDir(realDir, "1.0.0", artifact).isRight)
+      val tool      = directTool(realDir)
+      val _         = seedInstalledMetadata(realDir, tool, artifact)
 
       // 1) Symlinked installDir itself is refused by NioInstalledMetadataStore.read/readVersion/verifyChecksums.
       val symDir = tempRoot.resolve("sym-alpha")
@@ -607,18 +620,19 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       Files.delete(execFile)
       Files.createSymbolicLink(execFile, outsideBin)
       assert(!InstallFileSystem.nio.isRegularFile(execFile))
-      val tool = directTool(realDir)
       assert(InstalledToolProbe.verifyExecutablesUnder(tool, realDir, InstallFileSystem.nio).isLeft)
 
       // 3) Restoring real executable but omitting it from .binstaller-checksum fails pre-download skip.
       Files.delete(execFile)
       Files.writeString(execFile, "real-binary")
+      assert(InstalledToolProbe.metadataConsistentIfPresent(tool, InstallFileSystem.nio))
       val onlyExtraChecksum = InstalledMetadata.renderChecksumFile(
         artifact,
         Vector(InstalledFileChecksum(
           "bin/extra",
           Sha256Digest.trusted(sha256(Files.readAllBytes(extraFile)))
-        ))
+        )),
+        Some(InstalledMetadata.installSpecSha256For(tool))
       )
       Files.writeString(realDir.resolve(InstalledMetadata.checksumFileName), onlyExtraChecksum)
       assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
@@ -1009,10 +1023,9 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val binFile    = installDir.resolve("bin/alpha")
       Files.createDirectories(binFile.getParent)
       Files.writeString(binFile, "bin")
+      val _ = Files.setPosixFilePermissions(binFile, PosixFilePermissions.fromString("rwxr-xr-x"))
       val artifactSha = Sha256Digest.trusted("a" * 64)
-      val written = NioInstalledMetadataStore.writeToStagingDir(installDir, "1.0.0", artifactSha)
-      assert(written.isRight)
-      val archive = ResolvedArchive(
+      val archive     = ResolvedArchive(
         binstaller.config.ArchiveSpec(
           binstaller.config.ArchiveType.Zip,
           binstaller.config.ArchiveExtract(
@@ -1042,9 +1055,19 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           Some(archive)
         )
       )
+      val _         = seedInstalledMetadata(installDir, tool, artifactSha)
+      val extraConf = installDir.resolve("share/extra.conf")
+      Files.createDirectories(extraConf.getParent)
+      Files.writeString(extraConf, "conf")
       // share/extra.conf is declared in archive.extract.files but missing from metadata -> must not skip.
       assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
       assert(!InstalledToolProbe.isPostDownloadUpToDate(tool, artifactSha, InstallFileSystem.nio))
+
+      // Control: once the metadata covers share/extra.conf, the same tool skips.
+      Files.delete(installDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(installDir.resolve(InstalledMetadata.checksumFileName))
+      val _ = seedInstalledMetadata(installDir, tool, artifactSha)
+      assert(InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
 
     test(
       "StagedReplacement isolates throwing onWarning, skips symlink mtime, and normalizes local symlink path"
@@ -1111,21 +1134,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val _ = Files.setPosixFilePermissions(alphaBin, PosixFilePermissions.fromString("rwxr-xr-x"))
       Files.writeString(installDir.resolve("share/readme.txt"), "hello")
       val artifactSha = Sha256Digest.trusted("c" * 64)
-
-      val written = NioInstalledMetadataStore.writeToStagingDir(installDir, "1.2.3", artifactSha)
-        .getOrElse(abort("expected metadata write to succeed"))
-      val onDisk   = Files.readString(installDir.resolve(InstalledMetadata.checksumFileName))
-      val rendered = InstalledMetadata.renderChecksumFile(artifactSha, written.fileChecksums)
-      assert(onDisk == rendered)
-
-      // Rewrite checksum file with non-canonical `./bin/alpha` path to verify slow-path matching.
-      val binHash      = written.fileChecksums.find(_.relativePath == "bin/alpha").get.sha256
-      val nonCanonical = InstalledMetadata.renderChecksumFile(
-        artifactSha,
-        Vector(InstalledFileChecksum("./bin/alpha", binHash))
-      )
-      Files.writeString(installDir.resolve(InstalledMetadata.checksumFileName), nonCanonical)
-      val tool = directTool(installDir).copy(
+      val tool        = directTool(installDir).copy(
         version = ResolvedVersion.Concrete("1.2.3"),
         download = directTool(installDir).download.copy(checksum =
           Some(ResolvedChecksum(
@@ -1135,6 +1144,24 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           ))
         )
       )
+
+      val written  = seedInstalledMetadata(installDir, tool, artifactSha)
+      val onDisk   = Files.readString(installDir.resolve(InstalledMetadata.checksumFileName))
+      val rendered = InstalledMetadata.renderChecksumFile(
+        artifactSha,
+        written.fileChecksums,
+        written.installSpecSha256
+      )
+      assert(onDisk == rendered)
+
+      // Rewrite checksum file with non-canonical `./bin/alpha` path to verify slow-path matching.
+      val binHash      = written.fileChecksums.find(_.relativePath == "bin/alpha").get.sha256
+      val nonCanonical = InstalledMetadata.renderChecksumFile(
+        artifactSha,
+        Vector(InstalledFileChecksum("./bin/alpha", binHash)),
+        Some(InstalledMetadata.installSpecSha256For(tool))
+      )
+      Files.writeString(installDir.resolve(InstalledMetadata.checksumFileName), nonCanonical)
       assert(InstalledToolProbe.isPreDownloadUpToDate(tool, InstallFileSystem.nio))
 
     test(
@@ -1216,15 +1243,17 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val _           = Files.writeString(binDir.resolve("alpha"), "bin")
       val symStage    = Files.createSymbolicLink(tempRoot.resolve("sym-stage"), realStage)
       val artifactSha = Sha256Digest.trusted("d" * 64)
+      val specSha     = Sha256Digest.trusted("e" * 64)
 
       // 1) writeToStagingDir rejects symlinked stagingDir.
-      val symStageRes = NioInstalledMetadataStore.writeToStagingDir(symStage, "1.0.0", artifactSha)
+      val symStageRes =
+        NioInstalledMetadataStore.writeToStagingDir(symStage, "1.0.0", artifactSha, specSha)
       assert(symStageRes.left.exists(_.contains("non-symlink directory")))
 
       // 2) writeToStagingDir rejects invalid versions (blank, newline, NUL).
       Vector("", "   ", "1.0.0\n2.0.0", "1.0.0\u0000").foreach: badVersion =>
         val invalidRes =
-          NioInstalledMetadataStore.writeToStagingDir(realStage, badVersion, artifactSha)
+          NioInstalledMetadataStore.writeToStagingDir(realStage, badVersion, artifactSha, specSha)
         assert(invalidRes.left.exists(_.contains("invalid version value")))
 
       // 3) read and readVersion reject directories placed at .binstaller-version / .binstaller-checksum.
@@ -1260,7 +1289,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val _            = Files.createSymbolicLink(linkStage.resolve("bin/link-file"), externalFile)
       val _            = Files.createSymbolicLink(linkStage.resolve("link-dir"), externalDir)
       val writtenLinks =
-        NioInstalledMetadataStore.writeToStagingDir(linkStage, "1.0.0", artifactSha)
+        NioInstalledMetadataStore.writeToStagingDir(linkStage, "1.0.0", artifactSha, specSha)
           .getOrElse(abort("expected writeToStagingDir with internal symlinks to succeed"))
       assert(writtenLinks.fileChecksums.map(_.relativePath) == Vector("bin/alpha"))
 
@@ -1465,7 +1494,11 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       )
       Files.writeString(
         installDir.resolve(InstalledMetadata.checksumFileName),
-        InstalledMetadata.renderChecksumFile(artifactSha, Vector.empty)
+        InstalledMetadata.renderChecksumFile(
+          artifactSha,
+          Vector.empty,
+          Some(InstalledMetadata.installSpecSha256For(rootTool))
+        )
       )
       assert(!InstalledToolProbe.isPreDownloadUpToDate(rootTool, InstallFileSystem.nio))
       assert(!InstalledToolProbe.isPostDownloadUpToDate(
@@ -1479,7 +1512,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         installDir.resolve(InstalledMetadata.checksumFileName),
         InstalledMetadata.renderChecksumFile(
           artifactSha,
-          Vector(InstalledFileChecksum("bin/alpha", binSha))
+          Vector(InstalledFileChecksum("bin/alpha", binSha)),
+          Some(InstalledMetadata.installSpecSha256For(rootTool))
         )
       )
       assert(InstalledToolProbe.isPreDownloadUpToDate(rootTool, InstallFileSystem.nio))
@@ -1522,7 +1556,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           Vector(
             InstalledFileChecksum("bin/alpha", binSha),
             InstalledFileChecksum("share-extra/file", extraSha)
-          )
+          ),
+          Some(InstalledMetadata.installSpecSha256For(shareTool))
         )
       )
       assert(!InstalledToolProbe.isPreDownloadUpToDate(shareTool, InstallFileSystem.nio))
@@ -1544,7 +1579,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
             InstalledFileChecksum("bin/alpha", binSha),
             InstalledFileChecksum("share-extra/file", extraSha),
             InstalledFileChecksum("share/help", helpSha)
-          )
+          ),
+          Some(InstalledMetadata.installSpecSha256For(shareTool))
         )
       )
       assert(InstalledToolProbe.isPreDownloadUpToDate(shareTool, InstallFileSystem.nio))
@@ -1746,16 +1782,27 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         fileChecksums = Vector(
           InstalledFileChecksum("bin/alpha", artifactSha),
           InstalledFileChecksum("lib/../escape", artifactSha)
+        ),
+        installSpecSha256 = Some(InstalledMetadata.installSpecSha256For(tool))
+      )
+      def portReporting(meta: InstalledMetadata): InstallFileSystem =
+        new DelegatingInstallFileSystem(InstallFileSystem.nio):
+          override def hasInstalledMetadata(dir: Path): Boolean                    = true
+          override def readInstalledVersion(dir: Path): Option[String]             = Some("1.0.0")
+          override def readInstalledMetadata(dir: Path): Option[InstalledMetadata] = Some(meta)
+          override def verifyInstalledChecksums(dir: Path, meta: InstalledMetadata): Boolean = true
+
+      assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, portReporting(fakeMeta)))
+      assert(!InstalledToolProbe.metadataConsistent(tool, portReporting(fakeMeta)))
+
+      // Control: the same port reporting an entry inside lib/ instead is consistent.
+      val insideMeta = fakeMeta.copy(fileChecksums =
+        Vector(
+          InstalledFileChecksum("bin/alpha", artifactSha),
+          InstalledFileChecksum("lib/inside", artifactSha)
         )
       )
-      val customFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
-        override def hasInstalledMetadata(dir: Path): Boolean                    = true
-        override def readInstalledVersion(dir: Path): Option[String]             = Some("1.0.0")
-        override def readInstalledMetadata(dir: Path): Option[InstalledMetadata] = Some(fakeMeta)
-        override def verifyInstalledChecksums(dir: Path, meta: InstalledMetadata): Boolean = true
-
-      assert(!InstalledToolProbe.isPreDownloadUpToDate(tool, customFs))
-      assert(!InstalledToolProbe.metadataConsistent(tool, customFs))
+      assert(InstalledToolProbe.metadataConsistent(tool, portReporting(insideMeta)))
 
     test("NioInstalledMetadataStore and Sha256.digestStream respond promptly to interruption"):
       val tempRoot = tempDirectory("metadata-interrupt")
@@ -1780,8 +1827,20 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       Files.write(binFile, payloadBytes)
       val _ = Files.setPosixFilePermissions(binFile, PosixFilePermissions.fromString("rwxr-xr-x"))
       val artifactSha = digest(sha256(payloadBytes))
-      val written     = NioInstalledMetadataStore.writeToStagingDir(realDir, "1.0.0", artifactSha)
-        .getOrElse(abort("expected metadata write"))
+      val tool        = directTool(Path.of(unnormalized)).copy(
+        installDir = unnormalized,
+        download = ResolvedDownload(
+          "https://example.invalid/alpha",
+          "alpha",
+          Some(ResolvedChecksum(
+            binstaller.config.ChecksumAlgorithm.Sha256,
+            artifactSha,
+            ResolvedChecksumSource.Configured
+          )),
+          None
+        )
+      )
+      val written = seedInstalledMetadata(realDir, tool, artifactSha)
 
       val observedDirs = scala.collection.mutable.ArrayBuffer.empty[Path]
       val recordingFs  = new DelegatingInstallFileSystem(InstallFileSystem.nio):
@@ -1795,19 +1854,6 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           val _ = observedDirs += dir
           super.verifyInstalledChecksums(dir, meta)
 
-      val tool = directTool(Path.of(unnormalized)).copy(
-        installDir = unnormalized,
-        download = ResolvedDownload(
-          "https://example.invalid/alpha",
-          "alpha",
-          Some(ResolvedChecksum(
-            binstaller.config.ChecksumAlgorithm.Sha256,
-            artifactSha,
-            ResolvedChecksumSource.Configured
-          )),
-          None
-        )
-      )
       assert(written.version == "1.0.0")
       assert(InstalledToolProbe.isPreDownloadUpToDate(tool, recordingFs))
       assert(InstalledToolProbe.isPostDownloadUpToDate(tool, artifactSha, recordingFs))
@@ -1826,8 +1872,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val payloadBytes = "alpha-bin".getBytes(StandardCharsets.UTF_8)
       Files.write(exePath, payloadBytes)
       val artifactSha = digest(sha256(payloadBytes))
-      val _ = NioInstalledMetadataStore.writeToStagingDir(installDir, "1.0.0", artifactSha)
-        .getOrElse(abort("expected metadata write"))
+      val tool        = directTool(installDir)
+      val _           = seedInstalledMetadata(installDir, tool, artifactSha)
       // Delete the executable so artifactsAndLinksPresent fails immediately.
       Files.delete(exePath)
 
@@ -1841,7 +1887,6 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           checksumChecks += 1
           super.verifyInstalledChecksums(dir, meta)
 
-      val tool = directTool(installDir)
       assert(!InstalledToolProbe.isStatefulInstallPresent(
         tool,
         countingFs,
@@ -2007,19 +2052,9 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       // 6) Non-POSIX / virtual InstallFileSystem returning None from posixPermissions still skips.
       val nonPosixFs = new DelegatingInstallFileSystem(InstallFileSystem.nio):
         override def posixPermissions(path: Path): Option[Set[PosixFilePermission]] = None
-      val _             = Files.setPosixFilePermissions(binary, mode0644)
-      val directWithSha = directTool(tempRoot.resolve("apps/alpha")).copy(
-        download = ResolvedDownload(
-          "https://example.invalid/alpha-1.0.0",
-          "alpha",
-          Some(ResolvedChecksum(
-            binstaller.config.ChecksumAlgorithm.Sha256,
-            digest(bytesSha),
-            ResolvedChecksumSource.Configured
-          )),
-          None
-        )
-      )
+      val _ = Files.setPosixFilePermissions(binary, mode0644)
+      // The tool apps/alpha was last installed from, so only the file mode differs.
+      val directWithSha = onlyTool(resolve(directModeYaml(None, Some("mode.state.json"))))
       assert(!InstalledToolProbe.isPreDownloadUpToDate(directWithSha, InstallFileSystem.nio))
       assert(InstalledToolProbe.isPreDownloadUpToDate(directWithSha, nonPosixFs))
 
@@ -2036,10 +2071,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       Files.write(binFile, bytes)
       val _ = Files.setPosixFilePermissions(binFile, PosixFilePermissions.fromString("rwxr-xr-x"))
       val artifactSha = digest(sha256(bytes))
-      val _ = NioInstalledMetadataStore.writeToStagingDir(installDir, "1.0.0", artifactSha)
-        .getOrElse(abort("expected metadata write"))
-
-      val nestedTool = directTool(installDir).copy(
+      val nestedTool  = directTool(installDir).copy(
         download = ResolvedDownload(
           "https://example.invalid/alpha-1.0.0",
           "alpha",
@@ -2051,6 +2083,7 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
           None
         )
       )
+      val _ = seedInstalledMetadata(installDir, nestedTool, artifactSha)
 
       assert(SafePaths.hasIntermediateSymlinkUnder(appsDir, installDir, Files.isSymbolicLink))
       assert(!InstalledToolProbe.isPreDownloadUpToDate(
@@ -2084,9 +2117,8 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val rootBin        = Files.createDirectories(rootInstallDir.resolve("bin")).resolve("alpha")
       Files.write(rootBin, bytes)
       val _ = Files.setPosixFilePermissions(rootBin, PosixFilePermissions.fromString("rwxr-xr-x"))
-      val _ = NioInstalledMetadataStore.writeToStagingDir(rootInstallDir, "1.0.0", artifactSha)
-        .getOrElse(abort("expected metadata write"))
       val rootTool = nestedTool.copy(installDir = rootInstallDir.toString)
+      val _        = seedInstalledMetadata(rootInstallDir, rootTool, artifactSha)
 
       assert(!SafePaths.hasIntermediateSymlinkUnder(symApps, rootInstallDir, Files.isSymbolicLink))
       assert(InstalledToolProbe.isPreDownloadUpToDate(
@@ -2482,6 +2514,17 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         Vector(ResolvedExtractMapping("pkg", "."))
       )
       val dotTool = tool.copy(download = tool.download.copy(archive = Some(dotArchive)))
+      // The tree was installed from `tool`, whose mappings differ, so its recorded spec digest
+      // does not vouch for dotTool.
+      assert(!InstalledToolProbe.isStatefulInstallPresent(
+        dotTool,
+        InstallFileSystem.nio,
+        InstalledToolProbe.MetadataVerification.Required,
+        Some(appsDir)
+      ))
+      Files.delete(installDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(installDir.resolve(InstalledMetadata.checksumFileName))
+      val _ = seedInstalledMetadata(installDir, dotTool, digest(sha256(archive)))
       assert(InstalledToolProbe.isStatefulInstallPresent(
         dotTool,
         InstallFileSystem.nio,
@@ -2514,7 +2557,11 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       Files.write(checksumPath, validBytes)
       assert(
         NioInstalledMetadataStore.readChecksumFileStreaming(checksumPath, exactLimit) ==
-          Some(artifact -> Vector(InstalledFileChecksum("bin/alpha", entrySha)))
+          Some(ChecksumFileContents(
+            artifact,
+            None,
+            Vector(InstalledFileChecksum("bin/alpha", entrySha))
+          ))
       )
       assert(
         NioInstalledMetadataStore.readChecksumFileStreaming(checksumPath, exactLimit - 1L).isEmpty
@@ -2547,7 +2594,11 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
       val exactStream = CountingBytesInputStream(validBytes)
       assert(
         NioInstalledMetadataStore.parseBoundedChecksumStream(exactStream, exactLimit) ==
-          Some(artifact -> Vector(InstalledFileChecksum("bin/alpha", entrySha)))
+          Some(ChecksumFileContents(
+            artifact,
+            None,
+            Vector(InstalledFileChecksum("bin/alpha", entrySha))
+          ))
       )
       assert(exactStream.bytesRead == exactLimit)
 
@@ -2685,3 +2736,363 @@ object InstalledMetadataAndSkipTest extends TestSuite with CoreTestSupport:
         loadState(tempRoot, stateFile).tools.map(tool => tool.name.value -> tool.status) ==
           Vector("alpha" -> ApplyStateToolStatus.Completed)
       )
+
+    test("changing the download URL of an unchecksummed pinned tool reinstalls it"):
+      val tempRoot  = tempDirectory("spec-url-change")
+      val x86Bytes  = "alpha-x86_64-build".getBytes(StandardCharsets.UTF_8)
+      val armBytes  = "alpha-arm64-build".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient:
+        case "https://example.invalid/alpha-x86_64-1.0.0" => Right(x86Bytes)
+        case "https://example.invalid/alpha-arm64-1.0.0"  => Right(armBytes)
+        case other                                        => Left(s"unexpected $other")
+      val service = statefulService(tempRoot, downloads)
+      val x86Yaml = pinnedToolYaml(
+        tempRoot,
+        "1.0.0",
+        downloadUrl = "https://example.invalid/alpha-x86_64-${version}"
+      )
+      val armYaml = pinnedToolYaml(
+        tempRoot,
+        "1.0.0",
+        downloadUrl = "https://example.invalid/alpha-arm64-${version}"
+      )
+      val binary = tempRoot.resolve("apps/alpha/bin/alpha")
+
+      val wrongAsset = service.apply(applyOptions(writeConfig(tempRoot, x86Yaml)))
+      assert(wrongAsset.status == InstallerRunStatus.Succeeded)
+      assert(Files.readString(binary) == "alpha-x86_64-build")
+
+      val fixedUrl = service.apply(applyOptions(writeConfig(tempRoot, armYaml)))
+
+      assert(fixedUrl.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(fixedUrl.skippedTools == 0)
+      assert(Files.readString(binary) == "alpha-arm64-build")
+      assert(fixedUrl.versionTransitions == Vector(VersionTransition(
+        toolName("alpha"),
+        Some("1.0.0"),
+        "1.0.0",
+        VersionTransitionOutcome.Reinstalled
+      )))
+
+      val rerun = service.apply(applyOptions(writeConfig(tempRoot, armYaml)))
+
+      assert(rerun.status == InstallerRunStatus.Succeeded)
+      assert(rerun.skippedTools == 1)
+      assert(downloads.downloadCount == 2)
+
+    test("a URL-triggered reinstall whose download fails keeps the previous install"):
+      val tempRoot  = tempDirectory("spec-url-change-fails")
+      val x86Bytes  = "alpha-x86_64-build".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient:
+        case "https://example.invalid/alpha-x86_64-1.0.0" => Right(x86Bytes)
+        case other                                        => Left(s"unexpected $other")
+      val service = statefulService(tempRoot, downloads)
+      val x86Yaml = pinnedToolYaml(
+        tempRoot,
+        "1.0.0",
+        downloadUrl = "https://example.invalid/alpha-x86_64-${version}"
+      )
+      val unroutedYaml = pinnedToolYaml(
+        tempRoot,
+        "1.0.0",
+        downloadUrl = "https://example.invalid/alpha-gone-${version}"
+      )
+      val installDir   = tempRoot.resolve("apps/alpha")
+      val binary       = installDir.resolve("bin/alpha")
+      val checksumFile = installDir.resolve(InstalledMetadata.checksumFileName)
+
+      assert(service.apply(applyOptions(writeConfig(tempRoot, x86Yaml))).status ==
+        InstallerRunStatus.Succeeded)
+      val binaryBefore   = Files.readString(binary)
+      val checksumBefore = Files.readString(checksumFile)
+
+      val failed = service.apply(applyOptions(writeConfig(tempRoot, unroutedYaml)))
+
+      assert(failed.status == InstallerRunStatus.Failed)
+      assert(downloads.downloadCount == 2)
+      assert(Files.readString(binary) == binaryBefore)
+      assert(Files.readString(checksumFile) == checksumBefore)
+
+      val restored = service.apply(applyOptions(writeConfig(tempRoot, x86Yaml)))
+
+      assert(restored.status == InstallerRunStatus.Succeeded)
+      assert(restored.skippedTools == 1)
+      assert(downloads.downloadCount == 2)
+
+    test(
+      "remapping an archive member with an unchanged checksum reinstalls it; an unchanged spec still skips"
+    ):
+      val tempRoot   = tempDirectory("spec-archive-remap")
+      val appsDir    = Files.createDirectory(tempRoot.resolve("apps"))
+      val installDir = appsDir.resolve("alpha")
+      val archive    =
+        tarGzArchive(Vector("pkg/x86/alpha" -> "x86-build", "pkg/arm/alpha" -> "arm-build"))
+      val checksum = Some(ResolvedChecksum(
+        ChecksumAlgorithm.Sha256,
+        digest(sha256(archive)),
+        ResolvedChecksumSource.Configured
+      ))
+      val downloads = CountingDownloadClient(_ => Right(archive))
+      val installer = DirectBinaryInstaller(downloads, InstallFileSystem.nio)
+      val policy    = ResolvedPolicy.restricted(appsDir.toString)
+      val x86Tool   = archiveTool(
+        installDir,
+        ArchiveType.TarGz,
+        files = Vector("pkg/x86/alpha" -> "bin/alpha"),
+        checksum = checksum
+      )
+      val armTool = archiveTool(
+        installDir,
+        ArchiveType.TarGz,
+        files = Vector("pkg/arm/alpha" -> "bin/alpha"),
+        checksum = checksum
+      )
+
+      assert(installer.installPlan(ResolvedPlan(policy, Vector(x86Tool))).status ==
+        InstallerRunStatus.Succeeded)
+      val unchanged = installer.installPlan(ResolvedPlan(policy, Vector(x86Tool)))
+      assert(unchanged.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+      val remapped = installer.installPlan(ResolvedPlan(policy, Vector(armTool)))
+
+      assert(remapped.status == InstallerRunStatus.Succeeded)
+      assert(remapped.skippedTools == 0)
+      assert(downloads.downloadCount == 2)
+      assert(Files.readString(installDir.resolve("bin/alpha")) == "arm-build")
+
+    test("adding a configured checksum equal to the installed artifact keeps the skip"):
+      val tempRoot  = tempDirectory("spec-add-checksum")
+      val bytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      val unpinned =
+        service.apply(applyOptions(writeConfig(tempRoot, pinnedToolYaml(tempRoot, "1.0.0"))))
+      assert(unpinned.status == InstallerRunStatus.Succeeded)
+
+      val pinned = service.apply(applyOptions(
+        writeConfig(tempRoot, pinnedToolYaml(tempRoot, "1.0.0", Some(sha256(bytes))))
+      ))
+
+      assert(pinned.status == InstallerRunStatus.Succeeded)
+      assert(pinned.skippedTools == 1)
+      assert(downloads.downloadCount == 1)
+
+    test(
+      "an unchecksummed dynamic tool is replaced when a createDirectories entry is removed even though the bytes match"
+    ):
+      val tempRoot   = tempDirectory("spec-dynamic-layout")
+      val appsDir    = Files.createDirectory(tempRoot.resolve("apps"))
+      val installDir = appsDir.resolve("alpha")
+      val bytes      = "alpha-dynamic".getBytes(StandardCharsets.UTF_8)
+      val downloads  = CountingDownloadClient(_ => Right(bytes))
+      val installer  = DirectBinaryInstaller(downloads, InstallFileSystem.nio)
+      val policy     = ResolvedPolicy.restricted(appsDir.toString)
+      val withShare  = directTool(installDir).copy(
+        version = ResolvedVersion.DynamicLatestUrl(None),
+        createDirectories = Vector("bin", "share"),
+        download = ResolvedDownload("https://example.invalid/alpha-latest", "alpha", None, None)
+      )
+      val withoutShare = withShare.copy(createDirectories = Vector("bin"))
+
+      assert(installer.installPlan(ResolvedPlan(policy, Vector(withShare))).status ==
+        InstallerRunStatus.Succeeded)
+      assert(Files.isDirectory(installDir.resolve("share"), LinkOption.NOFOLLOW_LINKS))
+      val unchanged = installer.installPlan(ResolvedPlan(policy, Vector(withShare)))
+      assert(unchanged.skippedTools == 1)
+      assert(downloads.downloadCount == 2)
+
+      val trimmed = installer.installPlan(ResolvedPlan(policy, Vector(withoutShare)))
+
+      assert(trimmed.status == InstallerRunStatus.Succeeded)
+      assert(trimmed.skippedTools == 0)
+      assert(downloads.downloadCount == 3)
+      assert(!Files.exists(installDir.resolve("share"), LinkOption.NOFOLLOW_LINKS))
+
+    test("metadata written without an install-spec digest is reinstalled once and then skipped"):
+      val tempRoot  = tempDirectory("spec-legacy-metadata")
+      val bytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val config    = writeConfig(tempRoot, pinnedToolYaml(tempRoot, "1.0.0"))
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      rewriteAsLegacyMetadata(tempRoot.resolve("apps/alpha"))
+
+      val upgraded = service.apply(applyOptions(config))
+
+      assert(upgraded.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(upgraded.skippedTools == 0)
+
+      val settled = service.apply(applyOptions(config))
+
+      assert(settled.status == InstallerRunStatus.Succeeded)
+      assert(settled.skippedTools == 1)
+      assert(downloads.downloadCount == 2)
+
+    test(
+      "a state-completed tool whose metadata lacks the digest is reinstalled, then resumes from state"
+    ):
+      val tempRoot = tempDirectory("spec-legacy-state")
+      val bytes    = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val config   = writeConfig(
+        tempRoot,
+        pinnedToolYaml(tempRoot, "1.0.0", stateFile = Some("spec.state.json"))
+      )
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+
+      assert(service.apply(applyOptions(config)).status == InstallerRunStatus.Succeeded)
+      rewriteAsLegacyMetadata(tempRoot.resolve("apps/alpha"))
+
+      val upgraded = service.apply(applyOptions(config))
+
+      assert(upgraded.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(upgraded.skippedTools == 0)
+      assert(upgraded.lines.exists(_.contains("installed alpha")))
+      assert(!upgraded.lines.exists(_.contains("already completed in state")))
+
+      val resumed = service.apply(applyOptions(config))
+
+      assert(resumed.status == InstallerRunStatus.Succeeded)
+      assert(resumed.skippedTools == 1)
+      assert(downloads.downloadCount == 2)
+      assert(resumed.lines.exists(_.contains("already completed in state")))
+
+    test("removing a local symlink from the manifest reinstalls the tool and drops the stale link"):
+      val tempRoot  = tempDirectory("spec-symlink-removed")
+      val bytes     = "alpha-v1".getBytes(StandardCharsets.UTF_8)
+      val downloads = CountingDownloadClient(_ => Right(bytes))
+      val service   = statefulService(tempRoot, downloads)
+      val link      = tempRoot.resolve("apps/alpha/bin/a")
+      val linked    = writeConfig(
+        tempRoot,
+        pinnedToolYaml(tempRoot, "1.0.0", symlinks = Vector("bin/a" -> "bin/alpha"))
+      )
+
+      assert(service.apply(applyOptions(linked)).status == InstallerRunStatus.Succeeded)
+      assert(Files.isSymbolicLink(link))
+
+      val unlinked =
+        service.apply(applyOptions(writeConfig(tempRoot, pinnedToolYaml(tempRoot, "1.0.0"))))
+
+      assert(unlinked.status == InstallerRunStatus.Succeeded)
+      assert(downloads.downloadCount == 2)
+      assert(unlinked.skippedTools == 0)
+      assert(!Files.exists(link, LinkOption.NOFOLLOW_LINKS))
+
+    test(
+      "install-spec header renders after the artifact header, round-trips, and is parsed strictly"
+    ):
+      val tempRoot = tempDirectory("spec-header-codec")
+      val artifact = digest("a" * 64)
+      val spec     = digest("5" * 64)
+      val entries  = Vector(InstalledFileChecksum("bin/alpha", digest("b" * 64)))
+      val version  = InstalledMetadata.renderVersionFile("1.0.0")
+
+      val rendered = InstalledMetadata.renderChecksumFile(artifact, entries, Some(spec))
+
+      assert(rendered ==
+        s"""# binstaller-checksum v1
+           |# artifact-sha256: ${"a" * 64}
+           |# install-spec-sha256: ${"5" * 64}
+           |${"b" * 64}  bin/alpha
+           |""".stripMargin)
+      assert(InstalledMetadata.parseChecksumFile(rendered).contains(artifact -> entries))
+      assert(InstalledMetadata.parseMetadataFiles(version, rendered).contains(
+        InstalledMetadata("1.0.0", artifact, entries, Some(spec))
+      ))
+      val legacy = InstalledMetadata.renderChecksumFile(artifact, entries)
+      assert(InstalledMetadata.parseMetadataFiles(version, legacy).exists(
+        _.installSpecSha256.isEmpty
+      ))
+
+      // The default port persists the digest and reads it back.
+      val stage = Files.createDirectories(tempRoot.resolve("stage"))
+      Files.writeString(stage.resolve("payload"), "payload")
+      assert(NioInstalledMetadataStore.writeToStagingDir(stage, "1.0.0", artifact, spec).isRight)
+      assert(NioInstalledMetadataStore.read(stage).flatMap(_.installSpecSha256).contains(spec))
+
+      // A malformed install-spec header rejects the whole file in every reader.
+      val installDir = Files.createDirectories(tempRoot.resolve("strict"))
+      Files.writeString(installDir.resolve(InstalledMetadata.versionFileName), version)
+      val headers = s"# binstaller-checksum v1\n# artifact-sha256: ${"a" * 64}\n"
+      val entry   = s"${"b" * 64}  bin/alpha\n"
+      Vector(
+        s"# install-spec-sha256: ${"5" * 64}\n# install-spec-sha256: ${"5" * 64}\n",
+        s"# install-spec-sha256: ${"5" * 63}\n",
+        s"# install-spec-sha256: ${"g" * 64}\n",
+        s"# install-spec-sha256:${"5" * 64}\n"
+      ).foreach: malformedHeader =>
+        val malformed = headers + malformedHeader + entry
+        Files.writeString(installDir.resolve(InstalledMetadata.checksumFileName), malformed)
+        assert(InstalledMetadata.parseChecksumFile(malformed).isEmpty)
+        assert(InstalledMetadata.parseMetadataFiles(version, malformed).isEmpty)
+        assert(NioInstalledMetadataStore.read(installDir).isEmpty)
+
+      val uppercase = headers + s"# install-spec-sha256: ${"A" * 64}\n" + entry
+      assert(InstalledMetadata.parseMetadataFiles(version, uppercase).flatMap(
+        _.installSpecSha256
+      ).contains(digest("a" * 64)))
+
+      // A null digest is refused before any metadata file is written.
+      val nullStage = Files.createDirectories(tempRoot.resolve("null-spec"))
+      val npe       = assertThrows[NullPointerException]:
+        val _ = NioInstalledMetadataStore.writeToStagingDir(nullStage, "1.0.0", artifact, null)
+      assert(Option(npe.getMessage).contains("installSpecSha256 must not be null"))
+      assert(!Files.exists(
+        nullStage.resolve(InstalledMetadata.versionFileName),
+        LinkOption.NOFOLLOW_LINKS
+      ))
+
+    test("every metadata-based skip check requires the recorded install-spec digest"):
+      val tempRoot   = tempDirectory("spec-every-probe")
+      val installDir = Files.createDirectories(tempRoot.resolve("apps/alpha"))
+      val binary     = Files.createDirectories(installDir.resolve("bin")).resolve("alpha")
+      val bytes      = "alpha-bin".getBytes(StandardCharsets.UTF_8)
+      Files.write(binary, bytes)
+      val _ = Files.setPosixFilePermissions(binary, PosixFilePermissions.fromString("rwxr-xr-x"))
+      val artifactSha                                       = digest(sha256(bytes))
+      val tool                                              = directTool(installDir)
+      val nio                                               = InstallFileSystem.nio
+      def skipChecks(probed: ResolvedTool): Vector[Boolean] = Vector(
+        InstalledToolProbe.isPreDownloadUpToDate(probed, nio),
+        InstalledToolProbe.isPostDownloadUpToDate(probed, artifactSha, nio),
+        InstalledToolProbe.isStatefulInstallPresent(
+          probed,
+          nio,
+          InstalledToolProbe.MetadataVerification.Required
+        ),
+        InstalledToolProbe.isStatefulInstallPresent(
+          probed,
+          nio,
+          InstalledToolProbe.MetadataVerification.IfPresent
+        ),
+        InstalledToolProbe.metadataConsistent(probed, nio),
+        InstalledToolProbe.metadataConsistentIfPresent(probed, nio)
+      )
+
+      val _ = seedInstalledMetadata(installDir, tool, artifactSha)
+      assert(skipChecks(tool) == Vector.fill(6)(true))
+
+      val moved =
+        tool.copy(download = tool.download.copy(url = "https://example.invalid/alpha-arm64"))
+      assert(skipChecks(moved) == Vector.fill(6)(false))
+
+      rewriteAsLegacyMetadata(installDir)
+      assert(skipChecks(tool) == Vector.fill(6)(false))
+
+      // With no metadata at all, only the IfPresent checks keep the legacy pass.
+      Files.delete(installDir.resolve(InstalledMetadata.versionFileName))
+      Files.delete(installDir.resolve(InstalledMetadata.checksumFileName))
+      assert(InstalledToolProbe.isStatefulInstallPresent(
+        tool,
+        nio,
+        InstalledToolProbe.MetadataVerification.IfPresent
+      ))
+      assert(InstalledToolProbe.metadataConsistentIfPresent(tool, nio))
+      assert(!InstalledToolProbe.metadataConsistent(tool, nio))
